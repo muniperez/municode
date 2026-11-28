@@ -13,7 +13,7 @@ Prepared images seed the supported T3 clone/add-folder default to
 grant `source-control:write` for browser Git URL cloning and `filesystem:read`
 for destination browsing, alongside the existing terminal and orchestration
 read/operate scopes. This does not change named New Project's hard-coded parent
-in pinned T3. The project defaults use the retained workspace root.
+in pinned T3. The project defaults use the managed workspace root.
 
 The root-only guest issuer allowlists these six scopes (subsets remain valid for
 read-only qualification fixtures). T3 v0.1.9 enforces RPC scopes server-side:
@@ -722,7 +722,9 @@ Application-specific lifecycle integration must be explicit, not inferred from a
 
 ### Storage tiers
 
-`/workspace` is the **retained** tier: the provider volume that survives VM replacement.
+For retained-volume layouts 1 and 2, `/workspace` is the **retained** tier: the provider
+volume that survives VM replacement. [Layout 3](#storage-layout-3-local-only-primary-default-for-new-primaries)
+instead keeps the entire workspace on the system disk and retains its VM on Stop.
 Regenerable data lives on the **scratch** tier, `/var/lib/municode-scratch` on the VM's
 local disk, which is never under `/workspace` and may be empty after any VM replacement:
 
@@ -1049,6 +1051,44 @@ Limitations: extended attributes, ACLs and hard links are not preserved. Writes 
 `mmap` that do not update ctime can be missed. A tree that changes continuously can keep
 deferring periodic saves.
 
+#### Storage layout 3 (local-only primary; default for new primaries)
+
+Layout 3 binds `/var/lib/workspaces-local` on the VM's system disk at `/workspace`.
+Repositories live at `/var/lib/workspaces-local/repos`, visible as `/workspace/repos`.
+Home, T3's existing `/workspace/t3` state, transcripts, artifacts and repository build
+outputs share that disk. `storageLayout:3` requires `volume:null` (or no volume);
+`localReposRoot`, if supplied, must be `/var/lib/workspaces-local/repos`.
+No device probe, formatting, external volume, checkpoint or scratch build-output
+relocation is needed. Layouts 1 and 2 remain explicit retained-volume layouts;
+this is not an automatic migration of either.
+
+Bootstrap binds an empty or already generation-claimed tree without overwriting files.
+The root-only `.workspaces-layout.json` marker binds it to the VM generation.
+Mount checks verify the exact backing directory on the system disk, safe bind options
+and absence of nested mounts. Ready status and writer admission require a writable bind;
+Frozen receipt checks separately require a read-only bind. Folder jobs use ordinary
+same-filesystem traversal, not layout 2's cross-device repository allowance.
+Cache migration is disabled.
+
+Stop fences admissions and folder jobs, freezes all work, verifies T3 idle state,
+stops managed services, flushes the disk and makes the workspace bind read-only.
+`PrimaryQuiesced` has `storageLayout:3`, `unmounted:false`, and no volume UUID,
+backup or checkpoint fields. The runtime remains `Frozen`; the VM and disk remain
+allocated and billed. Stop does not authorize deleting a volume or replacing the VM.
+
+Start explicitly resumes the same generation with `deletionNotCommitted:true`,
+`frozenReceiptId` and `frozenOperationId` from the current stop receipt, using a new
+resume operation ID. The runtime revokes stop receipts before enabling writes;
+Ready and the release receipt persist together in one atomic state replacement.
+An interrupted resume retries only with the same intent, or replays that persisted
+receipt if the replacement completed before the caller lost its response.
+An incomplete failed stop without a receipt can instead be cancelled using its
+original operation ID.
+Reboot restores the existing local bind before T3 starts. Frozen/fenced guests
+rebuild their read-only bind and freezer state without automatically reopening T3.
+Off-host retained-volume backup, export and restore are explicitly unsupported;
+loss or deletion of the VM loses its local-only workspace data.
+
 #### Storage layout 2 (local checkouts)
 
 With `"storageLayout": 2` in the runtime configuration (primary only):
@@ -1286,7 +1326,8 @@ Inspect `ok`, not only SSH exit status. Never log enrollment or T3 secret output
   enumerate live work, freeze the coding cgroup, enumerate again, stop/flush T3 and
   explicitly registered user workloads, verify read-only workspace. Unknown live coding
   processes, active tasks, ambiguous launches or unreachable tools block; no arbitrary user
-  task is killed. Primary then fsyncs/unmounts (no forced/lazy unmount).
+  task is killed. Retained-volume primaries then fsync/unmount (no forced/lazy unmount).
+  Layout 3 flushes its system disk, keeps its workspace bind read-only and remains Frozen.
   Bootstrap starts the coding environment only, not a database or sample application.
   Requires explicit root-orchestrator attestations `gatewayAdmissionsFenced:true` and
   `unobservableToolsAbsent:true`, plus nonnegative integer `t3SnapshotSequence` from the actual
@@ -1307,6 +1348,10 @@ Inspect `ok`, not only SSH exit status. Never log enrollment or T3 secret output
   Parent must revoke/cancel deletion intent first. Receipts are durably invalidated **before**
   writes/services/admissions reopen. This lets users resolve Awaiting Git save; use a new
   shutdown operation after editing/pushing. Failed partial resumes remain blocked.
+  Layout 3 Start uses a new operation with the current `frozenReceiptId` and
+  `frozenOperationId`; its partial resume can retry only that durable intent. A failed
+  stop's own operation may also resume after an ambiguous SSH result without sending
+  those fields; the guest binds any completed receipt belonging to that same stop.
 
 * `status` also returns `capabilities` (`resources-v1`, plus `disk-usage-v1` and
   `directory-delete-v1` when the adapter can run folder jobs) and a cached, read-only

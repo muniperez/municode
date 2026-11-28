@@ -2129,7 +2129,7 @@ def main(argv=None):
     signal.signal(signal.SIGINT, _stop)
     os.umask(0o077)
     if args.command in ("apply", "watch") and os.path.lexists(os.path.join(WORKSPACE, LAYOUT_MARKER)):
-        # Storage layout 2 keeps whole checkouts on the VM disk; nothing is relocated.
+        # Layouts 2 and 3 keep whole checkouts on the VM disk; nothing is relocated.
         print(json.dumps(dict(ok=True, disabled="local-checkouts")))
         return 0
     helper = Helper(stop=lambda: STOP, pressure=args.pressure_percent, quiet=args.quiet_seconds)

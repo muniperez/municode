@@ -22,14 +22,15 @@ export function WorkspaceStorageCostsTab({ item, organizationId, refresh, canMan
   // Disk tools stay scoped to each VM's own disk and only appear where that VM reports supported resources.
   const diskVms = canManage ? ordered.filter(vm => vm.resources && vm.resources.state !== "unsupported") : [];
   const localCheckouts = item.storageLayout === 2;
+  const localOnly = item.storageLayout === 3;
   return <>
     <Card>
       <CardHeader><CardTitle>Storage</CardTitle></CardHeader>
       <CardContent className="space-y-4">
         <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
-          <Metric label="Size" value={`${item.volumeSizeGb} GB`} />
-          <Metric label="Status" value={item.volumeStatus ?? "Status unavailable"} />
-          <Metric label="Estimated cost per month" value={`${item.estimatedMonthlyStorage.toFixed(2)} ${item.currency}`} />
+          <Metric label="Size" value={localOnly ? "Local VM disk · included in VM price" : `${item.volumeSizeGb} GB`} />
+          <Metric label="Status" value={localOnly ? "Local-only · no external volume" : item.volumeStatus ?? "Status unavailable"} />
+          <Metric label="Estimated cost per month" value={`${(localOnly ? 0 : item.estimatedMonthlyStorage).toFixed(2)} ${item.currency}`} />
           <Metric label="Prices last updated" value={item.pricingUpdatedAt ?? "Unavailable"} />
           {localCheckouts && <Metric label="Checkouts last saved to storage"
             value={`${item.lastCheckpointAt ?? "Never"} · ${item.checkpointStatus ?? "Status unavailable"}`} />}
@@ -37,13 +38,15 @@ export function WorkspaceStorageCostsTab({ item, organizationId, refresh, canMan
             value={`${item.lastBackupAt ?? "None"} · ${item.backupStatus ?? "Status unavailable"}`} />
         </dl>
         {localCheckouts && <p className="text-sm text-muted-foreground">Checkouts in /workspace/repos run on the primary VM's own disk and are saved to this storage every few minutes and when the VM stops. If the VM fails, edits since the last save can be lost.</p>}
-        <p className="text-sm text-muted-foreground">Storage is charged even when all VMs are stopped. Only files on this storage are kept when the primary VM is replaced; other disks, including every temporary VM's disk, are deleted. Storage isn't a backup.</p>
+        <p className="text-sm text-muted-foreground">{localOnly
+          ? "The local VM disk holds the only copy of repositories, home, T3 state and build outputs. Stop pauses the guest, keeps the same VPS and disk, and compute billing continues while stopped. Start resumes the same server and generation; reboot preserves data. Provider deletion or replacement loses all local data. Only separately confirmed Delete destroys the VPS and disk; automatic replacement and next-start resizing are not supported."
+          : "Storage is charged even when all VMs are stopped. Only files on this storage are kept when the primary VM is replaced; other disks, including every temporary VM's disk, are deleted."} Storage isn't a backup.</p>
       </CardContent>
     </Card>
     {primary && <section aria-labelledby="cost-estimate-heading" className="space-y-2">
       <h2 id="cost-estimate-heading" className="text-lg font-semibold">Projected cost</h2>
       <WorkspaceCostEstimate computeHourlyRate={primary.computeHourlyRate} monthlyStorage={item.estimatedMonthlyStorage}
-        currency={item.currency} className="space-y-2 rounded-md border p-4 text-sm" />
+        currency={item.currency} localOnly={localOnly} className="space-y-2 rounded-md border p-4 text-sm" />
     </section>}
     <section aria-label="VM costs" className="space-y-3">
       <h2 className="text-lg font-semibold">VM costs</h2>
@@ -58,7 +61,7 @@ export function WorkspaceStorageCostsTab({ item, organizationId, refresh, canMan
             {ordered.map(vm => <TableRow key={vm.id}>
               <TableCell className="break-words font-medium">{vmLabel(vm)}<span className="block text-xs text-muted-foreground">{vm.id}</span></TableCell>
               <TableCell>{phaseLabel(vm)}</TableCell>
-              <TableCell>{vm.computeReserved ? "Allocated · charges may continue" : "Not allocated"}</TableCell>
+              <TableCell>{vm.computeReserved ? localOnly && vm.kind === "primary" ? "Allocated · billed even while stopped" : "Allocated · charges may continue" : "Not allocated"}</TableCell>
               <TableCell className="whitespace-nowrap">{vm.computeHourlyRate.toFixed(4)} {item.currency}</TableCell>
               <TableCell className="whitespace-nowrap">{vm.estimatedMonthlyCompute.toFixed(2)} {item.currency}</TableCell>
             </TableRow>)}

@@ -46,7 +46,7 @@ describe("CreateWorkspaceDialog", () => {
     expect(getWorkspaceSelections).not.toHaveBeenCalled();
   });
 
-  it("creates and starts an environment from a name and one submit with the only option and 20 GB, disclosing the hourly price first", async () => {
+  it("defaults to a local-only disk and discloses stopped compute billing without requiring storage GB", async () => {
     render(<CreateWorkspaceDialog {...props} />);
     await open();
     expect(getWorkspaceSelections).toHaveBeenCalledWith("org-one", undefined, expect.any(AbortSignal));
@@ -54,25 +54,27 @@ describe("CreateWorkspaceDialog", () => {
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Refresh/ })).not.toBeInTheDocument();
     const summary = screen.getByRole("region", { name: "Summary" });
-    expect(summary).toHaveTextContent("$0.05/hour while running");
-    expect(summary).toHaveTextContent("$1.00/month for retained storage");
+    expect(summary).toHaveTextContent("$0.05/hour even while stopped");
+    expect(summary).toHaveTextContent("Local disk included");
     expect(screen.queryByRole("group", { name: "Projected monthly cost" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(summary).toHaveTextContent("standard · 2 vCPU, 8 GB RAM");
-    expect(summary).toHaveTextContent("20 GB");
+    expect(summary).toHaveTextContent("Local VM disk · included in VM price");
     expect(summary).toHaveTextContent("Muni T3 with Connect");
     const estimate = within(summary).getByRole("group", { name: "Projected monthly cost" });
-    expect(estimate).toHaveTextContent("VM rate$0.05/hour while running");
-    expect(estimate).toHaveTextContent("Storage$1.00/month, even while the VM is stopped");
-    expect(estimate).toHaveTextContent("Projected monthly total$37.00 if the VM runs 720 hours this month");
+    expect(estimate).toHaveTextContent("VM rate$0.05/hour while allocated, including stopped");
+    expect(estimate).toHaveTextContent("StorageIncluded in VM price · no separate storage charge");
+    expect(estimate).toHaveTextContent("Projected monthly total$36.00 if the VM is allocated 720 hours this month");
     expect(estimate).toHaveTextContent("never blocks creating or starting a VM");
+    expect(summary).toHaveTextContent("provider deletion or replacement loses its disk");
+    expect(screen.queryByLabelText("Storage (GB)")).not.toBeInTheDocument();
     expect(createDevelopmentWorkspace).not.toHaveBeenCalled();
     expect(submitButton()).toBeDisabled();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "API sandbox" } });
     fireEvent.click(submitButton());
     await waitFor(() => expect(props.onCreated).toHaveBeenCalledWith(workspace));
     expect(createDevelopmentWorkspace).toHaveBeenCalledWith({ organizationId: "org-one", name: "API sandbox", imageId: "connect-one",
-      profile: "standard", planId: "plan-one", volumeSizeGb: 20, startPrimaryVm: true, idempotencyKey: expect.any(String) });
+      profile: "standard", planId: "plan-one", volumeSizeGb: 0, startPrimaryVm: true, idempotencyKey: expect.any(String) });
     expect(createDevelopmentWorkspace).toHaveBeenCalledTimes(1);
     expect(mutateDevelopmentWorkspace).not.toHaveBeenCalled();
     expect(workspaceOperation).not.toHaveBeenCalled();
@@ -88,7 +90,7 @@ describe("CreateWorkspaceDialog", () => {
   });
 
   it.each([
-    { hourly: 0, storageRate: 0, storage: "$0.00", total: "$0.00" },
+    { hourly: 0, storageRate: 0.05, storage: "$1.00", total: "$1.00" },
     { hourly: 1000, storageRate: 50, storage: "$1,000.00", total: "$721,000.00" },
   ])("keeps a $total monthly projection informational and allows automatic startup", async ({ hourly, storageRate, storage, total }) => {
     vi.mocked(getWorkspaceSelections).mockResolvedValue({
@@ -96,6 +98,8 @@ describe("CreateWorkspaceDialog", () => {
     });
     render(<CreateWorkspaceDialog {...props} />);
     await open();
+    fireEvent.click(screen.getByRole("button", { name: "Customize" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Use external storage (additional charge)" }));
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
     const estimate = screen.getByRole("group", { name: "Projected monthly cost" });
     expect(estimate).toHaveTextContent(`Storage${storage}/month`);
@@ -119,6 +123,7 @@ describe("CreateWorkspaceDialog", () => {
     fireEvent.change(screen.getByLabelText("Size and location"), { target: { value: option.value } });
     fireEvent.click(screen.getByRole("button", { name: "Customize" }));
     expect(screen.getByRole("button", { name: "Customize" })).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Use external storage (additional charge)" }));
     for (const size of ["", "9", "10001", "10.5"]) {
       fireEvent.change(screen.getByLabelText("Storage (GB)"), { target: { value: size } });
       expect(submitButton()).toBeDisabled();
@@ -129,7 +134,43 @@ describe("CreateWorkspaceDialog", () => {
     expect(estimate).toHaveTextContent("Storage$2.00/month");
     expect(estimate).toHaveTextContent("Projected monthly total$74.00 if the VM runs 720 hours this month");
     fireEvent.click(submitButton());
-    await waitFor(() => expect(createDevelopmentWorkspace).toHaveBeenCalledWith(expect.objectContaining({ planId: "plan-two", volumeSizeGb: 40 })));
+    await waitFor(() => expect(createDevelopmentWorkspace).toHaveBeenCalledWith(expect.objectContaining({ planId: "plan-two", volumeSizeGb: 40, externalStorage: true })));
+  });
+
+  it("ignores an invalid external size after opting out", async () => {
+    render(<CreateWorkspaceDialog {...props} />);
+    await open();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "API sandbox" } });
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByRole("group", { name: "Projected monthly cost" })).toHaveTextContent("$36.00");
+    fireEvent.click(screen.getByRole("button", { name: "Customize" }));
+    const optIn = screen.getByRole("checkbox", { name: "Use external storage (additional charge)" });
+    fireEvent.click(optIn);
+    fireEvent.change(screen.getByLabelText("Storage (GB)"), { target: { value: "" } });
+    expect(submitButton()).toBeDisabled();
+    fireEvent.click(optIn);
+    expect(submitButton()).toBeEnabled();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(createDevelopmentWorkspace).toHaveBeenCalledWith(expect.objectContaining({ volumeSizeGb: 0 })));
+    expect(vi.mocked(createDevelopmentWorkspace).mock.calls[0][0]).not.toHaveProperty("externalStorage");
+  });
+
+  it.each([undefined, 0])("allows local compute estimates but disables external opt-in when its price is %s", async rate => {
+    vi.mocked(getWorkspaceSelections).mockResolvedValue({
+      available: true, options: [standard], currency: "USD", volumeMonthlyRatePerGb: rate,
+    });
+    render(<CreateWorkspaceDialog {...props} />);
+    await open();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "API sandbox" } });
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByRole("group", { name: "Projected monthly cost" })).toHaveTextContent("$36.00");
+    fireEvent.click(screen.getByRole("button", { name: "Customize" }));
+    expect(screen.getByRole("checkbox", { name: "Use external storage (additional charge)" })).toBeDisabled();
+    expect(screen.getByText(/External storage pricing is unavailable/)).toBeInTheDocument();
+    expect(submitButton()).toBeEnabled();
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(createDevelopmentWorkspace).toHaveBeenCalledWith(expect.objectContaining({ volumeSizeGb: 0 })));
+    expect(vi.mocked(createDevelopmentWorkspace).mock.calls[0][0]).not.toHaveProperty("externalStorage");
   });
 
   it("validates names and resets entries on cancel", async () => {
@@ -289,7 +330,8 @@ describe("CreateWorkspaceDialog", () => {
     expect(await screen.findByText(/no longer available. Choose another option/)).toBeInTheDocument();
     expect(getWorkspaceSelections).toHaveBeenCalledTimes(2);
     expect(screen.getByLabelText("Name")).toHaveValue("API sandbox");
-    expect(screen.getByLabelText("Storage (GB)")).toHaveValue(20);
+    expect(screen.queryByLabelText("Storage (GB)")).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Use external storage (additional charge)" })).not.toBeChecked();
     expect(submitButton()).toBeDisabled();
   });
 });

@@ -40,6 +40,12 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public string? ReceiptId { get; set; }
         public string? EnvironmentId { get; set; }
         public bool DeleteCommitted { get; set; }
+        public string? RequestedBy { get; set; }
+        public DateTimeOffset? RequestedAt { get; set; }
+        public string? LocalDeleteServerId { get; set; }
+        public string? LocalDeleteIpId { get; set; }
+        public string? LocalDeleteFirewallId { get; set; }
+        public string? LocalDeleteAllocationId { get; set; }
         public bool RepositoryCredentialRevoked { get; set; }
         public long? T3SnapshotSequence { get; set; }
         public WorkspaceRuntimeRejection? LastRuntimeRejection { get; set; }
@@ -77,6 +83,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 allowDisabled: operation.Kind != "start" || vm.ProviderServerId is not null);
             var evidence = operationEvidence = JsonSerializer.Deserialize<Evidence>(operation.ProviderEvidenceJson ?? "{}", Json)!;
             if (operation.Kind == "start") await StartStepAsync(cloud, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "resume-local") await ResumeLocalStepAsync(cloud, workspace, vm, operation, evidence, ct);
             else if (operation.Kind == "stop") await StopStepAsync(cloud, workspace, vm, operation, evidence, ct);
             else if (operation.Kind == "delete-workspace") await DeleteStepAsync(cloud, workspace, vm, operation, ct);
             else throw new InvalidOperationException("Unsupported workspace operation.");
@@ -142,6 +149,9 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         ["managed-by"] = WorkspaceOwnership.Manager, ["organization"] = workspace.OrganizationId,
         ["workspace"] = workspace.Id, ["kind"] = "primary"
     };
+
+    private static bool LocalOnly(DevelopmentWorkspace workspace, DevelopmentWorkspaceVm vm) =>
+        workspace.StorageLayout == 3 && vm.Kind == DevelopmentWorkspaceVmKinds.Primary;
 
     private static Dictionary<string, string> ComputeLabels(DevelopmentWorkspace workspace, DevelopmentWorkspaceVm vm) =>
         new(VolumeLabels(workspace))
@@ -216,7 +226,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                     fresh.EnrollmentTokenExpiresAt = Now.AddMinutes(StockImage(vm, op) ? 30 + ProvisionMinutes : 30);
                 }, ct); break;
             case "volume":
-                if (vm.Kind == DevelopmentWorkspaceVmKinds.Ephemeral) { await SaveAsync(op, evidence, "firewall", null, ct); break; }
+                if (vm.Kind == DevelopmentWorkspaceVmKinds.Ephemeral || LocalOnly(workspace, vm))
+                { await SaveAsync(op, evidence, "firewall", null, ct); break; }
                 WorkspaceCloudVolume? volume = workspace.ProviderVolumeId is not null ? await cloud.GetWorkspaceVolumeAsync(workspace.ProviderVolumeId, ct) : null;
                 if (workspace.ProviderVolumeId is not null && volume is null) throw new InvalidOperationException("Retained volume is missing; never replace it automatically.");
                 if (volume is null)
@@ -251,6 +262,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                     if (localCheckouts) fresh.StorageLayout = 2;
                 }, ct); break;
             case "volume-ready":
+                if (LocalOnly(workspace, vm)) { await SaveAsync(op, evidence, "firewall", null, ct); break; }
                 if (!await WaitActionsAsync(cloud, evidence, ct)) { await SaveAsync(op, evidence, op.Step, null, ct); break; }
                 await SaveAsync(op, evidence, "firewall", (_, _, fresh) => fresh.VolumeStatus = "retained", ct); break;
             case "firewall":
@@ -303,10 +315,10 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 }
                 if (vm.Kind == DevelopmentWorkspaceVmKinds.Ephemeral)
                     evidence.SshReadinessDeadline ??= Now.AddMinutes(2);
-                await SaveAsync(op, evidence, vm.Kind == "primary" ? "attach" : "ssh-ready", (_, fresh, _) =>
+                await SaveAsync(op, evidence, LocalOnly(workspace, vm) ? "bootstrap" : vm.Kind == "primary" ? "attach" : "ssh-ready", (_, fresh, _) =>
                 { fresh.ProviderIpId = running.PrimaryIpId; fresh.IpAddress = running.Ipv4; }, ct); break;
             case "provision":
-                await ProvisionStepAsync(vm, op, evidence, ct); break;
+                await ProvisionStepAsync(workspace, vm, op, evidence, ct); break;
             case "ssh-ready":
                 if (vm.Kind != DevelopmentWorkspaceVmKinds.Ephemeral || evidence.SshReadinessDeadline is null)
                     throw new InvalidOperationException("Ephemeral SSH readiness deadline is missing.");
@@ -323,6 +335,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 evidence.SshReadyAt = Now;
                 await SaveAsync(op, evidence, "bootstrap", null, ct); break;
             case "attach":
+                if (LocalOnly(workspace, vm)) { await SaveAsync(op, evidence, "bootstrap", null, ct); break; }
                 if (workspace.VolumeAttachedVmId is not null && workspace.VolumeAttachedVmId != vm.Id)
                     throw new InvalidOperationException("A previous primary writer is not fenced.");
                 var attach = await cloud.AttachWorkspaceVolumeAsync(workspace.ProviderVolumeId!, vm.ProviderServerId!, VolumeLabels(workspace), ct);
@@ -330,6 +343,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 await SaveAsync(op, evidence, "mount", (_, fresh, parent) =>
                 { fresh.Phase = "attaching"; parent.VolumeAttachedVmId = fresh.Id; parent.VolumeStatus = "attaching"; }, ct); break;
             case "mount":
+                if (LocalOnly(workspace, vm)) { await SaveAsync(op, evidence, "bootstrap", null, ct); break; }
                 if (!await WaitActionsAsync(cloud, evidence, ct)) { await SaveAsync(op, evidence, op.Step, null, ct); break; }
                 var attached = await cloud.GetWorkspaceVolumeAsync(workspace.ProviderVolumeId!, ct) ?? throw new InvalidOperationException("Retained volume disappeared.");
                 WorkspaceOwnership.Require(attached.Labels, VolumeLabels(workspace));
@@ -404,7 +418,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         policy.Value.Images.TryGetValue(vm.ImageId, out var image) && image.IsStockUbuntu()
         && image.ProviderImageId == op.ProviderImage;
 
-    private async Task ProvisionStepAsync(DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op, Evidence evidence, CancellationToken ct)
+    private async Task ProvisionStepAsync(DevelopmentWorkspace workspace, DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op, Evidence evidence, CancellationToken ct)
     {
         if (!StockImage(vm, op) || evidence.ProvisionDeadline is null)
             throw new InvalidOperationException("Stock workspace provisioning has no reserved recipe or deadline.");
@@ -417,7 +431,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
             case "Provisioned":
                 logger?.LogInformation("Workspace operation {OperationId} provisioned its stock VM from the pinned recipe.", op.Id);
                 if (vm.Kind == DevelopmentWorkspaceVmKinds.Ephemeral) evidence.SshReadyAt = Now;
-                await SaveAsync(op, evidence, vm.Kind == "primary" ? "attach" : "bootstrap", null, ct);
+                await SaveAsync(op, evidence, vm.Kind == "primary" && !LocalOnly(workspace, vm) ? "attach" : "bootstrap", null, ct);
                 return;
             case "Failed":
                 throw new WorkspaceProvisionException("failed: " + (status.Error ?? "no detail was reported") + ".");
@@ -448,6 +462,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
     private void FinishBootstrap(DevelopmentWorkspaceVm vm, DevelopmentWorkspace workspace, Evidence evidence)
     {
         if (vm.EnrolledAt is null) throw new InvalidOperationException("The one-time enrollment was not durably accepted.");
+        if (LocalOnly(workspace, vm)) return;
         if (vm.Kind == "primary")
         {
             workspace.VolumeStatus = "mounted";
@@ -470,7 +485,12 @@ public sealed partial class DevelopmentWorkspaceProcessor(
             throw new InvalidOperationException("Preview supervision requires an explicitly registered Workspaces preview unit.");
         config["infrastructureUnits"] = new[] { "municode-t3.service" }.Concat(units!).ToArray();
         config["stopUnits"] = new[] { "municode-t3.service" }.Concat(units!).ToArray();
-        if (vm.Kind == "primary")
+        if (LocalOnly(workspace, vm))
+        {
+            config["storageLayout"] = 3;
+            config["volume"] = null!;
+        }
+        else if (vm.Kind == "primary")
         {
             var deviceId = evidence.VolumeDeviceId ?? "scsi-0HC_Volume_" + workspace.ProviderVolumeId;
             config["volume"] = new

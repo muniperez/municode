@@ -81,7 +81,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
     public async Task HistoryReadIsScopedBoundedOrderedAndLimitedToTheCurrentGeneration()
     {
         var (workspace, vm, _) = await Seed("ready");
-        var other = await lifecycle.CreateAsync(new("org", "Other fixture", "image", "standard", "plan", 20, "other"), "actor", default);
+        var other = await lifecycle.CreateAsync(new("org", "Other fixture", "image", "standard", "plan", 20, "other", ExternalStorage: true), "actor", default);
         var now = clock.GetUtcNow();
         var minute = new DateTimeOffset(now.UtcTicks - now.UtcTicks % TimeSpan.TicksPerMinute, TimeSpan.Zero);
         clock.Advance(minute.AddSeconds(50) - now);

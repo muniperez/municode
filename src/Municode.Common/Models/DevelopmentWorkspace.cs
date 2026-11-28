@@ -17,7 +17,8 @@ public sealed class DevelopmentWorkspace
     public string VolumeFilesystem { get; set; } = "ext4";
     public string? VolumeFilesystemUuid { get; set; }
     // 1: checkouts live on the retained volume. 2: checkouts live on the VM disk and are
-    // checkpointed to the volume; fixed when the volume is created.
+    // checkpointed to the volume. 3: all workspace data lives on the retained VPS system disk.
+    // Keep the model/database default at 1 for existing volume-backed workspaces.
     public int StorageLayout { get; set; } = 1;
     public string? VolumeAttachedVmId { get; set; }
     public DateTimeOffset? LastBackupAt { get; set; }

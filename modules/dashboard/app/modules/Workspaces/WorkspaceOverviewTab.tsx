@@ -46,10 +46,10 @@ export function WorkspaceOverviewTab({ item, organizationId, refresh, refreshAft
     <section aria-label="Selected VM" className="min-w-0">
       {selected ? <WorkspaceVmCard key={`${selected.id}:${selected.generation}:${actorId ?? ""}`} workspaceId={item.id}
         organizationId={organizationId} vm={selected} currency={item.currency} refresh={refresh} canManage={canManage}
-        canManageConnect={selected.kind === "primary" && canManageConnect} />
+        storageLayout={item.storageLayout} canManageConnect={selected.kind === "primary" && canManageConnect} />
         : <Card><CardContent className="space-y-2 p-6 text-sm">
           <p className="font-medium">No primary VM reported.</p>
-          <p className="text-muted-foreground">Select Refresh status to load it. A temporary VM is never used instead. Storage: {item.volumeSizeGb} GB · {item.volumeStatus ?? "status unavailable"}.</p>
+          <p className="text-muted-foreground">Select Refresh status to load it. A temporary VM is never used instead. Storage: {item.storageLayout === 3 ? "Local VM disk · included in VM price" : `${item.volumeSizeGb} GB · ${item.volumeStatus ?? "status unavailable"}`}.</p>
         </CardContent></Card>}
     </section>
   </div>;

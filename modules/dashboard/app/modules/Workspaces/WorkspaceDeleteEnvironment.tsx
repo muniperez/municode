@@ -8,9 +8,10 @@ import { Input } from "@/components/ui/input";
 import type { DevelopmentWorkspace, DevelopmentWorkspaceVm } from "@/models/controlPlane";
 import { message } from "./workspaceVmLabels";
 
-// Deletion is allowed only after every VM has fully stopped, or to retry a failed deletion.
-export function workspaceDeleteAvailable(vms: DevelopmentWorkspaceVm[], failed: boolean, deleting: boolean) {
-  return failed || (!deleting && vms.every(vm => vm.phase === "stopped" && vm.desiredState === "stopped" && !vm.computeReserved));
+// Local-only primary compute is intentionally retained after stop; temporary VMs must still release it.
+export function workspaceDeleteAvailable(vms: DevelopmentWorkspaceVm[], failed: boolean, deleting: boolean, storageLayout = 1) {
+  return failed || (!deleting && vms.every(vm => vm.phase === "stopped" && vm.desiredState === "stopped"
+    && (!vm.computeReserved || (storageLayout === 3 && vm.kind === "primary"))));
 }
 
 export function WorkspaceDeleteDialog({ item, organizationId, available, open, onOpenChange, refresh, trigger, onCloseAutoFocus }: {
@@ -52,7 +53,9 @@ export function WorkspaceDeleteDialog({ item, organizationId, available, open, o
       onInteractOutside={event => { if (pending) event.preventDefault(); }}>
       <DialogHeader>
         <DialogTitle>Delete {item.name} permanently?</DialogTitle>
-        <DialogDescription>This deletes the workspace and its primary volume. Files that are not pushed to Git are lost for good. This cannot be undone.</DialogDescription>
+        <DialogDescription>{item.storageLayout === 3
+          ? "This destroys the retained VPS and its local disk, the only copy of your workspace data, and ends its compute billing. Stop and reboot keep data; Delete does not."
+          : "This deletes the workspace and its primary volume."} Files that are not pushed to Git are lost for good. This cannot be undone.</DialogDescription>
       </DialogHeader>
       <div className="space-y-2 text-sm">
         <label htmlFor={nameId} className="block">Type <strong className="break-all">{item.name}</strong> to confirm</label>
@@ -73,12 +76,14 @@ export function WorkspaceDeleteEnvironment({ item, organizationId, vms, failed, 
   failed: boolean; deleting: boolean; refresh: () => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
-  const available = workspaceDeleteAvailable(vms, failed, deleting);
+  const available = workspaceDeleteAvailable(vms, failed, deleting, item.storageLayout);
   return <section aria-labelledby="delete-environment-heading" className="space-y-3 rounded-lg border border-destructive/50 p-4">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0 max-w-prose space-y-1">
         <h2 id="delete-environment-heading" className="text-lg font-semibold">Delete workspace</h2>
-        <p className="text-sm text-muted-foreground">Permanently delete this workspace and the files saved on its primary volume. Stopping VMs keeps your files; deleting the workspace does not.</p>
+        <p className="text-sm text-muted-foreground">{item.storageLayout === 3
+          ? "Permanently destroy the VPS and its local disk (the only copy) to end compute billing. Stopped local-only VMs are still billed. Deletion requires separate confirmation."
+          : "Permanently delete this workspace and the files saved on its primary volume."} Stopping VMs keeps your files; deleting the workspace does not.</p>
         {!available && !deleting && <p className="text-sm text-muted-foreground">Stop all VMs and wait until they finish stopping before deleting.</p>}
       </div>
       <WorkspaceDeleteDialog item={item} organizationId={organizationId} available={available} open={open} onOpenChange={setOpen}

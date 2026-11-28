@@ -208,7 +208,7 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
               </div></TableCell>
               <TableCell data-label="Primary VM"><span className={`inline-flex rounded-md border px-2 py-1 text-xs font-medium ${phaseStyle}`}>{phase.label}</span></TableCell>
               <TableCell data-label="Temporary VMs"><span className={ephemeral.state === "attention" ? "text-warning" : ""}>{ephemeral.label}</span></TableCell>
-              <TableCell data-label="Storage">{Number.isFinite(workspace.volumeSizeGb) ? `${workspace.volumeSizeGb} GB` : "Unavailable"}</TableCell>
+              <TableCell data-label="Storage">{workspace.storageLayout === 3 ? "Local VM disk" : Number.isFinite(workspace.volumeSizeGb) ? `${workspace.volumeSizeGb} GB` : "Unavailable"}</TableCell>
               <TableCell data-label="Last activity">{activity === null ? "Unavailable" : <>
                 {activity.source === "created" && "Created "}
                 <time dateTime={new Date(activity.at).toISOString()}>{new Date(activity.at).toLocaleString()}</time></>}</TableCell>

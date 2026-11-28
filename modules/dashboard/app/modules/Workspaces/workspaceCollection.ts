@@ -6,8 +6,13 @@ export function primaryVm(workspace: DevelopmentWorkspace) {
     ?? workspace.vms?.find(vm => vm.kind === "primary");
 }
 
-// Ordinary compute deletion also reports a "deleting" VM phase; only volume status marks permanent deletion.
+// Volume-backed stop deletes compute too; local-only permanent deletion has no volume status to consult.
 export function permanentDeletion(workspace: DevelopmentWorkspace) {
+  if (workspace.storageLayout === 3) {
+    if (workspace.phase === "deleted") return "deleted";
+    if (workspace.phase === "delete_failed") return "failed";
+    if (workspace.phase === "deleting") return "deleting";
+  }
   if (workspace.volumeStatus === "deleted") return "deleted";
   if (workspace.volumeStatus !== "deleting") return null;
   return primaryVm(workspace)?.phase === "delete_failed" || workspace.phase === "delete_failed" ? "failed" : "deleting";

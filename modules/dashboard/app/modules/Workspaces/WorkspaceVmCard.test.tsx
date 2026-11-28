@@ -32,8 +32,8 @@ function vm(overrides: Partial<DevelopmentWorkspaceVm> = {}): DevelopmentWorkspa
   };
 }
 const refresh = vi.fn<() => Promise<void>>();
-function card(machine = vm(), canManage = true) {
-  return <WorkspaceVmCard workspaceId="workspace" organizationId="org" vm={machine} currency="EUR" refresh={refresh} canManage={canManage} />;
+function card(machine = vm(), canManage = true, storageLayout = 1) {
+  return <WorkspaceVmCard workspaceId="workspace" organizationId="org" vm={machine} currency="EUR" refresh={refresh} canManage={canManage} storageLayout={storageLayout} />;
 }
 function openMenu(scope: HTMLElement = document.body) {
   const trigger = within(scope).getByRole("button", { name: /^More actions for / });
@@ -74,6 +74,19 @@ beforeEach(() => {
   });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.resetAllMocks(); });
+
+it("hides local-primary next-start resize and shows retained stopped billing without changing ephemeral actions", () => {
+  const view = render(card(vm({ kind: "primary", phase: "stopped", desiredState: "stopped" }), true, 3));
+  expect(screen.getByRole("note")).toHaveTextContent("compute billing continues while stopped");
+  expect(screen.getByRole("note")).toHaveTextContent("72.00 EUR/month");
+  const menu = openMenu();
+  expect(within(menu).queryByRole("menuitem", { name: "Next-start size…" })).not.toBeInTheDocument();
+  expect(within(menu).queryByRole("menuitem", { name: "Discard local data…" })).not.toBeInTheDocument();
+  fireEvent.keyDown(menu, { key: "Escape" });
+  view.rerender(card(vm(), true, 3));
+  expect(within(openMenu()).getByRole("menuitem", { name: "Next-start size…" })).toBeInTheDocument();
+  expect(mutateWorkspaceVm).not.toHaveBeenCalled();
+});
 
 it("viewing a sleeping VM never starts compute or authorizes sessions; start uses current generation", async () => {
   let accept!: (observation: DevelopmentWorkspace) => void;

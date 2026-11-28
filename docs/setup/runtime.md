@@ -131,7 +131,13 @@ record the image ID and failed step, and keep the previous approved image availa
   admitted T3 Connect receiver on guest loopback port 774. The receiver manages optional desktop
   discovery and remote enrollment, using user-owned relay configuration. The root-managed
   gateway bearer stays server-side.
-- The worker pins the retained primary volume's identity and filesystem UUID and retires just
+- New primary workspaces default to local-only storage layout 3, with no provider volume
+  APIs, external mounts or checkpoint prerequisites. Stop pauses guest services and retains
+  the billed VPS/system disk; Start resumes the same server and generation. Reboot preserves
+  data and the paused state. Confirmed permanent deletion destroys the local copy. Missing
+  compute is a reconciliation error, never an automatic replacement. Set
+  `externalStorage: true` on creation to opt into retained storage, including the existing layout 2 feature.
+- For volume-backed workspaces, the worker pins the retained primary volume's identity and filesystem UUID and retires just
   compute on ordinary stop. Resume allocates a new generation and remounts the same volume.
   Permanent deletion requires all generations to stop and verifies provider identity and
   absence before releasing the reservation. Ephemeral VMs have no retained volume. Their

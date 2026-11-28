@@ -25,6 +25,7 @@ type Props = {
   refresh: (observation?: DevelopmentWorkspace) => Promise<void>;
   canManage: boolean;
   canManageConnect?: boolean;
+  storageLayout?: number;
 };
 
 const lossDisclosure = "This VM has its own Git-only disk and can't see the primary VM's storage. Untracked files, files ignored by Git and unpushed work can be lost permanently. There is no backup.";
@@ -44,7 +45,7 @@ export function WorkspaceVmCard(props: Props) {
   return <VmGenerationCard key={`${props.organizationId}:${props.workspaceId}:${props.vm.id}:${props.vm.generation}`} {...props} />;
 }
 
-function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, canManage, canManageConnect = false }: Props) {
+function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, canManage, canManageConnect = false, storageLayout = 1 }: Props) {
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selection, setSelection] = useState<WorkspaceSelection>({
@@ -74,6 +75,7 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
   const permission = useRef(canManage);
   permission.current = canManage;
   const busy = pending !== null;
+  const localOnly = storageLayout === 3 && vm.kind === "primary";
   const blocked = busy || !canManage;
   const awaitingGit = vm.phase === "awaiting_git_save";
   const stopping = ["draining", "deleting", "awaiting_git_save"].includes(vm.phase);
@@ -224,6 +226,12 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
           ? <time dateTime={vm.lastActivityAt} title={vm.lastActivityAt}>Active {relativeTime(vm.lastActivityAt)}</time>
           : "Waiting for first activity"}
       </p>
+      {localOnly && <p role="note" className="text-sm text-muted-foreground">
+        Local-only disk: Stop pauses the guest and keeps the same VPS and data; compute billing continues while stopped.
+        Start resumes the same server and generation. Reboot keeps data; provider deletion or replacement loses the only copy.
+        Only separately confirmed workspace Delete destroys the VPS and disk. Next-start resizing is not supported.
+        {vm.computeReserved && <> Allocated compute: {vm.estimatedMonthlyCompute.toFixed(2)} {currency}/month ({vm.computeHourlyRate.toFixed(4)} {currency}/hour), including stopped time.</>}
+      </p>}
       {vm.kind === "ephemeral" && <dl className="grid gap-x-6 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
         <dt className="text-muted-foreground">Repository</dt><dd className="break-all">{vm.repository ?? "Repository unavailable"}</dd>
         <dt className="text-muted-foreground">Git save</dt><dd>{gitSaveLabel(vm)}</dd>
@@ -254,7 +262,7 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
             {canDiscard && !awaitingGit && <DropdownMenuItem disabled={discardDisabled} className="text-destructive focus:text-destructive"
               onSelect={() => fromMenu(() => closeDiscard(true))}>Discard local data…</DropdownMenuItem>}
             {((showStop && !awaitingGit) || vm.shutdownDeadline || (canDiscard && !awaitingGit)) && <DropdownMenuSeparator />}
-            <DropdownMenuItem onSelect={() => fromMenu(() => setPanel("resize"))}>Next-start size…</DropdownMenuItem>
+            {!localOnly && <DropdownMenuItem onSelect={() => fromMenu(() => setPanel("resize"))}>Next-start size…</DropdownMenuItem>}
             <DropdownMenuItem onSelect={() => fromMenu(() => setPanel("lease"))}>Task leases…</DropdownMenuItem>
             <DropdownMenuItem onSelect={() => fromMenu(() => setPanel("details"))}>VM details…</DropdownMenuItem>
           </DropdownMenuContent>
@@ -300,7 +308,7 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
     <WorkspaceVmResources workspaceId={workspaceId} organizationId={organizationId} vm={vm} />
     <Dialog open={panel !== null} onOpenChange={open => { if (!open) setPanel(null); }}>
       <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto" onCloseAutoFocus={restoreFocus}>
-        {panel === "resize" && <>
+        {panel === "resize" && !localOnly && <>
           <DialogHeader>
             <DialogTitle>Next-start size for {name}</DialogTitle>
             <DialogDescription>Applies the next time this VM starts; a running VM isn't resized.</DialogDescription>
@@ -352,7 +360,9 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
             <div><dt className="text-muted-foreground">Image / plan / server</dt><dd>{vm.imageId} · {vm.planId} · {vm.providerServerId ?? "none reported"}{vm.lastReadyAt && ` · Last ready: ${vm.lastReadyAt}`}</dd></div>
           </dl>
           <div className="space-y-2 break-words text-xs text-muted-foreground">
-            {vm.kind === "primary" ? <p>Only files on this workspace's storage are kept when the VM is replaced; other disk files are deleted. Storage is charged while the VM is stopped and isn't a backup.</p> : <>
+            {vm.kind === "primary" ? <p>{localOnly
+              ? "The local disk is the only copy. Stop pauses the guest and retains billed compute; Start resumes the same VPS and generation. Reboot keeps data. Provider deletion or replacement loses it. Only separately confirmed workspace Delete destroys the VPS and disk. Next-start resizing and automatic replacement are not supported."
+              : "Only files on this workspace's storage are kept when the VM is replaced; other disk files are deleted. Storage is charged while the VM is stopped and isn't a backup."}</p> : <>
               <p>{lossDisclosure}</p>
               <p>Repository: {vm.repository ?? "unreported"} · {vm.baseRef ?? "unreported"}@{vm.baseCommit ?? "unreported"}</p>
               <p>Work branch: {vm.workBranch ?? "pending"} · Git save: {vm.gitStatus}</p>

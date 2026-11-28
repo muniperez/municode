@@ -105,7 +105,8 @@ public sealed partial class DevelopmentWorkspaceService
             || vm.QuiescedAt is null || string.IsNullOrWhiteSpace(vm.QuiescenceReceipt)
             || await HasUnresolvedTasksAsync(vm, ct))
             return false;
-        if (vm.Kind == DevelopmentWorkspaceVmKinds.Primary) return true;
+        if (vm.Kind == DevelopmentWorkspaceVmKinds.Primary)
+            return !await db.DevelopmentWorkspaces.AnyAsync(x => x.Id == vm.WorkspaceId && x.StorageLayout == 3, ct);
         var discard = vm.DiscardGeneration == vm.Generation && vm.DiscardOperationId == operation.Id
             && vm.DiscardRequestedAt is not null && !string.IsNullOrWhiteSpace(vm.DiscardRequestedBy);
         var gitSaved = vm.GitSavedGeneration == vm.Generation && vm.GitSavedOperationId == operation.Id

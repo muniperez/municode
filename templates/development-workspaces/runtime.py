@@ -753,6 +753,7 @@ FS_DELETE_ROOTS = ("repos", "home", "artifacts")
 SCRATCH_ROOT = "/var/lib/municode-scratch"
 # Storage layout 2: checkouts live on the VM disk and are bind-mounted at /workspace/repos.
 LOCAL_ROOT = "/var/lib/municode-local"
+SYSTEM_DISK_ROOT = "/var/lib/workspaces-local"
 LOCAL_FILESYSTEMS = ("ext4", "xfs", "btrfs")
 LAYOUT_MARKER = ".workspaces-layout.json"
 CHECKPOINT_STORE = ".workspaces-checkpoints"
@@ -999,6 +1000,9 @@ class Linux:
         return None
 
     def verify_workspace_mount(self):
+        if self.local_only():
+            self.verify_local_mount(writable=True)
+            return
         claim = self.config["volume"]
         source = self.mounted_source()
         require(source is not None, "Retained volume is not mounted")
@@ -1009,6 +1013,72 @@ class Linux:
 
     def local_layout(self):
         return self.config.get("storageLayout") == 2
+
+    def local_only(self):
+        return self.config.get("storageLayout") == 3
+
+    def system_disk_root(self):
+        root = Path(SYSTEM_DISK_ROOT)
+        require(self.config.get("localReposRoot", str(root / "repos")) == str(root / "repos"),
+                "Unexpected local repository root")
+        require(not self.config.get("volume"), "Local-only workspace cannot claim a volume")
+        require(root.resolve() == root and not root.is_symlink(), "Unsafe local workspace directory")
+        root.mkdir(mode=0o755, parents=True, exist_ok=True)
+        info = root.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "Unsafe local workspace directory")
+        require(info.st_dev == os.stat("/").st_dev, "Local workspace must use the system disk")
+        require(run(["findmnt", "-rn", "-T", str(root), "-o", "FSTYPE"], timeout=5) in LOCAL_FILESYSTEMS,
+                "Unsupported local workspace filesystem")
+        return root
+
+    def local_marker(self, root, create=False):
+        path = root / LAYOUT_MARKER
+        expected = dict(schemaVersion=1, storageLayout=3, vmId=self.config["vmId"],
+                        generation=self.config["generation"], kind="primary")
+        if os.path.lexists(path):
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077,
+                    "Unsafe local workspace marker")
+            require(json.loads(path.read_text()) == expected,
+                    "Local workspace belongs to another generation or layout")
+        else:
+            require(create and not any(root.iterdir()), "Unclaimed local workspace data")
+            atomic_json(path, expected)
+
+    def verify_local_mount(self, writable=None):
+        root = self.system_disk_root()
+        self.local_marker(root)
+        require(not self.workspace.is_symlink() and os.path.ismount(self.workspace),
+                "Local workspace bind mount is missing")
+        live, backing = self.workspace.stat(), root.stat()
+        require((live.st_dev, live.st_ino) == (backing.st_dev, backing.st_ino),
+                "Local workspace mount is not the system-disk tree")
+        options = run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "OPTIONS"], timeout=5).split(",")
+        require((writable is None or ("rw" if writable else "ro") in options) and
+                "nodev" in options and "nosuid" in options, "Local workspace mount options are unsafe")
+        # A nested mount could redirect any writer away from the system disk.
+        targets = run(["findmnt", "-rn", "-R", "-M", str(self.workspace), "-o", "TARGET"], timeout=5).splitlines()
+        require(targets == [str(self.workspace)], "Local workspace has unexpected nested mounts")
+
+    def mount_local(self, create=False, readonly=False):
+        root = self.system_disk_root()
+        self.local_marker(root, create=create)
+        require(not self.workspace.is_symlink(), "Workspace layout symlink")
+        if not os.path.ismount(self.workspace):
+            self.workspace.mkdir(mode=0o755, parents=True, exist_ok=True)
+            require(not any(self.workspace.iterdir()), "Refuse to hide existing workspace data")
+            run(["mount", "--bind", str(root), str(self.workspace)])
+            try:
+                run(["mount", "-o", "remount,bind,nodev,nosuid," + ("ro" if readonly else "rw"),
+                     str(self.workspace)])
+                self.verify_local_mount(writable=not readonly)
+            except (Blocked, OSError, ValueError, subprocess.SubprocessError):
+                run(["umount", str(self.workspace)], timeout=30)
+                raise
+        self.verify_local_mount(writable=None if readonly else True)
+        if readonly:
+            self.readonly()
 
     def repos_binding(self):
         claim = self.config["volume"]
@@ -1372,7 +1442,7 @@ class Linux:
     def layout(self):
         require(self.workspace.is_dir() and not self.workspace.is_symlink(), "Workspace layout symlink")
         local = self.local_layout()
-        require(local or not os.path.lexists(self.workspace / LAYOUT_MARKER),
+        require(local or self.local_only() or not os.path.lexists(self.workspace / LAYOUT_MARKER),
                 "Workspace volume keeps checkouts on the VM disk; this runtime cannot mount them")
         self.workspace.chmod(0o755)
         for relative in ("repos", "t3", "transcripts", "artifacts", "config", "home", "home/.codex"):
@@ -1423,7 +1493,8 @@ class Linux:
     def filesystem_launch(self, unit, payload, output):
         preparation = None
         require(payload.get("localRepos", False) == self.local_layout(), "Stale folder job storage layout")
-        if payload["mode"] == "delete" and payload["path"][0] == "repos" and not self.local_layout():
+        if payload["mode"] == "delete" and payload["path"][0] == "repos" and \
+                not (self.local_layout() or self.local_only()):
             require(payload.get("vmId") == self.config["vmId"] and
                     payload.get("generation") == self.config["generation"] and
                     payload["workspace"] == str(self.workspace), "Stale folder job identity")
@@ -1537,6 +1608,14 @@ class Linux:
             raise
 
     def writable(self):
+        if self.local_only():
+            if not os.path.ismount(self.workspace):
+                self.mount_local()
+            else:
+                self.verify_local_mount()
+            run(["mount", "-o", "remount,bind,rw,nodev,nosuid", str(self.workspace)])
+            self.verify_local_mount(writable=True)
+            return
         if self.config["kind"] == "primary":
             self.probe_volume(self.config["volume"])
             self.verify_owner(self.config["volume"])
@@ -1599,6 +1678,11 @@ class Linux:
     def verify_fence(self, unmounted=False):
         require("frozen 1" in Path("/sys/fs/cgroup/municodework.slice/cgroup.events").read_text(),
                 "Work cgroup is no longer frozen")
+        if self.local_only():
+            require(not unmounted, "Local-only workspace must remain on its VM")
+            self.verify_local_mount(writable=False)
+            self.verify_t3_stopped()
+            return
         result = subprocess.run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "OPTIONS"],
                                 capture_output=True, text=True, timeout=30)
         if unmounted:
@@ -1768,6 +1852,12 @@ class Linux:
                 require(state == "inactive", "Designated service did not stop cleanly")
 
     def readonly(self):
+        if self.local_only():
+            self.verify_local_mount()
+            os.sync()
+            run(["mount", "-o", "remount,bind,ro,nodev,nosuid", str(self.workspace)])
+            self.verify_local_mount(writable=False)
+            return
         if self.config["kind"] == "primary":
             expected = self.probe_volume(self.config["volume"])
             self.verify_owner(self.config["volume"])
@@ -1790,6 +1880,8 @@ class Linux:
 
     # Build-output scratch bind mounts (scratch_mounts.py) never outlive a fence or the volume.
     def scratch_helper(self, command):
+        if self.local_only():
+            return None
         if not Path(SCRATCH_HELPER).is_file():
             return None  # Image without the helper: nothing is ever mounted.
         output = run(["/usr/bin/python3", "-I", "-B", SCRATCH_HELPER, command], timeout=180)
@@ -1816,6 +1908,7 @@ class Linux:
             run(["systemctl", "start", "--no-block", *reversed(SCRATCH_UNITS)])
 
     def unmount(self):
+        require(not self.local_only(), "Local-only workspace must retain its VM and system disk")
         self.scratch_helper("unmount-all")
         if self.local_layout() and os.path.ismount(self.workspace / "repos"):
             run(["umount", str(self.workspace / "repos")])
@@ -1846,16 +1939,20 @@ class Runtime:
                    "restore", "requireFreshBackup", "ignoredDataAcknowledged", "repositories",
                    "infrastructureUnits", "stopUnits", "forbiddenPaths",
                    "startServices", "observedTerminalInputs", "storageLayout", "checkpointIntervalSeconds",
-                   "migrateStorageLayout"}
+                   "migrateStorageLayout", "localReposRoot"}
         require(not set(config) - allowed, "Unknown runtime configuration field; reject implicit credentials")
         require(config["kind"] in ("primary", "ephemeral"), "Invalid VM kind")
         require(config["uid"] == 2000 and config["gid"] == 2000, "Coding UID/GID must be 2000")
         require(config["generation"] > 0 and config["vmId"], "Invalid VM identity")
         require(Path(config["workspace"]).is_absolute(), "Absolute workspace path required")
-        require(config.get("storageLayout", 1) in (1, 2) and type(config.get("storageLayout", 1)) is int,
+        require(config.get("storageLayout", 1) in (1, 2, 3) and type(config.get("storageLayout", 1)) is int,
                 "Unknown storage layout")
         self.local = config.get("storageLayout") == 2
-        require(not self.local or config["kind"] == "primary", "Local checkouts require a primary workspace")
+        self.local_only = config.get("storageLayout") == 3
+        require(not (self.local or self.local_only) or config["kind"] == "primary",
+                "Local checkouts require a primary workspace")
+        require("localReposRoot" not in config or self.local_only and
+                config["localReposRoot"] == str(Path(SYSTEM_DISK_ROOT) / "repos"), "Unexpected local repository root")
         require(self.local or "checkpointIntervalSeconds" not in config, "Checkpoint interval requires local checkouts")
         require(type(config.get("migrateStorageLayout", False)) is bool and
                 (self.local or not config.get("migrateStorageLayout")),
@@ -1867,6 +1964,9 @@ class Runtime:
                     "Ephemeral has forbidden storage/backup/export configuration")
             require(config.get("ignoredDataAcknowledged") is True,
                     "Acknowledge loss of ignored files and all non-Git root data at launch")
+        elif self.local_only:
+            require(not any(config.get(key) for key in ("volume", "backup", "restore", "requireFreshBackup")),
+                    "Local-only workspace does not support retained-volume backup or restore")
         else:
             require(config.get("volume"), "Primary volume claim required")
             for policy in (config.get("backup", {}), config.get("restore", {})):
@@ -1890,8 +1990,8 @@ class Runtime:
         atomic_json(self.state_file, self.s)
 
     def scratch(self, step):
-        if self.local:
-            return None  # Layout 2 has no build-output relocation.
+        if self.local or self.local_only:
+            return None  # Local layouts have no build-output relocation.
         method = getattr(self.adapter, "scratch_" + step, None)
         return method() if method else None
 
@@ -1900,7 +2000,9 @@ class Runtime:
             try:
                 self.adapter.verify_workspace_mount()
             except (Blocked, OSError, ValueError, subprocess.SubprocessError) as error:
-                raise Blocked("Cannot verify the retained workspace mount", "StorageUnavailable") from error
+                reason = ("Cannot verify the local workspace mount" if self.local_only else
+                          "Cannot verify the retained workspace mount")
+                raise Blocked(reason, "StorageUnavailable") from error
 
     def receipt(self, receipt_type, operation, **extra):
         result = dict(schemaVersion=1, type=receipt_type, **self.identity(), operationId=operation,
@@ -1986,7 +2088,7 @@ class Runtime:
             record = dict(jobId=job_id, mode=mode, path=path, expect=expect,
                           unit=self.filesystem_unit(job_id), startedAt=self.clock(),
                           vmId=self.c["vmId"], generation=self.c["generation"])
-            if mode == "delete" and path[0] == "repos" and not self.local and \
+            if mode == "delete" and path[0] == "repos" and not (self.local or self.local_only) and \
                     callable(getattr(self.adapter, "filesystem_prepare", None)):
                 record["stage"] = "preparing"
             atomic_json(record_path, record)
@@ -2072,7 +2174,8 @@ class Runtime:
                         value.update(mode="delete", path=record["path"],
                                      outcome="cancelled" if code == "cancelled" else "failed",
                                      removedEntries=0, removedBytes=0, errors={code: 1})
-                if value.get("outcome") == "succeeded" and record["path"][0] == "repos" and not self.local:
+                if value.get("outcome") == "succeeded" and record["path"][0] == "repos" and \
+                        not (self.local or self.local_only):
                     # Launch can succeed before its acknowledgement/preparation is persisted.
                     finish = getattr(self.adapter, "filesystem_finish", None)
                     if finish is not None:
@@ -2115,6 +2218,58 @@ class Runtime:
                          value.get("state") in ("pending", "restarting") and
                          value.get("deadline", 0) > time.time()),
                     "T3 Connect activation is pending")
+
+    def resume_local(self, request, cancel_drain=False):
+        operation = request["operationId"]
+        require(request.get("deletionNotCommitted") is True,
+                "Local resume requires confirmation that deletion is not committed")
+        existing = self.s["receipts"].get(operation)
+        if existing and existing["type"] == "RuntimeResumed" and self.s["phase"] == "Ready":
+            rollback = (not request.get("frozenReceiptId") and not request.get("frozenOperationId") and
+                        existing.get("frozenOperationId") == operation)
+            require(rollback or existing.get("frozenReceiptId") == request.get("frozenReceiptId") and
+                    existing.get("frozenOperationId") == request.get("frozenOperationId"),
+                    "Resume operation was reused with another frozen receipt")
+            return existing
+        intent = dict(operationId=operation, frozenReceiptId=request.get("frozenReceiptId"),
+                      frozenOperationId=request.get("frozenOperationId"))
+        rollback = not intent["frozenReceiptId"] and not intent["frozenOperationId"]
+        if self.s["phase"] == "Resuming":
+            previous = self.s.get("resumeIntent") or {}
+            if rollback and previous.get("operationId") == previous.get("frozenOperationId") == operation:
+                intent = previous
+            require(self.s.get("resumeIntent") == intent, "Another operation owns the local resume")
+        else:
+            require(self.s["phase"] == "Frozen" or cancel_drain and self.s["phase"] == "Fenced",
+                    "Local resume requires a frozen generation")
+            stop = self.s.get("fenceOperation")
+            receipt = self.s["receipts"].get(stop)
+            if receipt:
+                if rollback and operation == stop:
+                    # An SSH timeout can hide a completed stop receipt from its own caller.
+                    intent.update(frozenReceiptId=receipt["receiptId"], frozenOperationId=stop)
+                require(receipt["type"] == "PrimaryQuiesced" and receipt.get("storageLayout") == 3 and
+                        receipt["receiptId"] == intent["frozenReceiptId"] and stop == intent["frozenOperationId"],
+                        "Local resume requires the current frozen receipt")
+                self.handle(dict(request, action="receipt-validate", operationId=stop,
+                                 receiptId=receipt["receiptId"]))
+            else:
+                # A failed stop can be explicitly cancelled before it produced a receipt.
+                require(stop == operation and not intent["frozenReceiptId"] and not intent["frozenOperationId"],
+                        "Only the failed stop operation can cancel its incomplete freeze")
+            self.s.update(phase="Resuming", resumeIntent=intent, receipts={})
+            self.s.pop("fenceOperation", None)
+            self.save()  # Revoke stop/deletion authority before restoring any writer.
+        self.adapter.writable()
+        self.adapter.thaw()
+        self.adapter.start_services()
+        self.s.update(phase="Ready", filesystemReadOnly=False, freezeCompleted=False)
+        self.s.pop("frozenT3State", None)
+        self.s.pop("resumeIntent", None)
+        # The receipt's save commits Ready and release proof in one atomic state replacement.
+        return self.receipt("RuntimeResumed", operation, storageLayout=3,
+                            frozenReceiptId=intent["frozenReceiptId"],
+                            frozenOperationId=intent["frozenOperationId"])
 
     def handle(self, request):
         self.validate_request(request)
@@ -2166,7 +2321,9 @@ class Runtime:
         if action == "bootstrap":
             require(self.s["phase"] in ("New", "Ready"), "Cannot bootstrap frozen runtime")
             migrated = None
-            if self.c["kind"] == "primary":
+            if self.local_only:
+                self.adapter.mount_local(create=True)
+            elif self.c["kind"] == "primary":
                 self.adapter.mount(self.c["volume"])
                 # Also rolls back a migration that never reached cutover, whatever the layout.
                 self.adapter.migrate_layout(self.local and self.c.get("migrateStorageLayout") is True)
@@ -2183,6 +2340,8 @@ class Runtime:
             self.s["phase"] = "Ready"
             self.save()
             extra = dict(storageLayoutMigration=migrated) if migrated else {}
+            if self.local_only:
+                extra["storageLayout"] = 3
             return self.receipt("BootstrapReady", operation, toolchainReinstalled=False, **extra)
         if action == "task-start":
             require(self.s["phase"] == "Ready", "Admissions fenced")
@@ -2235,6 +2394,9 @@ class Runtime:
                         **self.adapter.release_t3_terminals(self.s["tasks"]))
         if action == "cancel-drain":
             self.diagnostic_stage = "cancel-drain"
+            if self.local_only:
+                self.resume_local(dict(request, deletionNotCommitted=True), cancel_drain=True)
+                return dict(type="DrainCancelled", **self.identity())
             require(self.s["phase"] == "Fenced" and self.s.get("fenceOperation") == operation,
                     "Only an unfrozen pending drain can be cancelled")
             self.adapter.thaw()
@@ -2246,6 +2408,8 @@ class Runtime:
             return dict(type="DrainCancelled", **self.identity())
         if action == "resume":
             self.diagnostic_stage = "resume"
+            if self.local_only:
+                return self.resume_local(request)
             require(self.s["phase"] == "Frozen" and self.s.get("fenceOperation") == operation and
                     request.get("deletionNotCommitted") is True,
                     "Only an explicitly cancelled, not-delete-committed frozen VM can resume")
@@ -2278,6 +2442,8 @@ class Runtime:
                 require(action in ("git-save", "discard"), "Ephemeral requires Git save or explicit discard")
             else:
                 require(action == "quiesce", "Primary requires retained-volume quiescence")
+            require(not self.local_only or not request.get("backupRequired"),
+                    "Local-only workspace does not support retained-volume backup")
             if self.s.get("fenceOperation") not in (None, operation):
                 raise Blocked("Another operation owns the freeze; stale operation")
             # Folder size and deletion jobs must have exited before any freeze evidence is taken.
@@ -2387,6 +2553,10 @@ class Runtime:
                 backup = self.backup(operation)
                 require(backup["type"] == "PrimaryBackup",
                         "Encrypted backup awaits durable off-host acknowledgement; export then backup-ack")
+            if self.local_only:
+                return self.receipt("PrimaryQuiesced", operation, storageLayout=3, unmounted=False,
+                                    t3State=self.s["frozenT3State"],
+                                    t3SnapshotSequence=self.s["freezeHttpSequence"])
             self.adapter.unmount()
             self.s["phase"] = "Quiesced"
             self.save()
@@ -2402,7 +2572,15 @@ class Runtime:
                     and receipt["receiptId"] == request.get("receiptId"), "Stale receipt")
             require(self.s.get("fenceOperation") == operation, "Freeze operation changed")
             self.adapter.idle(self.s["tasks"])
-            self.adapter.verify_fence(unmounted=receipt["type"] == "PrimaryQuiesced")
+            self.adapter.verify_fence(unmounted=receipt["type"] == "PrimaryQuiesced" and not self.local_only)
+            if self.local_only:
+                require(receipt.get("storageLayout") == 3 and receipt.get("unmounted") is False and
+                        not any(key in receipt for key in ("filesystemUuid", "volume", "checkpoint", "backup")),
+                        "Invalid local-only quiescence receipt")
+                require(self.s["phase"] == "Frozen" and self.s.get("freezeCompleted") and
+                        self.s.get("filesystemReadOnly") and
+                        self.adapter.verify_t3_snapshot(None) == self.s["frozenT3State"],
+                        "Local-only quiescence state changed")
             if self.local and receipt["type"] == "PrimaryQuiesced":
                 checkpoint = self.s.get("reposCheckpoint")
                 require(receipt.get("storageLayout") == 2 and checkpoint and
@@ -2414,9 +2592,11 @@ class Runtime:
             return dict(type="ReceiptValid", receiptId=receipt["receiptId"], **self.identity(),
                         operationId=operation)
         if action == "backup":
+            require(not self.local_only, "Local-only workspace does not support retained-volume backup")
             require(self.s["phase"] == "Frozen", "Backup requires a frozen, stopped, read-only primary")
             return self.backup(operation)
         if action == "backup-ack":
+            require(not self.local_only, "Local-only workspace does not support retained-volume backup")
             require(self.c["kind"] == "primary" and self.s["phase"] == "Frozen",
                     "Only a frozen primary accepts an off-host backup acknowledgement")
             prepared = self.s.get("preparedBackup")
@@ -2439,6 +2619,7 @@ class Runtime:
             (self.root / prepared["objectId"]).unlink(missing_ok=True)
             return result
         if action == "restore":
+            require(not self.local_only, "Local-only workspace does not support retained-volume restore")
             require(self.c["kind"] == "primary" and self.s["phase"] == "New",
                     "Restore only into a new, separate primary target")
             return self.restore(request)
@@ -2472,6 +2653,8 @@ class Runtime:
         return result
 
     def backup_status(self):
+        if self.local_only:
+            return dict(state="Unsupported", reason="Local-only system disk has no retained-volume backup")
         if self.c["kind"] == "ephemeral":
             return dict(state="Forbidden")
         last = self.s.get("lastBackup")
@@ -2489,6 +2672,7 @@ class Runtime:
         return result
 
     def backup(self, operation):
+        require(not self.local_only, "Local-only workspace does not support retained-volume backup")
         require(self.c["kind"] == "primary", "No ephemeral backup capability")
         require(self.s.get("freezeCompleted"), "Backup requires completed service/data quiescence")
         policy = self.c.get("backup")
@@ -2558,6 +2742,8 @@ class Runtime:
                 encrypted.unlink(missing_ok=True)
 
     def restore(self, request):
+        require(not self.local_only and request.get("backupReceipt", {}).get("storageLayout") != 3,
+                "Local-only workspace does not support retained-volume restore")
         source = request.get("backupReceipt", {})
         require(request.get("authorizedRestore") is True, "Explicit restore authorization required")
         require(source.get("type") == "PrimaryBackup" and source.get("kind") == "primary",
@@ -2596,6 +2782,7 @@ class Runtime:
                             targetVolumeId=target["providerVolumeId"])
 
     def restore_import(self, operation, stream):
+        require(not self.local_only, "Local-only workspace does not support retained-volume restore")
         require(self.c["kind"] == "primary" and self.s["phase"] == "RestoreReady" and
                 self.s["restoreOperation"] == operation, "No authenticated restore admission")
         self.require_workspace()
@@ -2669,6 +2856,7 @@ class Runtime:
             raise
 
     def export_backup(self, receipt_id, stream):
+        require(not self.local_only, "Local-only workspace does not support retained-volume backup")
         require(self.c["kind"] == "primary" and self.s["phase"] == "Frozen",
                 "Backup export only available on a frozen primary")
         receipt = self.s.get("preparedBackup")
@@ -2921,6 +3109,22 @@ def mount_for_services(config, state_dir):
                     ("fenceOperation", "freezeCompleted", "filesystemReadOnly")),
                 "Retained mount recovery requires an unfenced ready generation")
 
+    if config.get("storageLayout") == 3:
+        value = state()
+        if value["phase"] == "Resuming":
+            # Resume holds the control lock and has already restored writable storage.
+            adapter.verify_local_mount(writable=True)
+            return
+        require_recovery_authority()
+        if os.path.ismount(config["workspace"]):
+            adapter.verify_local_mount(writable=True)
+            return
+        with (state_dir / "control.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            require_recovery_authority()
+            adapter.mount_local()
+        return
+
     if adapter.mounted_source() is not None:
         # Explicit bootstrap and resume already mounted the volume. Never take the
         # control lock here: resume can be waiting on systemctl start.
@@ -2951,8 +3155,28 @@ def mount_for_services(config, state_dir):
                 raise
 
 
+def recover_local_at_boot(config, state_dir):
+    """Rebuild volatile bind/freezer state without reopening stopped guest admissions."""
+    if config.get("storageLayout") != 3 or not (Path(state_dir) / "state.json").exists():
+        return
+    with (Path(state_dir) / "control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        value = load_config(Path(state_dir) / "state.json")
+        require(value["identity"] == {key: config[key] for key in ("vmId", "generation", "kind")} and
+                value["configDigest"] == digest(config), "Local recovery requires the bootstrapped generation")
+        if value["phase"] == "New":
+            return
+        adapter = Linux(config)
+        stopped = value["phase"] != "Ready" or any(value.get(key) for key in
+                     ("fenceOperation", "freezeCompleted", "filesystemReadOnly"))
+        adapter.mount_local(readonly=stopped)
+        if stopped:
+            adapter.freeze()
+
+
 def serve(config, state_dir, socket_path):
     require(os.geteuid() == 0, "Agent requires root")
+    recover_local_at_boot(config, state_dir)
     sock = Path(socket_path)
     require(not sock.exists(), "Control socket already exists; investigate stale agent")
     sock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

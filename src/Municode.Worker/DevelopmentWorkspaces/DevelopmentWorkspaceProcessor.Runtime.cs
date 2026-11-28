@@ -174,8 +174,10 @@ public sealed partial class DevelopmentWorkspaceProcessor
         if (route.RevokedAt is not null)
         {
             var stop = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == operationId, ct);
-            if (!allowRevive || fresh.QuiescedGeneration is not null || stop.Kind != "stop" ||
-                stop.Generation != fresh.Generation || stop.Step is not ("wait-for-save" or "wait-for-tasks"))
+            var resumeLocal = LocalOnly(workspace, fresh) && stop.Kind == "resume-local" &&
+                stop.Step == "session" && fresh.DesiredState == "running";
+            if (!allowRevive || fresh.QuiescedGeneration is not null || stop.Generation != fresh.Generation ||
+                (!resumeLocal && (stop.Kind != "stop" || stop.Step is not ("wait-for-save" or "wait-for-tasks"))))
                 throw new InvalidOperationException("A fenced workspace route cannot be revived by monitoring.");
             route.RevokedAt = null;
         }

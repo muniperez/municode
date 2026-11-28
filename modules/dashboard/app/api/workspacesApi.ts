@@ -28,6 +28,7 @@ export function createDevelopmentWorkspace(request: {
   volumeSizeGb: number;
   idempotencyKey: string;
   startPrimaryVm?: boolean;
+  externalStorage?: boolean;
 }) {
   return apiRequest<DevelopmentWorkspace>("/api/development-workspaces", {
     method: "POST",

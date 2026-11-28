@@ -60,12 +60,114 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
 
     private WorkspaceDbContext Context() => new(new DbContextOptionsBuilder<WorkspaceDbContext>().UseSqlite(connection).Options);
     private static CreateDevelopmentWorkspaceRequest Create(string name = "Test", string key = "create") =>
-        new("org", name, "qualified", "standard", "plan", 20, key);
+        new("org", name, "qualified", "standard", "plan", 20, key, ExternalStorage: true);
     private static LaunchEphemeralDevelopmentWorkspaceVmRequest Launch(string key = "launch") =>
         new("qualified", "standard", "plan", "https://git.example.test/team/repo.git", "refs/heads/main",
             new string('b', 40), true, true, key);
     private async Task<DevelopmentWorkspace> Workspace() => await Service().CreateAsync(Create(), "actor", default);
     private static DevelopmentWorkspaceVm Primary(DevelopmentWorkspace workspace) => workspace.Vms.Single(x => x.Kind == "primary");
+
+    [Theory]
+    [InlineData(CloudProvider.Hetzner)]
+    [InlineData(CloudProvider.DigitalOcean)]
+    [InlineData(CloudProvider.Vultr)]
+    public async Task NewPrimariesDefaultToLocalDiskWithoutVolumePricingAndStorageIsExplicitOptIn(CloudProvider provider)
+    {
+        (await db.ProviderAccounts.SingleAsync()).ProviderType = provider;
+        await db.SaveChangesAsync();
+        policy.VolumeMonthlyRatePerGb = 0;
+        var request = Create() with { ExternalStorage = false, VolumeSizeGb = 0, StartPrimaryVm = true };
+        var workspace = await Service().CreateAsync(request, "actor", default);
+        Assert.Equal(3, workspace.StorageLayout);
+        Assert.Equal("local", workspace.VolumeStatus);
+        Assert.Equal(0, workspace.VolumeSizeGb);
+        Assert.Null(workspace.ProviderVolumeId);
+        Assert.Null(workspace.CheckpointStatus);
+        var response = Service().ToResponse(workspace);
+        Assert.Equal(0, response.EstimatedMonthlyStorage);
+        Assert.Equal(72, response.EstimatedMonthlyCompute);
+        Assert.True((await Service().GetSelectionsAsync("org", null, default)).Available);
+        Assert.Equal(workspace.Id, (await Service().CreateAsync(request, "actor", default)).Id);
+        await AssertCode("workspace_idempotency_conflict", () =>
+            Service().CreateAsync(request with { ExternalStorage = true, VolumeSizeGb = 20 }, "actor", default));
+        await AssertCode("workspace_policy_invalid", () => Service().CreateAsync(Create("External", "external"), "actor", default));
+        policy.VolumeMonthlyRatePerGb = .1m;
+        var retained = await Service().CreateAsync(Create("External", "external"), "actor", default);
+        Assert.Equal(1, retained.StorageLayout);
+        Assert.Equal(2, Service().ToResponse(retained).EstimatedMonthlyStorage);
+    }
+
+    [Fact]
+    public async Task StoppedLocalPrimaryResumesTheSameBilledServerAndCannotBeAutomaticallyReplaced()
+    {
+        var workspace = await Service().CreateAsync(Create() with { ExternalStorage = false }, "actor", default);
+        workspace = await Service().StartAsync(workspace.Id, "org", default);
+        var vm = Primary(workspace);
+        var start = await db.DevelopmentWorkspaceOperations.SingleAsync();
+        start.Status = "completed";
+        vm.ProviderServerId = "local-server"; vm.Phase = "ready"; vm.LastHeartbeatAt = clock.GetUtcNow();
+        await db.SaveChangesAsync();
+        workspace = await Service().StopAsync(workspace.Id, "org", default);
+        vm = Primary(workspace);
+        var stop = await Service().ClaimOperationAsync("fixture", default);
+        Assert.NotNull(stop);
+        await Service().UpdateClaimedOperationAsync(stop.Id, stop.LeaseToken!, (_, machine, _) =>
+        {
+            machine.QuiescedAt = clock.GetUtcNow(); machine.QuiescedGeneration = machine.Generation;
+            machine.QuiescedOperationId = stop.Id; machine.QuiescenceReceipt = "{}";
+        }, default);
+        vm = Primary((await Service().GetAsync(workspace.Id, "org", default))!);
+        Assert.False(await Service().CanDeleteComputeAsync(vm, stop, default));
+        var queued = Primary(await Service().StartAsync(workspace.Id, "org", default));
+        Assert.True(queued.StartAfterStop);
+        Assert.Equal(stop.Id, queued.OperationId);
+        Assert.Equal(1, queued.Generation);
+        await Service().UpdateClaimedOperationAsync(stop.Id, stop.LeaseToken!, (operation, machine, _) =>
+        {
+            operation.Status = "completed"; machine.Phase = "stopped"; machine.GatewayReady = false;
+        }, default);
+        var stopped = (await Service().GetAsync(workspace.Id, "org", default))!;
+        Assert.Equal(72, Service().ToResponse(stopped).EstimatedMonthlyCompute);
+        Assert.Equal(0, Service().ToResponse(stopped).EstimatedMonthlyStorage);
+        await AssertCode("workspace_local_resize_unsupported", () => Service().ResizeAsync(workspace.Id, "org", vm.Id,
+            new(1, "qualified", "heavy", "heavy-plan"), default));
+        workspace = await Service().StartAsync(workspace.Id, "org", default);
+        vm = Primary(workspace);
+        Assert.Equal(1, vm.Generation);
+        Assert.Equal("local-server", vm.ProviderServerId);
+        Assert.True(vm.ComputeReserved);
+        Assert.False(vm.StartAfterStop);
+        Assert.Equal(start.Id, vm.AllocationOperationId);
+        Assert.Equal("resume-local", (await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == vm.OperationId)).Kind);
+        var resumedResponse = await Service().ToDetailResponseAsync(workspace, default);
+        Assert.Equal("setting_up", Assert.Single(resumedResponse.Vms!).StartupStage);
+        Assert.Equal("pending", Assert.Single(resumedResponse.Vms!).StartupOperationStatus);
+        Assert.Equal(vm.OperationId, Primary(await Service().StartAsync(workspace.Id, "org", default)).OperationId);
+    }
+
+    [Fact]
+    public async Task MissingLocalVpsCannotBeReplacedAndLocalDeletionRequiresStopAndConfirmation()
+    {
+        var workspace = await Service().CreateAsync(Create() with { ExternalStorage = false, StartPrimaryVm = true }, "actor", default);
+        await AssertCode("workspace_delete_confirmation_required", () => Service().DeleteAsync(workspace.Id, "org", false, "actor", default));
+        await AssertCode("workspace_delete_requires_stop", () => Service().DeleteAsync(workspace.Id, "org", true, "actor", default));
+        var vm = await db.DevelopmentWorkspaceVms.SingleAsync();
+        vm.Phase = "stopped"; vm.DesiredState = "stopped";
+        var operation = await db.DevelopmentWorkspaceOperations.SingleAsync();
+        operation.Status = "completed";
+        await db.SaveChangesAsync();
+        await AssertCode("workspace_local_compute_required", () => Service().StartAsync(workspace.Id, "org", default));
+        await AssertCode("workspace_local_compute_required", () => Service().DeleteAsync(workspace.Id, "org", true, "actor", default));
+        Assert.Single(await db.DevelopmentWorkspaceOperations.ToListAsync());
+        vm = await db.DevelopmentWorkspaceVms.SingleAsync();
+        vm.ProviderServerId = "local-server"; vm.QuiescedGeneration = 1;
+        vm.QuiescedOperationId = "stopped-op"; vm.QuiescenceReceipt = "{}";
+        await db.SaveChangesAsync();
+        workspace = await Service().DeleteAsync(workspace.Id, "org", true, "actor", default);
+        Assert.Equal("deleting", workspace.VolumeStatus);
+        Assert.True(Primary(workspace).ComputeReserved);
+        Assert.Equal("delete-workspace", (await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == Primary(workspace).OperationId)).Kind);
+    }
 
     [Fact]
     public async Task DiscoveryReturnsStableCompatibleSubmissionIdsAndLabelsWithoutTrackingOrMutating()
@@ -1366,7 +1468,6 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
         policy.PricingUpdatedAt = null;
         var error = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() => Workspace());
         Assert.Equal("workspace_policy_invalid", error.Code);
-        Assert.Contains("DevelopmentWorkspaces:VolumeMonthlyRatePerGb", error.Message);
         Assert.Contains("DevelopmentWorkspaces:PricingUpdatedAt", error.Message);
         Assert.Empty(await db.DevelopmentWorkspaces.ToListAsync());
     }

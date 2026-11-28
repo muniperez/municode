@@ -20,7 +20,7 @@ public sealed partial class DevelopmentWorkspaceApiTests
         var workspace = await Create(owner);
         Assert.Null(workspace.IdleTimeoutMinutes);
         Assert.Equal(360, workspace.EffectiveIdleTimeoutMinutes);
-        var request = Request();
+        var request = Request() with { ExternalStorage = false };
         string readToken;
         await using (var scope = factory.Services.CreateAsyncScope())
         {
@@ -48,8 +48,11 @@ public sealed partial class DevelopmentWorkspaceApiTests
         Assert.Equal(90, (await reader.GetFromJsonAsync<DevelopmentWorkspaceResponse>(url))!.IdleTimeoutMinutes);
         var listed = Assert.Single((await reader.GetFromJsonAsync<DevelopmentWorkspaceResponse[]>($"{Root}?organizationId=org"))!);
         Assert.Equal(90, listed.EffectiveIdleTimeoutMinutes);
-        var replay = await Create(owner);
+        using var replayResponse = await owner.PostAsJsonAsync(Root, request);
+        Assert.Equal(HttpStatusCode.Created, replayResponse.StatusCode);
+        var replay = (await replayResponse.Content.ReadFromJsonAsync<DevelopmentWorkspaceResponse>())!;
         Assert.Equal(workspace.Id, replay.Id);
+        Assert.Equal(1, replay.StorageLayout);
         Assert.Equal(90, replay.IdleTimeoutMinutes);
         Assert.Equal(HttpStatusCode.BadRequest, (await owner.PutAsJsonAsync(settings, new { })).StatusCode);
 

@@ -34,6 +34,8 @@ public sealed class CliWorkspaceLifecycleTests
             create.Body.Value.GetProperty("idempotencyKey").GetString());
         Assert.False(create.Body.Value.TryGetProperty("startPrimaryVm", out _));
         Assert.False(create.Body.Value.TryGetProperty("keepRunning", out _));
+        Assert.False(create.Body.Value.TryGetProperty("externalStorage", out _));
+        Assert.Equal(0, create.Body.Value.GetProperty("volumeSizeGb").GetInt32());
 
         Assert.Equal(CliExitCodes.Success, await context.Run("status", "workspace", "--organization", "org"));
         Assert.Equal(CliExitCodes.Success, await context.Run("vms", "workspace", "--organization", "org"));
@@ -42,6 +44,90 @@ public sealed class CliWorkspaceLifecycleTests
         Assert.Contains("Git-only", context.Console.Output);
         Assert.Contains("generation=3", context.Console.Output);
         Assert.DoesNotContain("synthetic-token", context.Console.Output);
+    }
+
+    [Fact]
+    public async Task LocalCreateNeedsNoVolumeSizeAndExplainsPersistentBilling()
+    {
+        using var context = new CliTestContext();
+        context.Handler.StorageLayout = 3;
+        Assert.Equal(CliExitCodes.Success, await context.Run("create", "--name", "Coding", "--image", "image",
+            "--profile", "Standard", "--plan", "plan"));
+        var body = context.Handler.Requests.Last().Body!.Value;
+        Assert.Equal(0, body.GetProperty("volumeSizeGb").GetInt32());
+        Assert.False(body.TryGetProperty("externalStorage", out _));
+        Assert.Contains("no separate storage charge", context.Console.Output);
+        Assert.Contains("compute billing continues while stopped", context.Console.Output);
+        Assert.Contains("Start resumes the same server and generation", context.Console.Output);
+        Assert.DoesNotContain("storage charges continue", context.Console.Output);
+    }
+
+    [Fact]
+    public async Task ExternalStorageRequiresOptInAndSendsTheSelectedSize()
+    {
+        using var context = new CliTestContext();
+        Assert.Equal(CliExitCodes.Success, await context.Run("create", "--name", "Coding", "--image", "image",
+            "--profile", "Standard", "--plan", "plan", "--external-storage", "--volume-gb", "40"));
+        var body = context.Handler.Requests.Last().Body!.Value;
+        Assert.True(body.GetProperty("externalStorage").GetBoolean());
+        Assert.Equal(40, body.GetProperty("volumeSizeGb").GetInt32());
+        Assert.Contains("External storage is billed while stopped", context.Console.Output);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("9")]
+    [InlineData("10001")]
+    public async Task ExternalStorageValidatesRequiredSize(string? size)
+    {
+        using var context = new CliTestContext();
+        var args = new List<string> { "create", "--name", "Coding", "--image", "image",
+            "--profile", "Standard", "--plan", "plan", "--external-storage" };
+        if (size is not null) args.AddRange(["--volume-gb", size]);
+        Assert.Equal(CliExitCodes.ValidationError, await context.Run([.. args]));
+        Assert.DoesNotContain(context.Handler.Requests, request => request.Method == "POST");
+    }
+
+    [Fact]
+    public async Task StoppedLocalStatusShowsReservedComputeCostAndNoRetainedVolume()
+    {
+        using var context = new CliTestContext();
+        context.Handler.StorageLayout = 3;
+        Assert.Equal(CliExitCodes.Success, await context.Run("stop", "workspace"));
+        Assert.Contains("stopped/stopped; generation=3", context.Console.Output);
+        Assert.Contains("estimated compute 36.00/month", context.Console.Output);
+        Assert.Contains("reserved=True", context.Console.Output);
+        Assert.Contains("retained billed VPS even while stopped", context.Console.Output);
+        Assert.Contains("no separate storage charge", context.Console.Output);
+        Assert.DoesNotContain("retained primary volume", context.Console.Output);
+        Assert.Contains("Provider deletion or replacement loses the only copy", context.Console.Output);
+        Assert.Equal("POST", context.Handler.Requests.Last().Method);
+        Assert.DoesNotContain(context.Handler.Requests, request => request.Method == "DELETE");
+    }
+
+    [Fact]
+    public async Task LocalDeleteStillRequiresSeparateConfirmationAndWarnsOfOnlyCopyLoss()
+    {
+        using var context = new CliTestContext();
+        context.Handler.StorageLayout = 3;
+        Assert.Equal(CliExitCodes.ValidationError, await context.Run("delete", "workspace"));
+        Assert.Empty(context.Handler.Requests);
+        Assert.Equal(CliExitCodes.Success, await context.Run("delete", "workspace", "--confirm-permanent-deletion"));
+        Assert.Equal("DELETE", context.Handler.Requests.Last().Method);
+        Assert.Contains("only copy for local-only storage", context.Console.Output);
+        Assert.Contains("Stop and reboot preserve local data; Delete does not", context.Console.Output);
+    }
+
+    [Fact]
+    public async Task LocalDeletionInProgressDoesNotNeedVolumeStatus()
+    {
+        using var context = new CliTestContext();
+        context.Handler.StorageLayout = 3;
+        context.Handler.WorkspacePhase = "deleting";
+        context.Handler.VolumeStatus = "not_applicable";
+        Assert.Equal(CliExitCodes.Success, await context.Run("status", "workspace"));
+        Assert.Contains("Permanent deletion is in progress", context.Console.Output);
+        Assert.DoesNotContain("Primary storage:", context.Console.Output);
     }
 
     [Fact]

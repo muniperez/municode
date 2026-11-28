@@ -50,7 +50,7 @@ function workspace(id, name, vms, overrides = {}) {
     volumeSizeGb: 20, desiredState: "running", phase: "ready", generation: 1, estimatedMonthlyCompute: 9.13,
     estimatedMonthlyStorage: 1.6, currency: "EUR", pricingUpdatedAt: "2026-11-01T00:00:00Z", revision: 1,
     createdAt: iso(600), updatedAt: iso(5), primaryVmId: vms.find(item => item.kind === "primary")?.id ?? null,
-    volumeStatus: "attached", effectiveIdleTimeoutMinutes: 30, vms, ...overrides,
+    storageLayout: 1, volumeStatus: "attached", effectiveIdleTimeoutMinutes: 30, vms, ...overrides,
   };
 }
 
@@ -109,7 +109,10 @@ function createApi({ role = "owner", workspaces = seed(), selections } = {}) {
         if (!state.gitRepaired) return apiError(409, "git_push_rejected", "The remote still rejects the work branch push.");
         Object.assign(target, { phase: "stopped", gitStatus: "saved", errorCode: null, errorMessage: null, computeReserved: false,
           verifiedRemoteRef: "refs/heads/municode/task-2", verifiedRemoteCommit: sha });
-      } else Object.assign(target, { desiredState: "stopped", phase: "draining", errorCode: null, errorMessage: null });
+      } else if (item.storageLayout === 3 && target.kind === "primary")
+        Object.assign(target, { desiredState: "stopped", phase: "stopped", errorCode: null, errorMessage: null,
+          computeReserved: true });
+      else Object.assign(target, { desiredState: "stopped", phase: "draining", errorCode: null, errorMessage: null });
     } else if (operation === "discard") {
       if (body.discardLocalData !== true || body.acknowledgeIgnoredDataLoss !== true) return apiError(400, "invalid_request", "Discard needs both confirmations.");
       Object.assign(target, { desiredState: "stopped", phase: "deleting", gitStatus: "discarded" });
@@ -171,8 +174,11 @@ function createApi({ role = "owner", workspaces = seed(), selections } = {}) {
         const primary = vm({ id: `vm-${body.name}`, phase: body.startPrimaryVm ? "provisioning" : "stopped",
           desiredState: body.startPrimaryVm ? "running" : "stopped", startupStage: body.startPrimaryVm ? "preparing_vm" : null,
           startupOperationStatus: body.startPrimaryVm ? "running" : null, lastActivityAt: null, computeReserved: !!body.startPrimaryVm });
-        state.workspaces.push(workspace(id, body.name, [primary], { volumeSizeGb: body.volumeSizeGb, createdAt: iso(0),
-          estimatedMonthlyStorage: body.volumeSizeGb * 0.08, phase: primary.phase, desiredState: primary.desiredState }));
+        const externalStorage = body.externalStorage === true;
+        state.workspaces.push(workspace(id, body.name, [primary], {
+          storageLayout: externalStorage ? 1 : 3, volumeSizeGb: externalStorage ? body.volumeSizeGb : 0, createdAt: iso(0),
+          estimatedMonthlyStorage: externalStorage ? body.volumeSizeGb * 0.08 : 0,
+          phase: primary.phase, desiredState: primary.desiredState }));
         state.creates.set(body.idempotencyKey, id);
         return { status: 201, json: clone(find(id)) };
       }
@@ -186,7 +192,8 @@ function createApi({ role = "owner", workspaces = seed(), selections } = {}) {
     if (operation === "stop-all" && method === "POST") {
       for (const target of item.vms) {
         if (target.desiredState === "stopped" || target.phase === "awaiting_git_save") continue;
-        Object.assign(target, { desiredState: "stopped", phase: "draining" });
+        Object.assign(target, { desiredState: "stopped",
+          phase: item.storageLayout === 3 && target.kind === "primary" ? "stopped" : "draining" });
         bump(item, target);
       }
       return { json: clone(item) };
@@ -340,12 +347,16 @@ const scenarios = [
     await trigger.focus();
     await page.keyboard.press("Enter");
     const dialog = page.getByRole("dialog", { name: "Create workspace" });
-    await expect(dialog.getByRole("note", { name: "Automatic start" })).toContainText("Creating starts the primary VM automatically");
+    await expect(dialog.getByText("Its primary VM starts automatically after you create it.")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(trigger).toBeFocused();
     await trigger.click();
     await dialog.getByRole("textbox", { name: "Name" }).fill("delta-web");
     await expect(dialog.getByText("EU standard · eu-central")).toBeVisible();
+    await expect(dialog.getByRole("region", { name: "Summary" })).toContainText("even while stopped");
+    await expect(dialog.getByRole("group", { name: "Projected monthly cost" })).toBeHidden();
+    await dialog.getByRole("button", { name: "Details" }).click();
+    await expect(dialog.getByRole("group", { name: "Projected monthly cost" })).toContainText("no separate storage charge");
     // The first response is lost after the server created the workspace; the retry must reuse the same key.
     api.state.once.push({ method: "POST", path: /^\/api\/development-workspaces$/, respond: (_, created) => {
       created();
@@ -360,7 +371,7 @@ const scenarios = [
     assert.equal(creates.length, 2);
     assert.equal(creates[0].body.idempotencyKey, creates[1].body.idempotencyKey);
     assert.deepEqual({ ...creates[1].body, idempotencyKey: undefined }, { organizationId, name: "delta-web",
-      imageId: option.imageId, profile: option.profile, planId: option.planId, volumeSizeGb: 20, startPrimaryVm: true,
+      imageId: option.imageId, profile: option.profile, planId: option.planId, volumeSizeGb: 0, startPrimaryVm: true,
       idempotencyKey: undefined });
     assert.equal(api.state.workspaces.filter(item => item.name === "delta-web").length, 1);
     const card = vmCard(page, "vm-delta-web");
@@ -368,6 +379,9 @@ const scenarios = [
     await page.screenshot({ path: join(artifacts, "create-starting.png") });
     await expect(card.getByRole("button", { name: "Open instance T3" })).toBeEnabled({ timeout: 30_000 });
     await expect(card.getByText("Running", { exact: true })).toBeVisible();
+    assert.equal(api.find("ws-delta-web").storageLayout, 3);
+    assert.equal(api.find("ws-delta-web").estimatedMonthlyStorage, 0);
+    await expect(card.getByRole("note")).toContainText("compute billing continues while stopped");
     // Startup was followed by reads only: no lifecycle calls, launches or duplicate starts.
     assert.deepEqual(api.mutations(), ["POST /api/development-workspaces", "POST /api/development-workspaces"]);
     const popupPromise = context.waitForEvent("page");
@@ -385,11 +399,11 @@ const scenarios = [
     assert.deepEqual(api.state.launches.map(({ vmId, generation, service }) => [vmId, generation, service]),
       [["vm-delta-web", 1, "t3"], ["vm-delta-web", 1, "web"]]);
     await card.getByRole("button", { name: "More actions for Primary VM" }).click();
+    await expect(page.getByRole("menuitem", { name: "Next-start size…" })).toHaveCount(0);
     await page.getByRole("menuitem", { name: "Stop VM" }).click();
-    await expect(card.getByRole("button", { name: "Start VM after it stops" })).toBeVisible();
-    api.find("ws-delta-web").vms[0].phase = "stopped";
-    api.find("ws-delta-web").vms[0].computeReserved = false;
-    api.find("ws-delta-web").revision += 1;
+    await expect(card.getByRole("button", { name: "Start VM", exact: true })).toBeVisible();
+    assert.equal(api.find("ws-delta-web").vms[0].computeReserved, true);
+    assert.equal(api.find("ws-delta-web").vms[0].generation, 1);
     await page.getByRole("button", { name: "Workspace actions" }).click();
     await page.getByRole("menuitem", { name: "Refresh status" }).click();
     await expect(card.getByRole("button", { name: "Start VM", exact: true })).toBeEnabled();
@@ -399,8 +413,8 @@ const scenarios = [
     await page.getByRole("link", { name: "delta-web" }).click();
     await expect(vmCard(page, "vm-delta-web").getByRole("button", { name: "Start VM", exact: true })).toBeEnabled();
     await page.getByRole("tab", { name: "Storage & costs" }).click();
-    await expect(page.getByText("1.60 EUR", { exact: true })).toBeVisible();
-    await expect(page.getByRole("cell", { name: "Not allocated" })).toBeVisible();
+    await expect(page.getByText("0.00 EUR", { exact: true })).toBeVisible();
+    await expect(page.getByRole("cell", { name: "Allocated · billed even while stopped" })).toBeVisible();
     assert.equal(api.mutations().length, stopped);
     assert.deepEqual(api.mutations().slice(2), [
       "POST /api/development-workspaces/ws-delta-web/vms/vm-delta-web/launch#1",

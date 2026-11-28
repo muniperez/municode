@@ -30,7 +30,8 @@ public sealed record CreateDevelopmentWorkspaceRequest(
     int VolumeSizeGb, string IdempotencyKey,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? IdleTimeoutMinutes = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool KeepRunning = false,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool StartPrimaryVm = false);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool StartPrimaryVm = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ExternalStorage = false);
 public sealed record UpdateDevelopmentWorkspaceIdleTimeoutRequest(int? IdleTimeoutMinutes, bool KeepRunning = false);
 public sealed record DevelopmentWorkspaceGenerationRequest(long Generation);
 public sealed record DevelopmentWorkspaceResizeRequest(long Generation, string ImageId, string Profile, string PlanId);
