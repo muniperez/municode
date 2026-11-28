@@ -338,9 +338,16 @@ class RetainedPostgresTests(unittest.TestCase):
 
     def test_target_must_preserve_database_and_secret_mount_contract(self):
         config = self.fake.postgres_spec
+        postgres = config["services"]["postgres"]
+        normalized = config | {"services": {"postgres": postgres | {"secrets": [
+            {"source": "postgres-admin-password", "target": "/run/secrets/postgres-admin-password"},
+        ]}}}
+        self.assertEqual(self.host.secrets / "postgres-admin-password",
+                         deploy_host.postgres_mount_contract(self.host, normalized, self.installation))
         for field, value in (
             ("volumes", [{"type": "volume", "source": "foreign", "target": "/var/lib/postgresql/data"}]),
             ("secrets", [{"source": "foreign"}]),
+            ("secrets", [{"source": "postgres-admin-password", "target": "/foreign"}]),
         ):
             with self.subTest(field=field):
                 target = config | {"services": {"postgres": config["services"]["postgres"] | {field: value}}}
