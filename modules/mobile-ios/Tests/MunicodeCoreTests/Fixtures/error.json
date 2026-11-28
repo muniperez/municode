@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "workspace_volume_size_invalid",
+    "message": "Volume size must be 10–10,000 GB.",
+    "details": [{ "field": "volumeSizeGb", "message": "Must be between 10 and 10000." }]
+  }
+}

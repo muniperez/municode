@@ -80,13 +80,13 @@ All JSON payloads use camelCase (`JsonNamingPolicy.CamelCase` in `WorkspacesApiS
 | :--- | :--- | :--- | :--- |
 | Console discovery | `GET <consoleUrl>/runtime-config.json` | `{ apiBaseUrl, sourceUrl, auth: { origin, capabilitiesUrl } }` | `packaging/bundle/Caddyfile` |
 | Liveness / Readiness | `GET <apiUrl>/health/ready` | `200 { status: "ready" }` or `503` | `HealthController.cs` |
-| Capabilities | `GET <apiUrl>/api/account/capabilities` | `{ password, google, emailRecovery, bootstrapState, keepSignedIn }`. If `bootstrapState != "ready"`, block sign-in and instruct operator to complete setup on console. | `AccountController.cs` |
+| Capabilities | `GET <apiUrl>/api/account/capabilities` | `{ password, google, passkey, emailRecovery, bootstrapState, keepSignedIn }`; `503 auth_unavailable` when auth is not configured. If `bootstrapState != "ready"`, block sign-in and instruct operator to complete setup on console. | `AccountController.cs` |
 
 ### 4.2 Authentication (Zero-Backend-Changes Path)
 | Method | Endpoints | Constraints in Code |
 | :--- | :--- | :--- |
 | **CLI Device Login (Browser)** | `POST /api/cli-login-sessions` → `{ sessionId, loginUrl, status, expiresAt }` (10 min expiry). Open `loginUrl` in `SFSafariViewController` / `CustomTabsIntent`. Poll `POST /api/cli-login-sessions/{sessionId}/exchange` every 2s (`202 Accepted` while pending, `200 OK` `{ token, email, organization, scopes }` on approval). | Approving user must be org `Owner` or `Admin` (`CliLoginSessionsController.cs`). Mints single-org API key with scopes `["github:read", "workspaces:read", "workspaces:write", "plans:read"]`. |
-| **Manual Scoped API Key** | `GET /api/me` with `Authorization: Bearer <token>` → `{ id, email, displayName, organizations }`. | Single-org scoped. If key lacks `workspaces:write` (e.g., `workspaces:read` only), UI operates in read-only mode and hides/disables mutations. |
+| **Manual Scoped API Key** | `GET /api/me` with `Authorization: Bearer <token>` → `{ id, email: "api-key", displayName: "API key", organizations: [{ ..., role: "api_key" }] }`. The response does not include scopes. | Single-org scoped. Scopes are unknown for manual keys, so the client treats the key as write-capable until a mutation returns `403 forbidden`, then marks the instance read-only and hides/disables mutations. CLI login returns scopes up front. |
 
 **Secret Storage:**
 - iOS: Keychain (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) keyed by instance UUID; non-secret metadata in local store.
@@ -98,10 +98,10 @@ All endpoints require `Authorization: Bearer <token>` and `organizationId` query
 
 | Operation | Method & Path | Request Body / Notes |
 | :--- | :--- | :--- |
-| List workspaces | `GET /api/development-workspaces?organizationId={orgId}` | Returns `DevelopmentWorkspace[]` including `vms[]`, `volumeStatus`, `estimatedMonthlyStorage`, `estimatedMonthlyCompute`, `currency`, `agents`, and latest `resources`. Note: `startupStage` is `null` on list responses (`ToResponse`). |
+| List workspaces | `GET /api/development-workspaces?organizationId={orgId}` | Returns `DevelopmentWorkspace[]` including `vms[]`, `volumeStatus`, `estimatedMonthlyStorage`, `estimatedMonthlyCompute`, `currency`, `agents`, and latest `resources`. The list uses `ToStartupResponsesAsync`, so starting VMs include `startupStage` and `startupOperationStatus`. Mutation responses use `ToResponse` and leave `startupStage` null. |
 | Get workspace detail | `GET /api/development-workspaces/{id}?organizationId={orgId}` | Returns `DevelopmentWorkspace` with `startupStage` populated on starting VMs (`ToDetailResponseAsync`). |
 | Get selections | `GET /api/development-workspaces/selections?organizationId={orgId}[&workspaceId={wsId}]` | Returns `{ available, unavailableReason, options[], currency, volumeMonthlyRatePerGb }`. |
-| Create workspace | `POST /api/development-workspaces` | `{ organizationId, name, imageId, profile, planId, volumeSizeGb, idempotencyKey, startPrimaryVm: true }`. Validations: `name` 1–128 non-control chars, `volumeSizeGb` integer 10–10000. Persist `idempotencyKey` per payload until accepted. |
+| Create workspace | `POST /api/development-workspaces` | `{ organizationId, name, imageId, profile, planId, volumeSizeGb, idempotencyKey, startPrimaryVm: true, idleTimeoutMinutes?, keepRunning? }`. Validations: `name` 1–128 non-control chars, `volumeSizeGb` integer 10–10000. Persist `idempotencyKey` per payload until accepted. |
 | Start / Stop / Stop All / Cancel Idle Stop | `POST /api/development-workspaces/{id}/{start\|stop\|stop-all\|cancel-idle-stop}?organizationId={orgId}` | Empty body. Returns updated `DevelopmentWorkspace`. |
 | Update idle timeout | `PUT /api/development-workspaces/{id}/idle-timeout?organizationId={orgId}` | `{ idleTimeoutMinutes: int? (1..10080), keepRunning: bool }`. |
 | Permanent delete | `DELETE /api/development-workspaces/{id}?organizationId={orgId}&confirmPermanentDeletion=true` | Irreversible; requires typed workspace name confirmation. Returns `200` (`deleted`) or `202` (`deleting`). |
@@ -110,7 +110,9 @@ All endpoints require `Authorization: Bearer <token>` and `organizationId` query
 | VM Resize Next Start | `POST /api/development-workspaces/{id}/vms/{vmId}/resize?organizationId={orgId}` | `{ generation, imageId, profile, planId }`. Never resizes live compute. |
 | VM Discard (ephemeral) | `POST /api/development-workspaces/{id}/vms/{vmId}/discard?organizationId={orgId}` | `{ generation, discardLocalData: true, acknowledgeIgnoredDataLoss: true }`. Only for ephemeral VMs; requires explicit typed confirmation `discard {vmId} {generation}`. |
 | VM Resource History | `GET /api/development-workspaces/{id}/vms/{vmId}/resource-history?organizationId={orgId}` | Last 60 1-minute samples (`DevelopmentWorkspaceVmResourceHistory`); never contacts VM. |
-| Gateway Launch (T3) | `POST /api/development-workspaces/{id}/vms/{vmId}/launch?organizationId={orgId}` | `{ generation, service: "t3" }` → `{ url, expiresAt }`. Validate `scheme == "https"`, non-empty host, no user/password, `expiresAt > now`. Open in `SFSafariViewController` / `CustomTabsIntent`. Never starts a stopped VM. |
+| Gateway Launch (T3) | `POST /api/development-workspaces/{id}/vms/{vmId}/launch?organizationId={orgId}` | `{ generation, service: "t3" }` → `{ url, expiresAt }`. Validate `scheme == "https"`, non-empty host, no user/password, `expiresAt > now`. Open in `SFSafariViewController` / `CustomTabsIntent`. Never starts a stopped VM. Returns `503` with an empty body when the gateway is not configured and `409 { "error": "workspace_gateway_not_ready_or_authorized" }` (a string, not the standard error envelope) when the VM is not ready. |
+
+**Contract verification against `main` (791230c):** The rows above were checked against the controllers and contracts on `main`. Additional fields the clients must tolerate: `storageLayout`, `lastCheckpointAt`, `checkpointStatus`, `lastBackupAt`, and `backupStatus` on workspaces, and `startupOperationStatus` on VMs. Resource history samples report used bytes (`memoryUsedBytes`, `workspaceDiskUsedBytes`). Maintenance mode returns `503 workspace_maintenance` with `Retry-After`. Optional retained volumes for primary workspaces (#217) are not on `main` yet, so `volumeSizeGb` is still required. Clients hide storage cost when `volumeMonthlyRatePerGb` is null and accept a null `volumeStatus`.
 
 ### 4.4 Exact Wire Enums & Labels (Matching `workspaceCollection.ts`, `WorkspaceVmStartup.tsx`, `WorkspaceVmResources.tsx`)
 - **Primary / VM Phase mapping:**
