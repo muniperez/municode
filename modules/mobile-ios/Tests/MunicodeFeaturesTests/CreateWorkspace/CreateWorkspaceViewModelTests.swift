@@ -126,8 +126,8 @@ struct CreateWorkspaceViewModelTests {
         api.stub {
             $0.workspaceError = .transport(code: -1, message: "offline")
         }
-        var keys = ["first-key", "second-key"].makeIterator()
-        let viewModel = makeViewModel(api: api, key: { keys.next() ?? "unexpected-key" })
+        let keys = LockedValue(["first-key", "second-key"])
+        let viewModel = makeViewModel(api: api, key: { keys.mutate { $0.isEmpty ? "unexpected-key" : $0.removeFirst() } })
         await load(viewModel)
         viewModel.setName("first")
         _ = await viewModel.create()

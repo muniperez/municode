@@ -157,9 +157,9 @@ public final class InstancesSheetViewController: UIViewController {
             }
         }
         dataSource.supplementaryViewProvider = { [weak self] collectionView, kind, indexPath in
-            let header = collectionView.dequeueReusableSupplementaryView(
+            let view = collectionView.dequeueReusableSupplementaryView(
                 ofKind: kind, withReuseIdentifier: InstancesSheetHeaderView.reuseIdentifier, for: indexPath)
-            guard let self, let header = header as? InstancesSheetHeaderView else { return header }
+            guard let self, let header = view as? InstancesSheetHeaderView else { return view }
             let section = dataSource.snapshot().sectionIdentifiers[indexPath.section]
             header.title = section == .saved ? "Saved Instances" : "Add Instance"
             return header
