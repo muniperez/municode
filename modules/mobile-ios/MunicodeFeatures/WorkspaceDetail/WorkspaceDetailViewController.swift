@@ -61,6 +61,16 @@ public final class WorkspaceDetailViewController: UITableViewController {
         startCountdownTimer()
     }
 
+    /// Resumes adaptive polling when the scene returns to the foreground.
+    public func sceneDidBecomeActive() {
+        viewModel.startPolling()
+    }
+
+    /// Pauses adaptive polling while the scene is in the background.
+    public func sceneWillResignActive() {
+        viewModel.stopPolling()
+    }
+
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         viewModel.stopPolling()

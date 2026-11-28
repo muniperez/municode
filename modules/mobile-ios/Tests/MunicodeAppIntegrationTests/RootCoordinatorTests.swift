@@ -42,7 +42,8 @@ private final class StubFactory: RootFeatureFactory {
         return StubScreen(kind: "instances", session: nil)
     }
 
-    func makeCreateWorkspace(session: ActiveSession, router: any CreateWorkspaceRouting) -> UIViewController {
+    func makeCreateWorkspace(session: ActiveSession, router: any CreateWorkspaceRouting,
+                             onWriteDenied: @escaping @MainActor () -> Void) -> UIViewController {
         made.append("create")
         return StubScreen(kind: "create", session: session)
     }
@@ -158,8 +159,9 @@ struct RootCoordinatorTests {
 
         let screens = coordinator.navigationController.viewControllers.compactMap { $0 as? StubScreen }
         #expect(screens.count == 2)
-        #expect(screens[0].activeEvents == [false, true])
-        #expect(screens[1].activeEvents == [true, false, true])
+        #expect(screens[0].activeEvents.isEmpty, "The hidden list must not resume polling")
+        #expect(screens[1].activeEvents == [false, true])
+        #expect(coordinator.isActive)
     }
 
     @Test func deleteReturnsToList() async throws {

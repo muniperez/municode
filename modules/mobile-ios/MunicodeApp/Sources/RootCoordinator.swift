@@ -16,7 +16,8 @@ public protocol RootFeatureFactory: AnyObject {
     func makeWorkspacesList(session: ActiveSession?, router: any WorkspacesListRouting,
                             onWriteDenied: @escaping @MainActor () -> Void) -> UIViewController
     func makeInstancesSheet(startInAddMode: Bool, router: any InstancesSheetRouting) -> UIViewController
-    func makeCreateWorkspace(session: ActiveSession, router: any CreateWorkspaceRouting) -> UIViewController
+    func makeCreateWorkspace(session: ActiveSession, router: any CreateWorkspaceRouting,
+                             onWriteDenied: @escaping @MainActor () -> Void) -> UIViewController
     func makeWorkspaceDetail(session: ActiveSession, workspace: DevelopmentWorkspace,
                              router: any WorkspaceDetailRouting) -> UIViewController
 }
@@ -28,7 +29,7 @@ public final class RootCoordinator {
     private let store: any InstanceStoreProtocol
     private let factory: any RootFeatureFactory
     private(set) var session: ActiveSession?
-    private var isActive = true
+    private(set) var isActive = true
     private var loadTask: Task<Void, Never>?
 
     public init(store: any InstanceStoreProtocol, factory: any RootFeatureFactory,
@@ -48,18 +49,19 @@ public final class RootCoordinator {
 
     // MARK: Lifecycle
 
+    /// Only the visible screen polls; screens below it stop polling in `viewWillDisappear`.
     public func sceneDidBecomeActive() {
         isActive = true
-        visibleObservers().forEach { $0.sceneDidBecomeActive() }
+        visibleObserver()?.sceneDidBecomeActive()
     }
 
     public func sceneWillResignActive() {
         isActive = false
-        visibleObservers().forEach { $0.sceneWillResignActive() }
+        visibleObserver()?.sceneWillResignActive()
     }
 
-    private func visibleObservers() -> [any RootLifecycleObserving] {
-        navigationController.viewControllers.compactMap { $0 as? any RootLifecycleObserving }
+    private func visibleObserver() -> (any RootLifecycleObserving)? {
+        navigationController.topViewController as? any RootLifecycleObserving
     }
 
     // MARK: Navigation
@@ -69,7 +71,6 @@ public final class RootCoordinator {
             self?.markWriteDenied()
         }
         navigationController.setViewControllers([list], animated: false)
-        if !isActive { (list as? any RootLifecycleObserving)?.sceneWillResignActive() }
     }
 
     private func presentInstancesSheet(addMode: Bool) {
@@ -138,14 +139,16 @@ extension RootCoordinator: WorkspacesListRouting {
 
     public func workspacesListDidRequestCreateWorkspace() {
         guard let session, session.instance.canWriteWorkspaces else { return }
-        presentSheet(factory.makeCreateWorkspace(session: session, router: self), detents: [.large()])
+        let create = factory.makeCreateWorkspace(session: session, router: self) { [weak self] in
+            self?.markWriteDenied()
+        }
+        presentSheet(create, detents: [.large()])
     }
 
     public func workspacesListDidSelect(_ workspace: DevelopmentWorkspace) {
         guard let session else { return }
         let detail = factory.makeWorkspaceDetail(session: session, workspace: workspace, router: self)
         navigationController.pushViewController(detail, animated: true)
-        if isActive { (detail as? any RootLifecycleObserving)?.sceneDidBecomeActive() }
     }
 }
 
