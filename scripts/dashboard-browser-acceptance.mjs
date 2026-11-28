@@ -347,14 +347,16 @@ const scenarios = [
     await trigger.focus();
     await page.keyboard.press("Enter");
     const dialog = page.getByRole("dialog", { name: "Create workspace" });
-    await expect(dialog.getByRole("note", { name: "Automatic start" })).toContainText("Creating starts the primary VM automatically");
+    await expect(dialog.getByText("Its primary VM starts automatically after you create it.")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(trigger).toBeFocused();
     await trigger.click();
     await dialog.getByRole("textbox", { name: "Name" }).fill("delta-web");
     await expect(dialog.getByText("EU standard · eu-central")).toBeVisible();
+    await expect(dialog.getByRole("region", { name: "Summary" })).toContainText("even while stopped");
+    await expect(dialog.getByRole("group", { name: "Projected monthly cost" })).toBeHidden();
+    await dialog.getByRole("button", { name: "Details" }).click();
     await expect(dialog.getByRole("group", { name: "Projected monthly cost" })).toContainText("no separate storage charge");
-    await expect(dialog.getByRole("note", { name: "Automatic start" })).toContainText("even while stopped");
     // The first response is lost after the server created the workspace; the retry must reuse the same key.
     api.state.once.push({ method: "POST", path: /^\/api\/development-workspaces$/, respond: (_, created) => {
       created();
