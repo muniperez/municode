@@ -79,9 +79,16 @@ public sealed partial class CliApplication
                 WriteWorkspaceSelections);
         if (action == "create")
         {
-            if (!int.TryParse(Required("--volume-gb"), NumberStyles.None, CultureInfo.InvariantCulture, out var size)
-                || size is < 10 or > 10_000)
-                throw WorkspaceUsage("--volume-gb must be between 10 and 10000.");
+            var externalStorage = args.Contains("--external-storage", StringComparer.Ordinal);
+            var size = 0;
+            if (externalStorage && (!int.TryParse(Required("--volume-gb"), NumberStyles.None, CultureInfo.InvariantCulture, out size)
+                || size is < 10 or > 10_000))
+                throw WorkspaceUsage("--volume-gb must be between 10 and 10000 with --external-storage.");
+            if (!externalStorage && GetOption(args, "--volume-gb") is not null)
+                Note("--volume-gb is ignored for local-only storage. Use --external-storage to opt into a separately billed retained volume.");
+            Note(externalStorage
+                ? "External storage is billed while stopped. Stop releases compute; Start restores a new generation. Storage is not a backup."
+                : LocalWorkspaceLifecycleNote);
             var name = Required("--name").Trim();
             var explicitKey = GetOption(args, "--idempotency-key");
             var key = explicitKey ?? DefaultWorkspaceCreateKey(organizationId, name);
@@ -94,13 +101,13 @@ public sealed partial class CliApplication
             {
                 created = await _apiClient.CreateWorkspaceAsync(new CreateDevelopmentWorkspaceRequest(
                     organizationId, name, Required("--image"), Required("--profile"), Required("--plan"), size, key,
-                    IdleTimeoutOption("--idle-timeout"), keepRunning), ct);
+                    IdleTimeoutOption("--idle-timeout"), keepRunning, ExternalStorage: externalStorage), ct);
             }
             catch (ApiException error) when (error.Code == "workspace_idempotency_conflict")
             {
                 throw WorkspaceUsage(explicitKey is null
-                    ? $"Workspace '{name}' already exists with a different image, profile, plan, volume size or idle setting. "
-                        + "Inspect it with 'municode workspaces list', change it with resize-next-start or idle-timeout, or choose another --name."
+                    ? $"Workspace '{name}' already exists with a different image, profile, plan, storage mode, volume size or idle setting. "
+                        + "Inspect it with 'municode workspaces list', adjust idle-timeout, or choose another --name. Local-only workspaces cannot resize at next start."
                     : "This --idempotency-key was already used with a different request. Repeat the original options or use a new key.");
             }
             Output(created, WriteWorkspace);
@@ -114,7 +121,7 @@ public sealed partial class CliApplication
             throw WorkspaceUsage($"Usage: municode workspaces {action} <workspace-id> [options]");
         if (action == "delete")
         {
-            Note($"IRREVERSIBLE deletion requested for workspace {id}. Its primary retained volume and any remaining local VM data will be permanently lost.");
+            Note($"IRREVERSIBLE deletion requested for workspace {id}. This destroys its VPS/local disk (the only copy for local-only storage) and any external primary volume. All remaining local data will be permanently lost. Stop and reboot preserve local data; Delete does not.");
             return Output(await _apiClient.DeleteWorkspaceAsync(id, organizationId, ct), WriteWorkspace);
         }
         if (action is "vms" or "vm-status")
@@ -290,7 +297,9 @@ public sealed partial class CliApplication
         var estimate = primary is null ? ""
             : $" The primary machine at its current size is estimated at {primary.ComputeHourlyRate * 720m:F2} {workspace.Currency}/month.";
         return "Keep running is on: machines in this dev environment are never stopped for inactivity. "
-            + "Compute is billed for every running machine until you stop it with 'municode workspaces stop' or 'stop-all'."
+            + (workspace.StorageLayout == 3
+                ? "Local-only primary compute is billed even while stopped until separately confirmed workspace Delete destroys the VPS and disk."
+                : "Compute is billed for every running machine until you stop it with 'municode workspaces stop' or 'stop-all'.")
             + estimate + " Cost estimates are informational and never block a start.";
     }
 
@@ -302,7 +311,7 @@ public sealed partial class CliApplication
             _console.WriteLine($"Blocked: {string.Join(": ", new[] { workspace.ErrorCode, workspace.ErrorMessage }.Where(x => !string.IsNullOrWhiteSpace(x)))}");
         switch (workspace.Phase)
         {
-            case "deleting" when workspace.VolumeStatus == "deleting":
+            case "deleting" when workspace.StorageLayout == 3 || workspace.VolumeStatus == "deleting":
                 _console.WriteLine("Permanent deletion is in progress. Use workspaces status to check again.");
                 return;
             case "delete_failed":
@@ -313,12 +322,22 @@ public sealed partial class CliApplication
                 return;
         }
         _console.WriteLine(workspace.KeepRunning
-            ? "Idle stop: off (Keep running); running machines are billed until you stop them."
+            ? workspace.StorageLayout == 3
+                ? "Idle stop: off (Keep running); local-only primary compute remains billed even while stopped until permanent deletion."
+                : "Idle stop: off (Keep running); running machines are billed until you stop them."
             : workspace.EffectiveIdleTimeoutMinutes is { } timeout
                 ? $"Idle stop: after {timeout} minutes without activity ({(workspace.IdleTimeoutMinutes is null ? "server default" : "workspace setting")})."
                 : "Idle stop: timeout unavailable.");
-        _console.WriteLine($"Primary retained storage: {workspace.VolumeSizeGb} GB; {workspace.VolumeStatus ?? "status unavailable"}; storage charges continue while stopped.");
-        _console.WriteLine($"Estimated storage: {workspace.EstimatedMonthlyStorage:F2} {workspace.Currency}/month; rates {(workspace.PricingUpdatedAt?.ToString("O") ?? "timestamp unavailable")}");
+        if (workspace.StorageLayout == 3)
+        {
+            _console.WriteLine("Primary storage: local VM disk, included in VPS price; no separate storage charge or external volume.");
+            _console.WriteLine(LocalWorkspaceLifecycleNote);
+        }
+        else
+        {
+            _console.WriteLine($"Primary retained storage: {workspace.VolumeSizeGb} GB; {workspace.VolumeStatus ?? "status unavailable"}; storage charges continue while stopped.");
+            _console.WriteLine($"Estimated storage: {workspace.EstimatedMonthlyStorage:F2} {workspace.Currency}/month; rates {(workspace.PricingUpdatedAt?.ToString("O") ?? "timestamp unavailable")}");
+        }
         if (workspace.StorageLayout == 2)
             _console.WriteLine($"Checkouts: on the VM disk; last saved to retained storage {workspace.LastCheckpointAt?.ToString("O") ?? "never"} ({workspace.CheckpointStatus ?? "status unavailable"}).");
         _console.WriteLine(workspace.LastBackupAt is { } backup
@@ -326,14 +345,21 @@ public sealed partial class CliApplication
             : $"Off-host backup: none verified ({workspace.BackupStatus ?? "status unavailable"}).");
         if (workspace.Agents is { Count: > 0 } agents)
             _console.WriteLine("Agents: " + string.Join(", ", agents.Select(x => $"{x.Name} {x.Version}")));
-        foreach (var vm in workspace.Vms ?? []) WriteWorkspaceVm(vm);
+        foreach (var vm in workspace.Vms ?? []) WriteWorkspaceVm(vm, workspace.StorageLayout == 3);
     }
 
-    private void WriteWorkspaceVm(DevelopmentWorkspaceVmResponse vm)
+    private const string LocalWorkspaceLifecycleNote =
+        "Local-only: Stop pauses the guest and retains the same billed VPS and disk; compute billing continues while stopped. "
+        + "Start resumes the same server and generation. Reboot keeps data. Provider deletion or replacement loses the only copy. "
+        + "Only separately confirmed workspace Delete destroys the VPS and disk. Automatic replacement and next-start resizing are not supported.";
+
+    private void WriteWorkspaceVm(DevelopmentWorkspaceVmResponse vm, bool? localOnly = null)
     {
         _console.WriteLine($"VM {vm.Id}: {vm.Kind}; {vm.DesiredState}/{vm.Phase}; generation={vm.Generation}; {vm.Profile}/{vm.Sku}/{vm.Region}");
         _console.WriteLine(vm.Kind == "primary"
-            ? "Data: retained primary volume."
+            ? localOnly is true ? "Data: local VM disk (only copy); retained billed VPS even while stopped."
+                : localOnly is false ? "Data: retained primary volume."
+                : "Data: primary workspace storage; inspect workspaces status for its local-only or external storage policy."
             : "Data: independent Git-only root; ignored/untracked/unpushed data can be lost. No primary volume access.");
         _console.WriteLine($"Readiness stage: {vm.Phase}; estimated compute {vm.EstimatedMonthlyCompute:F2}/month "
             + $"({vm.ComputeHourlyRate:F4}/hour); reserved={vm.ComputeReserved}");
@@ -361,7 +387,7 @@ public sealed partial class CliApplication
         _console.WriteLine("Usage:");
         _console.WriteLine("  municode workspaces list [--organization <id>]");
         _console.WriteLine("  municode workspaces selections [--workspace <id>] [--organization <id>]");
-        _console.WriteLine("  municode workspaces create --name <name> --image <id> --profile Standard|Heavy --plan <id> --volume-gb <10-10000> "
+        _console.WriteLine("  municode workspaces create --name <name> --image <id> --profile Standard|Heavy --plan <id> [--external-storage --volume-gb <10-10000>] "
             + "[--idle-timeout <1-10080> | --keep-running] [--idempotency-key <key>] [--organization <id>]");
         _console.WriteLine("  municode workspaces status <workspace-id> [--organization <id>]");
         _console.WriteLine("  municode workspaces open <workspace-id> [--vm <id>] [--no-browser]");
@@ -382,6 +408,8 @@ public sealed partial class CliApplication
         _console.WriteLine();
         _console.WriteLine("All workspace commands accept --organization <id> and --json. --organization is required when multiple organizations are accessible.");
         _console.WriteLine("Create never starts compute. Open mints a short-lived HTTPS T3 link and never starts compute.");
+        _console.WriteLine("Create defaults to local-only storage, with no external volume or storage charge. --volume-gb alone is ignored.");
+        _console.WriteLine(LocalWorkspaceLifecycleNote);
         _console.WriteLine("Ephemeral roots are Git-only; ignored, untracked, or unpushed data is not retained.");
         _console.WriteLine("Permanent deletion and VM discard require the separate explicit irreversible-data confirmations shown above.");
     }

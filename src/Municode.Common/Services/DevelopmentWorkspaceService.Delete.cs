@@ -28,13 +28,21 @@ public sealed partial class DevelopmentWorkspaceService
             }
 
             await WorkspaceMaintenanceMode.RequireAdmissionAsync(db, ct);
-            if (workspace.Vms.Any(vm => vm.Phase != "stopped" || vm.DesiredState != "stopped" || vm.ComputeReserved
-                    || vm.StartAfterStop || vm.GatewayReady || vm.ProviderServerId is not null || vm.ProviderIpId is not null
-                    || vm.ProviderFirewallId is not null || vm.RuntimeCredentialRef is not null)
+            if (workspace.Vms.Any(vm => vm.Phase != "stopped" || vm.DesiredState != "stopped"
+                    || vm.StartAfterStop || vm.GatewayReady
+                    || (!(workspace.StorageLayout == 3 && vm.Kind == DevelopmentWorkspaceVmKinds.Primary)
+                        && (vm.ComputeReserved || vm.ProviderServerId is not null || vm.ProviderIpId is not null
+                            || vm.ProviderFirewallId is not null || vm.RuntimeCredentialRef is not null)))
                 || workspace.VolumeAttachedVmId is not null
                 || await db.DevelopmentWorkspaceOperations.AnyAsync(x => x.WorkspaceId == workspaceId
                     && (x.Status == "running" || x.Status == "pending"), ct))
                 throw Conflict("workspace_delete_requires_stop", "Stop all workspace VMs and wait for cleanup to finish before permanently deleting the workspace.");
+            if (workspace.StorageLayout == 3 && primary.Generation > 0
+                && (primary.ProviderServerId is null || !primary.ComputeReserved
+                    || primary.QuiescedGeneration != primary.Generation || primary.QuiescedOperationId is null
+                    || string.IsNullOrWhiteSpace(primary.QuiescenceReceipt)))
+                throw Conflict("workspace_local_compute_required",
+                    "Reconcile the stopped local VPS and its data receipt before permanent deletion.");
             if (primary.ProviderAccountId != workspace.ProviderAccountId)
                 throw Conflict("workspace_delete_account_mismatch", "The primary VM and workspace provider accounts differ. Contact an operator to reconcile them.");
 
@@ -66,6 +74,9 @@ public sealed partial class DevelopmentWorkspaceService
                 vm.EnrollmentTokenDigest = null; vm.EnrollmentTokenExpiresAt = null;
                 vm.RuntimeTokenHash = null; vm.RuntimeTokenExpiresAt = null;
                 vm.ErrorCode = null; vm.ErrorMessage = null;
+                vm.ComputeReserved = false; vm.ProviderServerId = null; vm.ProviderIpId = null;
+                vm.ProviderFirewallId = null; vm.ProviderActionId = null; vm.IpAddress = null;
+                vm.RuntimeCredentialRef = null;
                 Touch(vm);
             }
             workspace.VolumeStatus = "deleted"; workspace.ProviderVolumeId = null; workspace.VolumeFilesystemUuid = null;

@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { deleteWorkspace, workspaceOperation } from "@/api/workspacesApi";
 import type { DevelopmentWorkspace, DevelopmentWorkspaceVm } from "@/models/controlPlane";
 import { WorkspaceEnvironmentActions } from "./WorkspaceEnvironmentActions";
+import { workspaceDeleteAvailable } from "./WorkspaceDeleteEnvironment";
+import { permanentDeletion } from "./workspaceCollection";
 
 vi.mock("@/api/workspacesApi", () => ({ workspaceOperation: vi.fn(), deleteWorkspace: vi.fn() }));
 
@@ -159,6 +161,58 @@ it("cancels the delete confirmation without deleting", async () => {
   const dialog = await screen.findByRole("dialog", { name: "Delete Coding permanently?" });
   fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(deleteWorkspace).not.toHaveBeenCalled();
+});
+
+it("allows deletion of a stopped retained local primary only after separate name confirmation", async () => {
+  const item = stoppedWorkspace({ storageLayout: 3, volumeSizeGb: 0, estimatedMonthlyStorage: 0,
+    vms: [vm("primary", { kind: "primary", ...stopped, computeReserved: true }), vm("sibling-one", stopped)] });
+  vi.mocked(deleteWorkspace).mockResolvedValue({ ...item, phase: "deleting" });
+  render(actions(item));
+  const remove = within(openMenu()).getByRole("menuitem", { name: "Delete workspace" });
+  expect(remove).not.toHaveAttribute("aria-disabled");
+  fireEvent.click(remove);
+  const dialog = await screen.findByRole("dialog", { name: "Delete Coding permanently?" });
+  expect(dialog).toHaveTextContent("destroys the retained VPS and its local disk, the only copy");
+  const confirm = within(dialog).getByRole("button", { name: "Delete permanently" });
+  expect(confirm).toBeDisabled();
+  expect(deleteWorkspace).not.toHaveBeenCalled();
+  fireEvent.change(within(dialog).getByLabelText(/Type Coding to confirm/), { target: { value: "wrong name" } });
+  expect(confirm).toBeDisabled();
+  fireEvent.change(within(dialog).getByLabelText(/Type Coding to confirm/), { target: { value: "Coding" } });
+  fireEvent.click(confirm);
+  await waitFor(() => expect(deleteWorkspace).toHaveBeenCalledExactlyOnceWith("workspace", "org-a"));
+  expect(workspaceOperation).not.toHaveBeenCalled();
+});
+
+it("preserves running, draining, ephemeral compute and volume-backed deletion guards", () => {
+  const primary = vm("primary", { kind: "primary", ...stopped, computeReserved: true });
+  expect(workspaceDeleteAvailable([primary], false, false, 3)).toBe(true);
+  expect(workspaceDeleteAvailable([primary], false, true, 3)).toBe(false);
+  expect(workspaceDeleteAvailable([primary], false, false, 1)).toBe(false);
+  expect(workspaceDeleteAvailable([primary], false, false, 2)).toBe(false);
+  expect(workspaceDeleteAvailable([{ ...primary, phase: "draining" }], false, false, 3)).toBe(false);
+  expect(workspaceDeleteAvailable([{ ...primary, desiredState: "running" }], false, false, 3)).toBe(false);
+  expect(workspaceDeleteAvailable([primary, vm("sibling", { ...stopped, computeReserved: true })], false, false, 3)).toBe(false);
+  expect(workspaceDeleteAvailable([primary, vm("sibling", { ...stopped, phase: "awaiting_git_save" })], false, false, 3)).toBe(false);
+});
+
+it("recognizes local-only permanent deletion phases without a volume status", () => {
+  const item = stoppedWorkspace({ storageLayout: 3, volumeStatus: null });
+  expect(permanentDeletion(item)).toBeNull();
+  expect(permanentDeletion({ ...item, phase: "deleting" })).toBe("deleting");
+  expect(permanentDeletion({ ...item, phase: "delete_failed" })).toBe("failed");
+  expect(permanentDeletion({ ...item, phase: "deleted" })).toBe("deleted");
+  expect(permanentDeletion({ ...item, storageLayout: 1, phase: "deleting" })).toBeNull();
+});
+
+it("discloses stopped local compute billing before stop-all without deleting anything", async () => {
+  render(actions(workspace({ storageLayout: 3 })));
+  const dialog = await openStopAll();
+  expect(dialog).toHaveTextContent("compute billing continues while stopped");
+  expect(dialog).toHaveTextContent("Only separately confirmed Delete destroys the VPS and disk");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Confirm stop all" }));
+  await waitFor(() => expect(workspaceOperation).toHaveBeenCalledExactlyOnceWith("workspace", "org-a", "stop-all"));
   expect(deleteWorkspace).not.toHaveBeenCalled();
 });
 

@@ -82,6 +82,22 @@ it("shows the primary VM's hourly rate, storage and projected monthly total with
   expect(screen.queryByRole("region", { name: "Projected cost" })).not.toBeInTheDocument();
 });
 
+it("shows persistent stopped compute billing and no separate storage charge for local-only workspaces", () => {
+  render(tab(workspace({ storageLayout: 3, volumeSizeGb: 0, estimatedMonthlyStorage: 0, currency: "USD",
+    vms: [vm("primary", { kind: "primary", desiredState: "stopped", phase: "stopped", computeReserved: true })] })));
+  expect(screen.getByText("Local VM disk · included in VM price")).toBeInTheDocument();
+  expect(screen.queryByText("0 GB")).not.toBeInTheDocument();
+  expect(screen.queryByText("Checkouts last saved to storage")).not.toBeInTheDocument();
+  expect(screen.getByText(/Provider deletion or replacement loses all local data/)).toBeInTheDocument();
+  const estimate = screen.getByRole("group", { name: "Projected monthly cost" });
+  expect(estimate).toHaveTextContent("no separate storage charge");
+  expect(estimate).toHaveTextContent("$90.00 if the VM is allocated 720 hours");
+  const row = within(screen.getByRole("region", { name: "VM costs" })).getAllByRole("row")[1];
+  expect(row).toHaveTextContent("Stopped");
+  expect(row).toHaveTextContent("Allocated · billed even while stopped");
+  expect(row).toHaveTextContent("90.00 USD");
+});
+
 it("offers disk tools per VM with supported resources, scoped to that VM's own disk", async () => {
   const job: FilesystemJob = { id: "scan", vmId: "sibling-one", generation: 3, kind: "disk_usage", state: "queued", path: "/workspace",
     createdAt: "2026-11-16T10:00:00Z", expiresAt: "2099-01-01T00:00:00Z", cancelRequested: false };

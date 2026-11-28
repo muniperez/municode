@@ -31,7 +31,8 @@ public sealed partial class DevelopmentWorkspaceService(
             ValidateText(request.OrganizationId, 128); ValidateText(request.Name, 128);
             ValidateText(request.IdempotencyKey, 128); ValidateText(actorId, 256);
             ValidateIdleTimeout(request.IdleTimeoutMinutes);
-            if (request.VolumeSizeGb is < 10 or > 10000) throw Invalid("workspace_volume_size_invalid", "Volume size must be 10–10,000 GB.");
+            if (request.ExternalStorage && request.VolumeSizeGb is < 10 or > 10000)
+                throw Invalid("workspace_volume_size_invalid", "Volume size must be 10–10,000 GB.");
             var digest = Digest(request with { Name = request.Name.Trim() });
             var existing = await db.DevelopmentWorkspaces.Include(x => x.Vms).ThenInclude(x => x.TaskLeases).SingleOrDefaultAsync(
                 x => x.OrganizationId == request.OrganizationId && x.IdempotencyKey == request.IdempotencyKey
@@ -41,6 +42,7 @@ public sealed partial class DevelopmentWorkspaceService(
                 if (existing.RequestDigest != digest) throw Conflict("workspace_idempotency_conflict", "Idempotency key already has a different request.");
                 return existing;
             }
+            if (request.ExternalStorage) ValidateStoragePricing();
             if (!await db.Organizations.AnyAsync(x => x.Id == request.OrganizationId, ct))
                 throw Invalid("workspace_organization_invalid", "Organization was not found.");
             var selection = await SelectAsync(request.OrganizationId, request.ImageId, request.Profile, request.PlanId, ct,
@@ -50,7 +52,10 @@ public sealed partial class DevelopmentWorkspaceService(
                 Id = ids.NewId("workspace"), OrganizationId = request.OrganizationId, CreatedBy = actorId,
                 Name = request.Name.Trim(), ProviderAccountId = selection.Plan.ProviderAccountId, Region = selection.Plan.Region,
                 IdleTimeoutMinutes = request.IdleTimeoutMinutes, KeepRunning = request.KeepRunning,
-                VolumeSizeGb = request.VolumeSizeGb, StorageMonthlyRate = Policy.VolumeMonthlyRatePerGb * request.VolumeSizeGb,
+                StorageLayout = request.ExternalStorage ? 1 : 3,
+                VolumeStatus = request.ExternalStorage ? "pending" : "local",
+                VolumeSizeGb = request.ExternalStorage ? request.VolumeSizeGb : 0,
+                StorageMonthlyRate = request.ExternalStorage ? Policy.VolumeMonthlyRatePerGb * request.VolumeSizeGb : 0,
                 Currency = Policy.Currency, PricingUpdatedAt = Policy.PricingUpdatedAt,
                 IdempotencyKey = request.IdempotencyKey, RequestDigest = digest, CreatedAt = Now, UpdatedAt = Now
             };
@@ -136,6 +141,9 @@ public sealed partial class DevelopmentWorkspaceService(
         DevelopmentWorkspaceResizeRequest request, CancellationToken ct) =>
         MutateAsync(workspaceId, organizationId, vmId, request.Generation, async (workspace, vm, token) =>
         {
+            if (workspace.StorageLayout == 3 && vm.Kind == DevelopmentWorkspaceVmKinds.Primary)
+                throw Conflict("workspace_local_resize_unsupported",
+                    "Local-only data belongs to this VPS. Resizing or replacing it is not supported; export your files before confirmed permanent deletion.");
             var selection = await SelectAsync(organizationId, request.ImageId, request.Profile, request.PlanId, token);
             EnsurePlacement(workspace, selection.Plan);
             EnsureRecordedImage(vm, request.ImageId, selection.Image);
@@ -298,8 +306,8 @@ public sealed partial class DevelopmentWorkspaceService(
         var workspaceIds = items.Select(workspace => workspace.Id).ToArray();
         var operationIds = starting.Values.Select(vm => vm.OperationId!).ToArray();
         var operations = await db.DevelopmentWorkspaceOperations.AsNoTracking()
-            .Where(op => workspaceIds.Contains(op.WorkspaceId) && op.Kind == "start" && operationIds.Contains(op.Id))
-            .Select(op => new { op.Id, op.WorkspaceId, op.VmId, op.Generation, op.Step, op.Status })
+            .Where(op => workspaceIds.Contains(op.WorkspaceId) && (op.Kind == "start" || op.Kind == "resume-local") && operationIds.Contains(op.Id))
+            .Select(op => new { op.Id, op.WorkspaceId, op.VmId, op.Generation, op.Kind, op.Step, op.Status })
             .ToDictionaryAsync(op => op.Id, ct);
         if (operations.Count == 0) return responses;
 
@@ -314,11 +322,12 @@ public sealed partial class DevelopmentWorkspaceService(
                 {
                     StartupStage = op.Step switch
                     {
+                        "session" => "checking_readiness",
+                        _ when op.Kind == "resume-local" => "setting_up",
                         "pending" or "git-recovery-pending" or "bootstrap-secret" or "volume" or "volume-ready"
                             or "firewall" or "allocate" or "server-ready" => "preparing_vm",
                         "attach" or "mount" when vm.Kind == DevelopmentWorkspaceVmKinds.Primary => "preparing_storage",
                         "bootstrap" => "setting_up",
-                        "session" => "checking_readiness",
                         _ => null
                     },
                     // pending/running after a blocked attempt means the worker is still retrying the same start.
@@ -369,6 +378,32 @@ public sealed partial class DevelopmentWorkspaceService(
         if (vm.DesiredState == "running") return;
         await WorkspaceMaintenanceMode.RequireAdmissionAsync(db, ct);
         ValidateManagementAddresses();
+        if (workspace.StorageLayout == 3 && vm.Kind == DevelopmentWorkspaceVmKinds.Primary && vm.Generation > 0)
+        {
+            if (vm.Phase is "draining" or "awaiting_git_save")
+            {
+                vm.StartAfterStop = true; vm.StartRequestedAt = Now; Touch(vm);
+                return;
+            }
+            if (vm.OperationId is not null)
+            {
+                var previous = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == vm.OperationId, ct);
+                if (previous.Kind == "resume-local" && previous.Status is "pending" or "running")
+                    return;
+            }
+            if (vm.Phase != "stopped" || vm.ProviderServerId is null || !vm.ComputeReserved
+                || vm.QuiescedGeneration != vm.Generation || vm.QuiescedOperationId is null
+                || string.IsNullOrWhiteSpace(vm.QuiescenceReceipt))
+                throw Conflict("workspace_local_compute_required",
+                    "The existing VPS and its stopped-data receipt must be reconciled. A replacement VPS would lose local-only data and will not be allocated.");
+            vm.DesiredState = "running"; vm.Phase = "provisioning";
+            vm.StartAfterStop = false; vm.StartRequestedAt = Now;
+            vm.ErrorCode = null; vm.ErrorMessage = null;
+            AddOperation(workspace, vm, "resume-local");
+            Touch(vm);
+            return;
+        }
+        if (workspace.StorageLayout != 3) ValidateStoragePricing();
         if (vm.Kind == DevelopmentWorkspaceVmKinds.Ephemeral)
             vm.RepositoryCredentialRef = RepositoryCredential(ApprovedRepository(workspace.OrganizationId, vm.Repository, vm.BaseRef),
                 workspace.OrganizationId);
@@ -609,8 +644,6 @@ public sealed partial class DevelopmentWorkspaceService(
         var problems = new List<string>();
         if (Policy.MaxActiveVms < 1 || Policy.MaxVmsPerWorkspace < 1 || Policy.MaxVmsPerOrganization < 1)
             problems.Add($"set {section}MaxActiveVms, MaxVmsPerWorkspace and MaxVmsPerOrganization quotas to at least 1");
-        if (Policy.VolumeMonthlyRatePerGb <= 0)
-            problems.Add($"set {section}VolumeMonthlyRatePerGb to the current volume pricing");
         if (Policy.Currency.Length != 3)
             problems.Add($"set {section}Currency to a three-letter pricing currency code");
         if (Policy.MaxPricingAgeDays < 1)
@@ -625,6 +658,13 @@ public sealed partial class DevelopmentWorkspaceService(
             || Policy.HeartbeatTimeoutSeconds is < 15 or > 900 || Policy.OperationLeaseSeconds is < 30 or > 900)
             problems.Add($"set {section}IdleGraceMinutes to at least 1, TaskLeaseSeconds and OperationLeaseSeconds to 30–900 and HeartbeatTimeoutSeconds to 15–900");
         return problems;
+    }
+
+    private void ValidateStoragePricing()
+    {
+        if (Policy.VolumeMonthlyRatePerGb <= 0)
+            throw Invalid("workspace_policy_invalid",
+                "Set DevelopmentWorkspaces:VolumeMonthlyRatePerGb to current volume pricing before opting into external storage.");
     }
 
     private void ValidateManagementAddresses()

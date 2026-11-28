@@ -30,7 +30,9 @@ public sealed record CreateDevelopmentWorkspaceRequest(
     bool KeepRunning = false,
     // Omitted when false so existing create digests and idempotent retries stay unchanged.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    bool StartPrimaryVm = false);
+    bool StartPrimaryVm = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    bool ExternalStorage = false);
 
 public sealed record UpdateDevelopmentWorkspaceIdleTimeoutRequest(
     [property: JsonRequired, JsonNumberHandling(JsonNumberHandling.Strict)] int? IdleTimeoutMinutes,

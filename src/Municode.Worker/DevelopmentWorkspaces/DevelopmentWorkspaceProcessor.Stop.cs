@@ -30,6 +30,9 @@ public sealed partial class DevelopmentWorkspaceProcessor
     private async Task StopStepCoreAsync(IDevelopmentWorkspaceProvider cloud, DevelopmentWorkspace workspace,
         DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op, Evidence evidence, CancellationToken ct)
     {
+        if (LocalOnly(workspace, vm) && op.Step is "detach" or "detached" or "delete-intent" or
+            "commit-delete" or "delete" or "delete-confirm" or "cleanup")
+            throw new InvalidOperationException("A local-only stop cannot destroy its retained VPS disk.");
         switch (op.Step)
         {
             case "pending":
@@ -138,11 +141,17 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 var receipt = Result(reply);
                 ValidateReceipt(receipt, vm, op, workspace, authorizedDiscard);
                 evidence.ReceiptId = receipt.GetProperty("receiptId").GetString();
-                await SaveAsync(op, evidence, vm.Kind == "primary" ? "detach" : "delete-intent", (_, fresh, owner) =>
+                await SaveAsync(op, evidence, LocalOnly(workspace, vm) ? "stopped" : vm.Kind == "primary" ? "detach" : "delete-intent", (operation, fresh, owner) =>
                 {
                     fresh.QuiescedAt = Now; fresh.QuiescedGeneration = fresh.Generation;
                     fresh.QuiescedOperationId = op.Id; fresh.QuiescenceReceipt = receipt.GetRawText();
                     fresh.LastHeartbeatAt = Now; fresh.GatewayReady = false;
+                    if (LocalOnly(owner, fresh))
+                    {
+                        fresh.Phase = "stopped"; fresh.DesiredState = "stopped"; fresh.ComputeReserved = true;
+                        operation.Status = "completed";
+                        operation.LeaseToken = null; operation.LeaseOwner = null; operation.LeaseExpiresAt = null;
+                    }
                     // ValidateReceipt proved this generation's final checkpoint holds the stopped tree.
                     if (fresh.Kind == "primary" && owner.StorageLayout == 2)
                     {
@@ -323,7 +332,15 @@ public sealed partial class DevelopmentWorkspaceProcessor
             receipt.GetProperty("operationId").GetString() != op.Id || !IsHex(receipt.GetProperty("receiptId").GetString(), 64))
             throw new InvalidOperationException("Runtime receipt has stale identity or generation.");
         var type = receipt.GetProperty("type").GetString();
-        if (vm.Kind == "primary" && (type != "PrimaryQuiesced" || !receipt.GetProperty("unmounted").GetBoolean() ||
+        if (LocalOnly(workspace, vm))
+        {
+            if (type != "PrimaryQuiesced" || receipt.GetProperty("storageLayout").GetInt32() != 3 ||
+                receipt.GetProperty("unmounted").GetBoolean() ||
+                new[] { "filesystemUuid", "volume", "checkpoint" }.Any(name =>
+                    receipt.TryGetProperty(name, out var field) && field.ValueKind != JsonValueKind.Null))
+                throw new InvalidOperationException("The local primary has no exact-generation disk-preserving quiescence proof.");
+        }
+        else if (vm.Kind == "primary" && (type != "PrimaryQuiesced" || !receipt.GetProperty("unmounted").GetBoolean() ||
             receipt.GetProperty("filesystemUuid").GetString() != workspace.VolumeFilesystemUuid))
             throw new InvalidOperationException("The primary has no exact-volume unmount proof.");
         if (vm.Kind == "primary" && workspace.StorageLayout == 2 && !HasFinalCheckpoint(receipt, vm, op, workspace))

@@ -51,10 +51,12 @@ def require_root_reserved_port():
 
 def admitted(config, state_dir=STATE):
     require(config["kind"] == "primary" and config["workspace"] == "/workspace",
-            "Connect is available only on the managed primary volume")
+            "Connect is available only on the managed primary workspace")
     require((Path(state_dir) / "state.json").is_file(), "Enrolled runtime required")
     runtime = Runtime(config, state_dir, git=Git())
     require(runtime.s["phase"] == "Ready", "Workspace admissions are fenced")
+    if runtime.local_only:
+        runtime.require_workspace()
     return runtime
 
 

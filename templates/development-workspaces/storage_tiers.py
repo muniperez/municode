@@ -386,6 +386,15 @@ def write_marker(path, value):
 def prepare(workspace=WORKSPACE, scratch=SCRATCH, marker=MARKER, tmpfiles=TMPFILES, uid=CODING_UID,
             gid=CODING_GID, runner=subprocess.run, drop=drop_privileges, wall=time.time, root_uid=0):
     report = dict(type="StorageTiersPrepare")
+    layout = os.path.join(workspace, ".workspaces-layout.json")
+    try:
+        info = os.lstat(layout)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == root_uid and not info.st_mode & 0o077:
+            with open(layout) as stream:
+                if json.load(stream).get("storageLayout") == 3:
+                    return dict(report, state="disabled", reason="local-only")
+    except FileNotFoundError:
+        pass
     try:
         done = runner(["systemd-tmpfiles", "--create", tmpfiles], capture_output=True, timeout=30)
         if done.returncode:

@@ -32,7 +32,7 @@ export function WorkspaceEnvironmentActions({
   const vms = item.vms ?? [];
   const deletion = permanentDeletion(item);
   const canDelete = canManageRole && deletion !== "deleted";
-  const deleteAvailable = workspaceDeleteAvailable(vms, deletion === "failed", deletion === "deleting");
+  const deleteAvailable = workspaceDeleteAvailable(vms, deletion === "failed", deletion === "deleting", item.storageLayout);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const deleteRequested = useRef(false);
   const [stopConfirmation, setStopConfirmation] = useState<string | null>(null);
@@ -102,7 +102,9 @@ export function WorkspaceEnvironmentActions({
         onInteractOutside={event => { if (stopping) event.preventDefault(); }}>
         <DialogHeader>
           <DialogTitle>Stop all VMs?</DialogTitle>
-          <DialogDescription>Each VM stops separately. Files on the primary VM's storage are kept, and storage charges continue. A temporary VM stops only after its tasks finish and its Git work is saved; a VM that can't stop keeps its server and may keep charging.</DialogDescription>
+          <DialogDescription>Each VM stops separately. {item.storageLayout === 3
+            ? "Stop pauses the primary guest and retains the same VPS and local disk; compute billing continues while stopped. Start resumes the same server and generation. Only separately confirmed Delete destroys the VPS and disk."
+            : "Files on the primary VM's storage are kept, and storage charges continue."} A temporary VM stops only after its tasks finish and its Git work is saved; a VM that can't stop keeps its server and may keep charging.</DialogDescription>
         </DialogHeader>
         <ul className="max-h-64 space-y-2 overflow-auto text-sm">
           {vms.map(vm => <li key={vm.id} className="break-words rounded-md border p-3">

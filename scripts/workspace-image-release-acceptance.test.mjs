@@ -87,7 +87,7 @@ async function fixture(t, failure, timeouts = deadlines) {
         for await (const chunk of req) chunks.push(chunk);
         assert.deepEqual(JSON.parse(Buffer.concat(chunks)), { organizationId: "test-org", name: report.workspaceName,
           imageId: report.imageId, profile: "test-profile", planId: "test-plan", volumeSizeGb: 10,
-          idempotencyKey: report.workspaceName, startPrimaryVm: true });
+          idempotencyKey: report.workspaceName, startPrimaryVm: true, externalStorage: true });
         operations.push("create");
         phase = "ready";
         if (fault("create-timeout")) return;

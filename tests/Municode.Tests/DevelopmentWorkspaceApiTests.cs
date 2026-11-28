@@ -31,7 +31,7 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
     private string token = default!;
     private string otherToken = default!;
     private const string Root = "/api/development-workspaces";
-    private static CreateDevelopmentWorkspaceRequest Request() => new("org", "API fixture", "image", "standard", "plan", 20, "create");
+    private static CreateDevelopmentWorkspaceRequest Request() => new("org", "API fixture", "image", "standard", "plan", 20, "create", ExternalStorage: true);
 
     public async Task InitializeAsync()
     {
@@ -51,6 +51,35 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
         token = AddKey(db, tokens, "org", ApiKeyScopes.All);
         otherToken = AddKey(db, tokens, "other", ApiKeyScopes.All);
         await db.SaveChangesAsync();
+    }
+
+    [Fact]
+    public async Task CreateDefaultsToLocalStorageWithoutPricingAndOptInKeepsRetainedStorage()
+    {
+        using var owner = Client(token);
+        factory.Policy.VolumeMonthlyRatePerGb = 0;
+        var request = Request() with { ExternalStorage = false, VolumeSizeGb = 0 };
+        using var created = await owner.PostAsJsonAsync(Root, request);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var local = (await created.Content.ReadFromJsonAsync<DevelopmentWorkspaceResponse>())!;
+        Assert.Equal(3, local.StorageLayout);
+        Assert.Equal("local", local.VolumeStatus);
+        Assert.Equal(0, local.EstimatedMonthlyStorage);
+        Assert.Equal(0, local.VolumeSizeGb);
+        Assert.Null(local.ProviderVolumeId);
+        using var replay = await owner.PostAsJsonAsync(Root, request);
+        Assert.Equal(local.Id, (await replay.Content.ReadFromJsonAsync<DevelopmentWorkspaceResponse>())!.Id);
+        using var optInWithoutPricing = await owner.PostAsJsonAsync(Root,
+            Request() with { Name = "Retained", IdempotencyKey = "retained" });
+        Assert.Equal(HttpStatusCode.BadRequest, optInWithoutPricing.StatusCode);
+        factory.Policy.VolumeMonthlyRatePerGb = .1m;
+        using var optedIn = await owner.PostAsJsonAsync(Root, Request() with { Name = "Retained", IdempotencyKey = "retained" });
+        Assert.Equal(HttpStatusCode.Created, optedIn.StatusCode);
+        var retained = (await optedIn.Content.ReadFromJsonAsync<DevelopmentWorkspaceResponse>())!;
+        Assert.Equal(1, retained.StorageLayout);
+        Assert.Equal(2, retained.EstimatedMonthlyStorage);
+        Assert.Equal(20, retained.VolumeSizeGb);
+        await AssertNoCompute();
     }
 
     [Fact]

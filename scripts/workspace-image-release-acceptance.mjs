@@ -243,7 +243,7 @@ export async function runAcceptance(config, report, { key, interrupt, timeouts =
   const query = `?organizationId=${encodeURIComponent(organizationId)}`;
   const path = suffix => `/${report.workspaceId}${suffix}`;
   const workspaceRequest = { organizationId, name: report.workspaceName, imageId: report.imageId,
-    profile, planId, volumeSizeGb, idempotencyKey: report.workspaceName, startPrimaryVm: true };
+    profile, planId, volumeSizeGb, idempotencyKey: report.workspaceName, startPrimaryVm: true, externalStorage: true };
   let createSent = false;
   let primaryId;
   const providerServerIds = new Set();

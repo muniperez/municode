@@ -378,6 +378,20 @@ pass `--instance-name <name>` to `municode seed plan`.
 
 ## Operate and upgrade
 
+New primary workspaces default to the VPS system disk. Local-only Stop pauses
+workspace services but retains the VPS and its full ongoing compute charge;
+Start resumes that same VPS. Only separately confirmed permanent deletion
+destroys its local data. Reboot preserves files; provider-side deletion or
+replacement does not. Local primary resize/replacement is unsupported. External
+storage is an explicit creation opt-in; existing volume-backed workspaces retain
+their stop/replacement and checkpoint behavior. See the
+[storage and lifecycle contract](local-primary-storage.md).
+Stock Ubuntu provisioning installs the current guest recipe. Prepared images
+must be rebuilt and qualified with layout 3 support before being used for new
+local-only primaries; older images remain usable for their existing retained
+workspaces. An incompatible image must fail readiness rather than allocate
+external storage or replace local data.
+
 ### Quick path: register and deploy
 
 ```sh

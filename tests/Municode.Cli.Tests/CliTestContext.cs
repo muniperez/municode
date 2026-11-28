@@ -164,11 +164,11 @@ internal sealed class RecordingHandler : HttpMessageHandler
     private object Workspace() => new
     {
         id = "workspace", organizationId = "org", name = "Coding", imageId = "image", profile = "Standard",
-        planId = "plan", providerAccountId = "provider", region = "region", sku = "sku", volumeSizeGb = 20,
+        planId = "plan", providerAccountId = "provider", region = "region", sku = "sku", volumeSizeGb = StorageLayout == 3 ? 0 : 20,
         desiredState = "stopped", phase = WorkspacePhase, generation = 3,
         errorCode = WorkspacePhase == "delete_failed" ? "volume_delete_failed" : (string?)null,
         errorMessage = WorkspacePhase == "delete_failed" ? "Restore provider access" : (string?)null,
-        estimatedMonthlyCompute = 0m, estimatedMonthlyStorage = 2.5m, currency = "EUR",
+        estimatedMonthlyCompute = StorageLayout == 3 ? 36m : 0m, estimatedMonthlyStorage = StorageLayout == 3 ? 0m : 2.5m, currency = "EUR",
         pricingUpdatedAt = "2026-11-21T20:00:00Z", vms = Vms(), volumeStatus = VolumeStatus,
         idleTimeoutMinutes = 45, effectiveIdleTimeoutMinutes = 45, keepRunning = false,
         agents = new[] { new { id = "claude", name = "Claude Code", version = "2.1" } },
@@ -180,7 +180,7 @@ internal sealed class RecordingHandler : HttpMessageHandler
     [
         new
         {
-            id = "primary", kind = "primary", generation = 3, desiredState = "running", phase = "ready",
+            id = "primary", kind = "primary", generation = 3, desiredState = StorageLayout == 3 ? "stopped" : "running", phase = StorageLayout == 3 ? "stopped" : "ready",
             imageId = "image", profile = "Standard", planId = "plan", providerAccountId = "provider",
             region = "region", sku = "sku", errorCode = (string?)null, errorMessage = (string?)null,
             lastActivityAt = "2026-11-21T20:00:00Z", shutdownDeadline = (string?)null,

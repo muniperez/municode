@@ -1158,7 +1158,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     {
         var workspace = await SeedRetainedVolume();
         var sibling = await lifecycle.CreateAsync(
-            new("org", "Sibling fixture", "image", "standard", "plan", 20, "sibling"), "actor", default);
+            new("org", "Sibling fixture", "image", "standard", "plan", 20, "sibling", ExternalStorage: true), "actor", default);
         var siblingVolume = cloud.Volume! with { Id = "volume-sibling", Labels = VolumeLabels(sibling) };
         sibling.ProviderVolumeId = siblingVolume.Id;
         sibling.VolumeStatus = "retained";
@@ -1217,7 +1217,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Null(completed.ErrorCode);
         Assert.Null(completed.LeaseToken);
         var recreated = await lifecycle.CreateAsync(
-            new("org", workspace.Name, "image", "standard", "plan", 20, workspace.IdempotencyKey), "actor", default);
+            new("org", workspace.Name, "image", "standard", "plan", 20, workspace.IdempotencyKey, ExternalStorage: true), "actor", default);
         Assert.NotEqual(workspace.Id, recreated.Id);
         Assert.Equal("deleted", Assert.IsType<DevelopmentWorkspace>(
             await lifecycle.GetAsync(workspace.Id, "org", default)).VolumeStatus);
@@ -1227,7 +1227,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     public async Task PermanentDeleteOfNeverStartedWorkspaceDoesNotSendProviderDelete()
     {
         var workspace = await lifecycle.CreateAsync(
-            new("org", "Never started", "image", "standard", "plan", 20, "never-started"), "actor", default);
+            new("org", "Never started", "image", "standard", "plan", 20, "never-started", ExternalStorage: true), "actor", default);
         await lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default);
 
         await Hop();
@@ -1241,7 +1241,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     public async Task PermanentDeleteReleasesNameAndCreateIdempotencyKey()
     {
         // The CLI's default create key for organization "org" and name "Reused" (pinned in CliWorkspaceTests).
-        CreateDevelopmentWorkspaceRequest request = new("org", "Reused", "image", "standard", "plan", 20, "cli-c8da2dba717feac74db7f3315846c5d05c0ed396");
+        CreateDevelopmentWorkspaceRequest request = new("org", "Reused", "image", "standard", "plan", 20, "cli-c8da2dba717feac74db7f3315846c5d05c0ed396", ExternalStorage: true);
         var deleted = await lifecycle.CreateAsync(request, "actor", default);
         await lifecycle.DeleteAsync(deleted.Id, "org", true, "actor", default);
         await Hop();
@@ -1259,7 +1259,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     private async Task<DevelopmentWorkspace> SeedRetainedVolume()
     {
         var workspace = await lifecycle.CreateAsync(
-            new("org", "Delete fixture", "image", "standard", "plan", 20, "delete"), "actor", default);
+            new("org", "Delete fixture", "image", "standard", "plan", 20, "delete", ExternalStorage: true), "actor", default);
         workspace.ProviderVolumeId = "volume-retained";
         workspace.VolumeFilesystemUuid = "filesystem-retained";
         workspace.VolumeStatus = "retained";
@@ -1525,7 +1525,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
 
     private async Task<(DevelopmentWorkspace Workspace, DevelopmentWorkspaceVm Vm, DevelopmentWorkspaceOperation Operation)> Seed(string step, bool ephemeral = false)
     {
-        var workspace = await lifecycle.CreateAsync(new("org", "Worker fixture", "image", "standard", "plan", 20, "create"), "actor", default);
+        var workspace = await lifecycle.CreateAsync(new("org", "Worker fixture", "image", "standard", "plan", 20, "create", ExternalStorage: true), "actor", default);
         workspace = ephemeral
             ? await lifecycle.LaunchEphemeralAsync(workspace.Id, "org", new("image", "standard", "plan",
                 "https://github.com/fixture-owner/project.git", "refs/heads/main", new('b', 40), true, true, "ephemeral"), "actor", default)
@@ -2009,17 +2009,26 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public object? FilesystemResult { get; set; }
         public bool FailFilesystemStart { get; set; }
         public int QuiesceTimeouts { get; set; }
+        public bool LocalOnly { get; set; }
+        public bool LoseResumeResponse { get; set; }
+        public List<(string OperationId, string Action, JsonElement Arguments)> Calls { get; } = [];
         public Func<WorkspaceRuntimeTarget, string, object?>? Checkpoint { get; set; }
         public object? CheckpointStatus { get; set; }
         public Task<JsonElement> CallAsync(WorkspaceRuntimeTarget target, string operationId, string action, object? arguments, CancellationToken ct)
         {
             ArgumentException.ThrowIfNullOrEmpty(operationId);
+            Calls.Add((operationId, action, JsonSerializer.SerializeToElement(arguments, Json)));
             Actions.Add(action);
             BeforeAction?.Invoke(action);
             if (action is "quiesce" or "git-save" or "discard")
                 LastStopArguments = JsonSerializer.SerializeToElement(arguments, Json);
             if (Rejections.TryGetValue(action, out var rejection)) return Task.FromResult(rejection);
             if (action is "resume" or "cancel-drain") Phase = "Ready";
+            if (action == "resume" && LoseResumeResponse)
+            {
+                LoseResumeResponse = false;
+                throw new IOException("Synthetic response lost AFTER resume.");
+            }
             if (action == "release-t3-terminals" && ReleaseClearsTerminal) (Inventory, InventoryReason) = ("IdleCandidate", null);
             if (action == "receipt-validate" && FailReceipt) throw new InvalidOperationException("Receipt was not confirmed.");
             if (action == "status")
@@ -2044,6 +2053,18 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             }
             if (action == "git-check" && !GitClean)
                 return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = false, state = "AwaitingGitSave" }, Json));
+            if (action == "resume" && LocalOnly && JsonSerializer.SerializeToElement(arguments, Json)
+                    .TryGetProperty("frozenReceiptId", out var frozenReceiptId))
+            {
+                var request = JsonSerializer.SerializeToElement(arguments, Json);
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result = new
+                {
+                    schemaVersion = 1, type = "RuntimeResumed", storageLayout = 3,
+                    vmId = target.VmId, generation = target.Generation, kind = target.Kind, operationId,
+                    frozenReceiptId = frozenReceiptId.GetString(),
+                    frozenOperationId = request.GetProperty("frozenOperationId").GetString()
+                } }, Json));
+            }
             if (action == "quiesce")
             {
                 if (QuiesceTimeouts > 0)
@@ -2057,6 +2078,12 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
                     ["kind"] = target.Kind, ["operationId"] = operationId, ["receiptId"] = new string('a', 64),
                     ["type"] = "PrimaryQuiesced", ["unmounted"] = true, ["filesystemUuid"] = ReceiptFilesystemUuid
                 };
+                if (LocalOnly)
+                {
+                    Phase = "Frozen";
+                    quiesced["storageLayout"] = 3; quiesced["unmounted"] = false;
+                    quiesced.Remove("filesystemUuid");
+                }
                 if (Checkpoint?.Invoke(target, operationId) is { } checkpoint)
                 {
                     quiesced["storageLayout"] = 2;
@@ -2095,6 +2122,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         {
             BootstrapCalls++;
             BootstrapConfiguration = JsonSerializer.SerializeToElement(config, Json);
+            LocalOnly = BootstrapConfiguration.Value.TryGetProperty("storageLayout", out var layout) && layout.GetInt32() == 3;
             if (Enroll is null) throw new InvalidOperationException("Bootstrap was not expected in this stage.");
             await Enroll(target, JsonSerializer.SerializeToElement(enrollment, Json));
             return JsonSerializer.SerializeToElement(new { ok = true, result = new { type = "EnrollmentAccepted" } }, Json);
@@ -2185,6 +2213,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     private sealed class FakeSecrets : ISecretStore
     {
         private readonly Dictionary<string, string> values = [];
+        public List<string> Deleted { get; } = [];
         public string Add(string name, string value)
         {
             values[name] = value;
@@ -2197,7 +2226,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             values[path] = request.Value;
             return Task.FromResult(new StoredSecretReference("openbao", path, "1"));
         }
-        public Task DeleteAsync(StoredSecretReference reference, CancellationToken ct) { values.Remove(reference.Path); return Task.CompletedTask; }
+        public Task DeleteAsync(StoredSecretReference reference, CancellationToken ct)
+        { Deleted.Add(reference.Path); values.Remove(reference.Path); return Task.CompletedTask; }
     }
 
     private sealed class FakeFactory(FakeCloud cloud) : ProviderAccountClientFactory(null!, null!, null!, null!, null!, null!)
@@ -2237,6 +2267,19 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public int Attaches { get; private set; }
         public bool LoseCreateResponse { get; set; }
         public bool LoseDeleteVolumeResponse { get; set; }
+        public bool LoseDeleteServerResponse { get; set; }
+        public bool KeepServerOnNextDelete { get; set; }
+        public bool FailDeleteAction { get; set; }
+        public int DeleteServerAttempts { get; private set; }
+        public int DeleteActionReads { get; private set; }
+        public bool LoseDeleteIpResponse { get; set; }
+        public bool RejectVolumeApis { get; set; }
+        public int VolumeApiCalls { get; private set; }
+        private void VolumeApi()
+        {
+            VolumeApiCalls++;
+            if (RejectVolumeApis) throw new InvalidOperationException("Local-only workspaces cannot call any provider volume API.");
+        }
         public Func<Task>? BeforeCreate { get; set; }
         public bool FormatInGuest { get; set; }
         public bool AllowProvisioning { get; set; }
@@ -2265,25 +2308,55 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         {
             Assert.Equal("server-owned", id);
             Assert.All(labels, pair => Assert.Equal(pair.Value, Servers[id].Labels[pair.Key]));
+            DeleteServerAttempts++;
+            if (KeepServerOnNextDelete)
+            {
+                KeepServerOnNextDelete = false;
+                return Task.FromResult<WorkspaceCloudAction?>(new("servers", "deleted", "running"));
+            }
             DeletedServers.Add(id); Servers.Remove(id);
+            if (LoseDeleteServerResponse)
+            {
+                LoseDeleteServerResponse = false;
+                throw new IOException("Synthetic response lost AFTER compute deletion.");
+            }
             return Task.FromResult<WorkspaceCloudAction?>(new("servers", "deleted", "running"));
         }
         public Task SecureWorkspacePrimaryIpAsync(WorkspaceCloudServer server, IReadOnlyDictionary<string, string> labels, CancellationToken ct) => Task.CompletedTask;
         public Task DeleteWorkspacePrimaryIpAsync(string id, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
-        { DeletedIps.Add(id); return Task.CompletedTask; }
+        {
+            DeletedIps.Add(id);
+            if (LoseDeleteIpResponse)
+            {
+                LoseDeleteIpResponse = false;
+                throw new IOException("Synthetic response lost AFTER IP deletion.");
+            }
+            return Task.CompletedTask;
+        }
         public string ImageType { get; set; } = "snapshot";
         public Task<WorkspaceCloudImage?> GetWorkspaceImageAsync(string id, CancellationToken ct) =>
             Task.FromResult<WorkspaceCloudImage?>(new(id, "available", ImageType, "x86", "ubuntu", new Dictionary<string, string>()));
-        public Task<WorkspaceCloudAction> GetWorkspaceActionAsync(string resource, string id, CancellationToken ct) =>
-            Task.FromResult(new WorkspaceCloudAction(resource, id, "success"));
-        public Task<IReadOnlyList<WorkspaceCloudVolume>> FindWorkspaceVolumesAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<WorkspaceCloudVolume>>(
+        public Task<WorkspaceCloudAction> GetWorkspaceActionAsync(string resource, string id, CancellationToken ct)
+        {
+            if (id == "deleted") DeleteActionReads++;
+            return Task.FromResult(new WorkspaceCloudAction(resource, id,
+                id == "deleted" && FailDeleteAction ? "error" : "success"));
+        }
+        public Task<IReadOnlyList<WorkspaceCloudVolume>> FindWorkspaceVolumesAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
+        {
+            VolumeApi();
+            return Task.FromResult<IReadOnlyList<WorkspaceCloudVolume>>(
                 (Volume is { } volume ? SiblingVolumes.Values.Append(volume) : SiblingVolumes.Values)
                 .Where(x => labels.All(label => x.Labels.TryGetValue(label.Key, out var value) && value == label.Value)).ToArray());
-        public Task<WorkspaceCloudVolume?> GetWorkspaceVolumeAsync(string id, CancellationToken ct) =>
-            Task.FromResult(Volume?.Id == id ? Volume : SiblingVolumes.GetValueOrDefault(id));
+        }
+        public Task<WorkspaceCloudVolume?> GetWorkspaceVolumeAsync(string id, CancellationToken ct)
+        {
+            VolumeApi();
+            return Task.FromResult(Volume?.Id == id ? Volume : SiblingVolumes.GetValueOrDefault(id));
+        }
         public async Task DeleteWorkspaceVolumeAsync(string id, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {
+            VolumeApi();
             var volume = await GetWorkspaceVolumeAsync(id, ct);
             if (volume is null) return;
             WorkspaceOwnership.Require(volume.Labels, labels);
@@ -2299,6 +2372,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         }
         public Task<WorkspaceCloudVolumeAllocation> CreateWorkspaceVolumeAsync(string name, int sizeGb, string region, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {
+            VolumeApi();
             VolumeCreates++;
             if (!AllowProvisioning || Volume is not null)
                 throw new InvalidOperationException("Retained volume must not be replaced.");
@@ -2307,6 +2381,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         }
         public Task<WorkspaceCloudAction?> AttachWorkspaceVolumeAsync(string id, string serverId, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {
+            VolumeApi();
             Attaches++;
             if (!AllowProvisioning || Volume is null || Volume.Id != id || Volume.ServerId is not null)
                 throw new InvalidOperationException("Only the reserved retained volume may be attached.");
@@ -2316,6 +2391,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         }
         public Task<WorkspaceCloudAction?> DetachWorkspaceVolumeAsync(string id, string serverId, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {
+            VolumeApi();
             Assert.Equal(Volume!.Id, id); Assert.Equal(Volume.ServerId, serverId);
             Assert.All(labels, pair => Assert.Equal(pair.Value, Volume.Labels[pair.Key]));
             DetachedVolumes.Add(id); Volume = Volume with { ServerId = null };

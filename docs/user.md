@@ -134,11 +134,33 @@ can expose them.
 
 ## Workspace lifecycle
 
-After selecting an admitted provider, image and plan, create a retained primary
-workspace, open T3 or an authorized preview, and stop it when finished. Ordinary
-stop retains the primary volume and releases compute. Resume restores a new
-generation of that volume. Deletion is a permanent, separately confirmed
-operation and follows the operator's retention policy.
+After selecting an admitted provider, image and plan, new workspaces default to
+**local-only storage** (`storageLayout: 3`). Repositories, home, T3 state, artifacts
+and build outputs live on the VPS disk, included in its compute price; there is
+no external volume or separate storage charge. The dashboard starts the primary
+VM on creation; CLI creation leaves it stopped until an explicit Start.
+
+**Stop pauses the guest, not billing:** it retains the same VPS and local disk,
+with compute still reserved and billed even in the stopped phase. Start resumes
+the same server and generation. Reboot preserves local data. The disk is the
+only copy: provider deletion or replacement loses it. Automatic replacement and
+next-start resize are not supported for local-only primary VMs (a resize change
+returns `workspace_local_resize_unsupported`). Only separately confirmed
+workspace **Delete** destroys the VPS and disk and ends its compute billing.
+The dashboard requires typing the workspace name; CLI deletion requires
+`--confirm-permanent-deletion`. Stop is not a substitute for Delete.
+
+To opt into a separately billed retained volume, choose **Customize → Use
+external storage** in the create dialog, or pass `--external-storage --volume-gb
+20` to `municode workspaces create`. Without opt-in, `--volume-gb` is ignored and
+the local workspace's stored volume size is zero. Local cost estimates need no
+storage GB or volume price; they include billed stopped compute. Existing
+volume-backed workspaces remain unchanged (`storageLayout: 1` or `2`): Stop
+retains the volume and releases compute, and Start restores a new generation
+(with checkpoint restore for layout 2). External storage remains billed while
+stopped and is not a backup. Deletion is permanent and separately confirmed.
+External storage opt-in is unavailable in the dashboard when volume pricing is
+missing or reported as zero; local-only creation remains available.
 
 If you close a T3 terminal while its shell is idle at the prompt, Stop ends that shell
 for you. If stop still reports a live T3 terminal shell, the shell is running a command or

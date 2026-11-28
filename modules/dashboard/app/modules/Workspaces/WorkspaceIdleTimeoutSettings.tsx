@@ -81,8 +81,9 @@ export function WorkspaceIdleTimeoutSettings({ item, organizationId, canManage, 
           {effective != null && <> ({explicit == null ? "server default" : "workspace setting"})</>}.</p>}
       <p className="text-muted-foreground">Each primary and ephemeral VM uses this timeout independently. It is the time
         without activity before automatic shutdown can begin, not a maximum VM lifetime. The shutdown countdown and gateway drain are separate.</p>
-      <p className="text-muted-foreground">Idle shutdown deletes VM compute and retains primary storage. Compute charges
-        continue until deletion is confirmed, and a longer timeout may increase cost.</p>
+      <p className="text-muted-foreground">{current.storageLayout === 3
+        ? "Idle stop pauses the local-only primary guest and keeps the same billed VPS and disk. Compute charges continue while stopped until separately confirmed workspace Delete destroys the VPS and disk. Temporary VMs still release compute after a safe stop."
+        : "Idle shutdown deletes VM compute and retains primary storage. Compute charges continue until deletion is confirmed, and a longer timeout may increase cost."}</p>
       {canEdit && <form onSubmit={submit} className="space-y-3">
         <Label htmlFor={inputId}>Idle timeout (minutes)</Label>
         <Input id={inputId} inputMode="numeric" value={value} placeholder={effective?.toString() ?? ""}
@@ -113,8 +114,9 @@ export function WorkspaceIdleTimeoutSettings({ item, organizationId, canManage, 
               <AlertDialogHeader>
                 <AlertDialogTitle>Keep this workspace running?</AlertDialogTitle>
                 <AlertDialogDescription>
-                  Machines in this workspace will not stop when idle. Compute is billed for every running machine
-                  until you stop it.{keepRunningCost(current)} Retained storage is billed separately.
+                  Machines in this workspace will not stop when idle. Compute is billed for every running machine{" "}
+                  {current.storageLayout === 3 ? "even while stopped until the VPS is permanently deleted." : "until you stop it."}
+                  {keepRunningCost(current)} {current.storageLayout === 3 ? "Local disk is included in the VM price." : "Retained storage is billed separately."}
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>

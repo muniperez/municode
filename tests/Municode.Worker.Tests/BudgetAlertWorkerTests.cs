@@ -242,7 +242,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
 
     private async Task<DevelopmentWorkspace> StartedBudgetWorkspace()
     {
-        var workspace = await lifecycle.CreateAsync(new("org", "Budget fixture", "image", "standard", "plan", 20, "budget"), "actor", default);
+        var workspace = await lifecycle.CreateAsync(new("org", "Budget fixture", "image", "standard", "plan", 20, "budget", ExternalStorage: true), "actor", default);
         await lifecycle.StartAsync(workspace.Id, "org", default);
         return workspace;
     }

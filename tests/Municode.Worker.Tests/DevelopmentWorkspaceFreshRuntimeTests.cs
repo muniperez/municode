@@ -20,7 +20,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
         runtime.VolumeFilesystemUuid = "filesystem-retained";
         UseEnrollment(loseEnrollmentReply);
 
-        var workspace = await lifecycle.CreateAsync(new("org", "Fresh primary", "image", "standard", "plan", 20, "fresh"), "actor", default);
+        var workspace = await lifecycle.CreateAsync(new("org", "Fresh primary", "image", "standard", "plan", 20, "fresh", ExternalStorage: true), "actor", default);
         var vmId = workspace.PrimaryVmId;
         await lifecycle.StartAsync(workspace.Id, "org", default);
         var first = await ProcessUntilAsync(vmId, "ready");
@@ -67,7 +67,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
         runtime.VolumeFilesystemUuid = "filesystem-retained";
         workerOptions.LocalCheckouts = createdLocal;
         UseEnrollment();
-        var workspace = await lifecycle.CreateAsync(new("org", "Layout fixture", "image", "standard", "plan", 20, "layout"), "actor", default);
+        var workspace = await lifecycle.CreateAsync(new("org", "Layout fixture", "image", "standard", "plan", 20, "layout", ExternalStorage: true), "actor", default);
         var vmId = workspace.PrimaryVmId;
         await lifecycle.StartAsync(workspace.Id, "org", default);
         var first = await ProcessUntilAsync(vmId, "ready");
@@ -107,7 +107,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
         runtime.VolumeFilesystemUuid = "filesystem-retained";
         workerOptions.MigrateExistingCheckouts = true;
         UseEnrollment();
-        var workspace = await lifecycle.CreateAsync(new("org", "Migration fixture", "image", "standard", "plan", 20, "migrate"), "actor", default);
+        var workspace = await lifecycle.CreateAsync(new("org", "Migration fixture", "image", "standard", "plan", 20, "migrate", ExternalStorage: true), "actor", default);
         var vmId = workspace.PrimaryVmId;
         await lifecycle.StartAsync(workspace.Id, "org", default);
         var first = await ProcessUntilAsync(vmId, "ready");
@@ -170,7 +170,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
     {
         cloud.AllowProvisioning = true;
         UseEnrollment();
-        var workspace = await lifecycle.CreateAsync(new("org", "Git fixture", "image", "standard", "plan", 20, "git"), "actor", default);
+        var workspace = await lifecycle.CreateAsync(new("org", "Git fixture", "image", "standard", "plan", 20, "git", ExternalStorage: true), "actor", default);
         workspace = await lifecycle.LaunchEphemeralAsync(workspace.Id, "org", new("image", "standard", "plan",
             "https://github.com/fixture-owner/project.git", "refs/heads/main", new('b', 40), true, true, "ephemeral"),
             "actor", default);
