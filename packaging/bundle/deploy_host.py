@@ -207,7 +207,8 @@ def postgres_mount_contract(host, config, installation):
     secrets = service["secrets"]
     password = host.secrets / "postgres-admin-password"
     require(len(secrets) == 1 and secrets[0]["source"] == "postgres-admin-password"
-            and secrets[0].get("target", "postgres-admin-password") == "postgres-admin-password"
+            and secrets[0].get("target", "postgres-admin-password") in (
+                "postgres-admin-password", "/run/secrets/postgres-admin-password")
             and config["secrets"]["postgres-admin-password"]["file"] == str(password)
             and regular(password) and password.resolve() == password,
             "PostgreSQL Compose config changes the installed password mount.")
