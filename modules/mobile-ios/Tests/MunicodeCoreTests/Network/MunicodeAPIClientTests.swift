@@ -111,7 +111,7 @@ struct MunicodeAPIClientTests {
         let recorded = LockedValue<[URLRequest]>([])
 
         StubURLProtocol.register(host: host) { request in
-            recorded.mutate { $0.append(request) }
+            recorded.mutate { $0.append(withStreamedBody(request)) }
             let method = request.httpMethod ?? ""
             let path = request.url?.path ?? ""
             switch (method, path) {
@@ -443,4 +443,22 @@ struct MunicodeAPIClientTests {
             }
         }
     }
+}
+
+/// `URLSession` moves `httpBody` into `httpBodyStream` before a `URLProtocol` sees it.
+private func withStreamedBody(_ request: URLRequest) -> URLRequest {
+    guard request.httpBody == nil, let stream = request.httpBodyStream else { return request }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    stream.open()
+    defer { stream.close() }
+    while stream.hasBytesAvailable {
+        let count = stream.read(&buffer, maxLength: buffer.count)
+        if count <= 0 { break }
+        data.append(buffer, count: count)
+    }
+    var copy = request
+    copy.httpBodyStream = nil
+    copy.httpBody = data
+    return copy
 }
