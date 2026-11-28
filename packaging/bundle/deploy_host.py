@@ -243,8 +243,13 @@ def validate_postgres(host, run, release, installation, container):
     image_config, actual = image["Config"], container["Config"]
     expected_env = dict(entry.split("=", 1) for entry in image_config.get("Env", []))
     expected_env.update(service.get("environment", {}))
+    def effective(option, field):
+        # Compose emits null for inherited image defaults, while [] explicitly clears a command.
+        value = service.get(option)
+        return image_config.get(field) if value is None else value
+
     require(sorted(actual["Env"]) == sorted(f"{key}={value}" for key, value in expected_env.items())
-            and all(actual.get(field) == service.get(option, image_config.get(field)) for field, option in (
+            and all(actual.get(field) == effective(option, field) for field, option in (
                 ("Cmd", "command"), ("Entrypoint", "entrypoint"), ("User", "user"), ("WorkingDir", "working_dir"))),
             "PostgreSQL runtime configuration differs from the installed release.")
     require(container["HostConfig"]["RestartPolicy"]["Name"] == service["restart"]
