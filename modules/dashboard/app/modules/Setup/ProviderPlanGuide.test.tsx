@@ -30,7 +30,7 @@ describe("provider and plan guidance", () => {
     expect(screen.getByText("Default workspace plan · ewr · vc2-4c-8gb")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create workspace" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Add another provider" })).toHaveAttribute("href", "/plans/accounts");
-    expect(screen.getByRole("link", { name: "Finish" })).toHaveAttribute("href", "/workspaces");
+    expect(screen.getByRole("link", { name: "Skip" })).toHaveAttribute("href", "/workspaces");
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher.mock.calls.every(([, options]) => options.method === "GET")).toBe(true);
   });

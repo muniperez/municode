@@ -45,8 +45,47 @@ class FakeDeployDocker:
         self.sealed = False
         self.running = {}
         self.volumes = {}
+        self.postgres_overrides = {}
+        self.postgres_label_overrides = {}
+        self.postgres_volume_overrides = {}
+        self.postgres_config_overrides = {}
+        self.nonterminal_operations = 0
+        self.postgres_spec = self.postgres_config(deploy_host.assignments(current / ".env"))
+        self.volumes["postgres"] = current.parents[3] / "postgres"
+        self.volumes["postgres"].mkdir()
+        (self.volumes["postgres"] / "data").write_text("synthetic postgres")
         self.container_ids = {name: f"{index:064x}" for index, name in enumerate(
             ("api", "caddy", "kratos", "openbao", "openbao-agent", "postgres", "worker", "workspace-gateway"), 1)}
+
+    def postgres_config(self, env):
+        return {
+            "services": {"postgres": {
+                "image": env["MUNICODE_POSTGRES_IMAGE"], "restart": "unless-stopped",
+                "environment": {"POSTGRES_DB": "postgres", "POSTGRES_USER": "postgres",
+                                "POSTGRES_PASSWORD_FILE": "/run/secrets/postgres-admin-password"},
+                "volumes": [{"type": "volume", "source": "postgres", "target": "/var/lib/postgresql/data"}],
+                "secrets": [{"source": "postgres-admin-password", "target": "postgres-admin-password"}],
+                "networks": {"private": {}},
+                **self.postgres_config_overrides,
+            }},
+            "volumes": {"postgres": {"name": "municode_postgres",
+                                     "labels": {deploy_host.INSTALLATION_LABEL: env["MUNICODE_INSTALLATION_ID"]}}},
+            "secrets": {"postgres-admin-password": {"file": env["MUNICODE_SECRETS_DIR"] + "/postgres-admin-password"}},
+            "networks": {"private": {"name": "municode_private"}},
+        }
+
+    @staticmethod
+    def postgres_hash(config):
+        return hashlib.sha256(deploy_host.canonical(config)).hexdigest()
+
+    @staticmethod
+    def postgres_image_config():
+        return {"Env": ["PG_MAJOR=16", "PGDATA=/var/lib/postgresql/data"],
+                "Cmd": ["postgres"], "Entrypoint": ["docker-entrypoint.sh"], "User": "", "WorkingDir": ""}
+
+    @staticmethod
+    def image_id(reference):
+        return "sha256:" + hashlib.sha256(reference.encode()).hexdigest()
 
     def __call__(self, step, *args, **options):
         self.calls.append(args)
@@ -65,7 +104,8 @@ class FakeDeployDocker:
             if any(arg.startswith("label=com.municode.deploy-operation=") for arg in args):
                 return ""
             return "\n".join(id for name, id in self.container_ids.items()
-                             if args[2] == "-aq" or self.running.get(name, (self.current, True))[1])
+                             if (args[2] == "-aq" or self.running.get(name, (self.current, True))[1])
+                             and ("label=com.docker.compose.service=postgres" not in args or name == "postgres"))
         if args[:3] == ("docker", "container", "inspect"):
             if args[3] == "--format":
                 return str(self.paused).lower()
@@ -75,6 +115,7 @@ class FakeDeployDocker:
                     continue
                 release, running = self.running.get(name, (self.current, True))
                 labels = {
+                    "com.docker.compose.project": "municode",
                     "com.docker.compose.service": name,
                     "com.docker.compose.project.working_dir": "/wrong" if self.wrong_working_dir else str(release),
                 }
@@ -85,13 +126,35 @@ class FakeDeployDocker:
                 volume = "openbao" if name == "openbao" else "caddy-data" if name == "caddy" else None
                 mounts = [{"Type": "volume", "Name": f"municode_{volume}", "Source": f"/fake/{volume}"}] if volume else []
                 networks = {"municode_private": {"NetworkID": "f" * 64}}
-                containers.append({"Id": id, "Config": {"Labels": labels}, "Mounts": mounts,
-                                   "State": {"Running": running}, "NetworkSettings": {"Networks": networks}})
+                container = {"Id": id, "Config": {"Labels": labels}, "Mounts": mounts,
+                             "State": {"Running": running, "Health": {"Status": "healthy"}},
+                             "NetworkSettings": {"Networks": networks}}
+                if name == "postgres":
+                    service = self.postgres_spec["services"]["postgres"]
+                    labels["com.docker.compose.config-hash"] = self.postgres_hash(self.postgres_spec)
+                    labels.update(self.postgres_label_overrides)
+                    config = self.postgres_image_config()
+                    config["Env"] += [f"{key}={value}" for key, value in service["environment"].items()]
+                    config.update(Labels=labels, Image=service["image"])
+                    container.update(
+                        Config=config, Image=self.image_id(service["image"]),
+                        HostConfig={"RestartPolicy": {"Name": "unless-stopped"}},
+                        Mounts=[{"Type": "volume", "Name": "municode_postgres", "Source": str(self.volumes["postgres"]),
+                                 "Destination": "/var/lib/postgresql/data", "RW": True},
+                                {"Type": "bind", "Source": self.postgres_spec["secrets"]["postgres-admin-password"]["file"],
+                                 "Destination": "/run/secrets/postgres-admin-password", "RW": False}],
+                    )
+                    container.update(self.postgres_overrides)
+                containers.append(container)
             return json.dumps(containers)
         if args[:3] == ("docker", "volume", "inspect"):
             name = args[-1].removeprefix("municode_")
-            return json.dumps([{"Name": args[-1], "Driver": "local", "Mountpoint": str(self.volumes[name]),
-                                "Labels": {deploy_host.INSTALLATION_LABEL: "replace-with-stable-installation-id"}}])
+            info = {"Name": args[-1], "Driver": "local", "Mountpoint": str(self.volumes[name]),
+                    "Labels": {deploy_host.INSTALLATION_LABEL: "replace-with-stable-installation-id",
+                               "com.docker.compose.project": "municode", "com.docker.compose.volume": name}}
+            if name == "postgres":
+                info.update(self.postgres_volume_overrides)
+            return json.dumps([info])
         if args[:2] == ("docker", "unpause"):
             self.paused = False
             return ""
@@ -112,6 +175,8 @@ class FakeDeployDocker:
         if args[:5] == ("docker", "image", "inspect", "--format", "{{.Id}}"):
             return args[-1]
         if args[:3] == ("docker", "image", "inspect"):
+            if step == "inspect PostgreSQL image":
+                return json.dumps([{"Id": self.image_id(args[-1]), "Config": self.postgres_image_config()}])
             return json.dumps([{"Config": {"Env": [f"PG_MAJOR={self.postgres_major}"]}, "Size": 100}
                                for ref in args[3:]])
         if args[:2] == ("docker", "compose"):
@@ -119,6 +184,8 @@ class FakeDeployDocker:
             env = dict(line.split("=", 1) for line in Path(args[7]).read_text().splitlines() if "=" in line)
             if args[10:] == ("--profile", "*", "config", "--quiet"):
                 return ""
+            if args[10:] == ("config", "--hash", "postgres"):
+                return "postgres " + self.postgres_hash(self.postgres_config(env))
             if args[10:] in (("config", "--format", "json"), ("--profile", "*", "config", "--format", "json")):
                 mounts = [{"source": env["MUNICODE_POLICY_FILE"], "target": "/etc/municode/municode.json",
                            "read_only": True}]
@@ -130,11 +197,12 @@ class FakeDeployDocker:
                     "Database__Provider": "Postgres", "Database__PasswordFile": "/run/secrets/app-db-password",
                     "ConnectionStrings__Municode": "Host=postgres;Port=5432;Database=municode;Username=municode",
                 }
-                services["postgres"] = {"image": env["MUNICODE_POSTGRES_IMAGE"]}
+                postgres = self.postgres_config(env)
+                services.update(postgres["services"])
                 for name in ("openbao", "openbao-agent"):
                     services[name] = {"image": env["MUNICODE_OPENBAO_IMAGE"],
                                       "labels": {"com.municode.installation-id": env["MUNICODE_INSTALLATION_ID"]}}
-                return json.dumps({"services": services})
+                return json.dumps(postgres | {"services": services})
             release = Path(args[5])
             action = args[10]
             if action == "run":
@@ -143,7 +211,7 @@ class FakeDeployDocker:
                     command = args[-2]
                     if command != "status":
                         self.maintenance = command == "enter"
-                    return json.dumps({"enabled": self.maintenance, "nonterminalOperations": 0})
+                    return json.dumps({"enabled": self.maintenance, "nonterminalOperations": self.nonterminal_operations})
                 assert args[-1] in deploy_host.JOBS and args[11:14] == ("--rm", "--no-deps", "-T"), args
                 return ""
             if action == "stop":
@@ -152,6 +220,12 @@ class FakeDeployDocker:
                 return ""
             if action == "up":
                 for name in (name for name in args[11:] if name in self.container_ids):
+                    if name == "postgres":
+                        postgres = self.postgres_config(env)
+                        if postgres == self.postgres_spec:
+                            self.running[name] = (self.running.get(name, (self.current, True))[0], True)
+                            continue
+                        self.postgres_spec = postgres
                     self.running[name] = (release, True)
                     if name == "openbao" and "--force-recreate" in args:
                         self.sealed = True
@@ -213,6 +287,76 @@ def deploy_command(root, fake, *args):
     with redirect_stdout(output):
         code = deploy_host.main(["--host-root", str(root), *args], run=fake)
     return code, json.loads(output.getvalue())
+
+
+class RetainedPostgresTests(unittest.TestCase):
+    def setUp(self):
+        artifacts = ROOT / ".local/artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=artifacts)
+        self.addCleanup(self.temporary.cleanup)
+        self.host = deploy_host.Host(Path(self.temporary.name))
+        self.release = self.host.releases / "municode-v0.0.0-active"
+        self.release.mkdir(parents=True)
+        self.host.secrets.mkdir(parents=True)
+        (self.host.secrets / "postgres-admin-password").write_text("synthetic password")
+        env = deploy_host.assignments(ROOT / "packaging/bundle/.env.example")
+        env["MUNICODE_SECRETS_DIR"] = str(self.host.secrets)
+        (self.release / ".env").write_bytes(deploy_host.render(env))
+        (self.release / "release-manifest.json").write_text(json.dumps({
+            "dependencies": {"postgres": env["MUNICODE_POSTGRES_IMAGE"]},
+        }))
+        self.installation = env["MUNICODE_INSTALLATION_ID"]
+        self.fake = FakeDeployDocker(self.release)
+        self.fake.running["postgres"] = (self.release.with_name("municode-v0.0.0-pruned"), True)
+
+    def test_retained_database_requires_matching_runtime_and_owned_mounts(self):
+        deploy_host.revalidate_postgres(self.host, self.fake, self.release, self.installation)
+        container, = json.loads(self.fake("fixture", "docker", "container", "inspect",
+                                         self.fake.container_ids["postgres"]))
+        cases = [
+            {"Image": "sha256:" + "0" * 64},
+            {"Mounts": [container["Mounts"][0] | {"Name": "foreign"}, container["Mounts"][1]]},
+            {"Config": container["Config"] | {"Env": container["Config"]["Env"] + ["PGDATA=/foreign"]}},
+            {"HostConfig": {"RestartPolicy": {"Name": "no"}}},
+            {"NetworkSettings": {"Networks": {"foreign": {}}}},
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                self.fake.postgres_overrides = overrides
+                with self.assertRaises(ValueError):
+                    deploy_host.revalidate_postgres(self.host, self.fake, self.release, self.installation)
+        self.fake.postgres_overrides = {}
+        self.fake.postgres_volume_overrides = {"Labels": {
+            deploy_host.INSTALLATION_LABEL: "foreign",
+            "com.docker.compose.project": "municode", "com.docker.compose.volume": "postgres",
+        }}
+        with self.assertRaisesRegex(ValueError, "owned by this installation"):
+            deploy_host.revalidate_postgres(self.host, self.fake, self.release, self.installation)
+
+    def test_target_must_preserve_database_and_secret_mount_contract(self):
+        config = self.fake.postgres_spec
+        for field, value in (
+            ("volumes", [{"type": "volume", "source": "foreign", "target": "/var/lib/postgresql/data"}]),
+            ("secrets", [{"source": "foreign"}]),
+        ):
+            with self.subTest(field=field):
+                target = config | {"services": {"postgres": config["services"]["postgres"] | {field: value}}}
+                with self.assertRaises(ValueError):
+                    deploy_host.postgres_mount_contract(self.host, target, self.installation)
+
+    def test_recovery_accepts_retained_postgres_but_not_foreign_application(self):
+        previous = {"releaseId": self.release.name}
+        self.host.state.mkdir(parents=True)
+        (self.host.state / "active-release.json").write_text(json.dumps(previous))
+        state = {"previousRelease": previous, "targetRelease": previous,
+                 "installationId": self.installation, "operationId": "test-recovery"}
+        retained, _ = self.fake.running["postgres"]
+        self.fake.running["postgres"] = (retained, False)
+        deploy_host.guard_recovery(self.host, state, self.fake)
+        self.fake.running["api"] = (self.release.with_name("municode-v0.0.0-foreign"), True)
+        with self.assertRaisesRegex(ValueError, "not owned"):
+            deploy_host.guard_recovery(self.host, state, self.fake)
 
 
 class PackageTests(unittest.TestCase):
@@ -325,13 +469,13 @@ class PackageTests(unittest.TestCase):
         target, = (self.root / "next").glob("*.tar.gz")
         return host, FakeDeployDocker(active), target
 
-    def stage_command(self, host, fake, archive, op="test-op", sha=None):
+    def stage_command(self, host, fake, archive, op="test-op", sha=None, tag="municode-v0.0.0-next"):
         return deploy_command(host, fake, "stage", "--operation", op, "--bundle", str(archive),
                               "--bundle-sha256", sha or hashlib.sha256(archive.read_bytes()).hexdigest(),
-                              "--trust", "github-sigstore", "--verified-release-tag", "municode-v0.0.0-next")
+                              "--trust", "github-sigstore", "--verified-release-tag", tag)
 
-    def preflight_command(self, host, fake, staged):
-        op = host / "var/lib/municode/deploys/test-op"
+    def preflight_command(self, host, fake, staged, operation="test-op"):
+        op = host / "var/lib/municode/deploys" / operation
         plan = op / "plan.json"
         plan.write_text(json.dumps(staged | {
             "operationId": op.name, "instanceName": "demo", "hostFingerprint": "SHA256:" + "x" * 43,
@@ -378,7 +522,8 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(any(command[:3] == ("docker", "image", "pull") for command in fake.calls))
         fake.calls.clear()
         self.assertEqual(self.stage_command(host, fake, archive), (code, staged))
-        self.assertFalse(any(command[:2] == ("docker", "image") for command in fake.calls))
+        self.assertFalse(any(command[:2] == ("docker", "image") and command[2] in ("pull", "load", "tag")
+                             for command in fake.calls))
         code, result = self.stage_command(host, fake, archive, op="bad-sha", sha="0" * 64)
         self.assertEqual((code, result["blockers"]), (1, ["Uploaded bundle SHA-256 mismatch."]))
 
@@ -473,6 +618,117 @@ class PackageTests(unittest.TestCase):
             self.assertNotEqual(result["approvalDigest"], json.loads(Path(plan).read_text())["approvalDigest"])
             self.assertEqual(result["state"]["phase"], "staged")
             self.assertNotIn("maintenance enter", fake.steps)
+
+    def test_two_deploys_reuse_retained_postgres_without_manual_repair(self):
+        with self.apply_fixture() as (host, fake, plan):
+            retained = fake.current.with_name("municode-v0.0.0-retained")
+            fake.running["postgres"] = (retained, True)
+            postgres_id = fake.container_ids["postgres"]
+            data = (fake.volumes["postgres"] / "data").read_bytes()
+            code, result = deploy_command(host, fake, "run", "--plan", plan)
+            self.assertEqual((code, result["state"]["phase"]), (0, "committed"), result)
+            self.assertEqual(fake.running["postgres"], (retained, True))
+            fake.current = (host / "opt/municode/current").resolve()
+            command = self.command()
+            command[command.index("--version") + 1] = "0.0.0-after"
+            command[command.index("--output") + 1] = str(self.root / "after")
+            self.package(command)
+            archive, = (self.root / "after").glob("*.tar.gz")
+            fake.calls.clear()
+            code, staged = self.stage_command(host, fake, archive, op="second-op", tag="municode-v0.0.0-after")
+            self.assertEqual(code, 0, staged)
+            code, preflight = self.preflight_command(host, fake, staged, operation="second-op")
+            self.assertEqual(code, 0, preflight)
+            self.assertFalse(any(call[:2] == ("docker", "compose") and
+                                 call[10] not in ("config", "--profile") for call in fake.calls))
+            plan = host / "var/lib/municode/deploys/second-op/plan.json"
+            request = json.loads(plan.read_text())
+            request["approvalDigest"] = hashlib.sha256(deploy_host.canonical(preflight["digestInputs"])).hexdigest()
+            plan.write_text(json.dumps(request))
+            code, result = deploy_command(host, fake, "run", "--plan", str(plan))
+            self.assertEqual((code, result["state"]["phase"]), (0, "committed"), result)
+            self.assertEqual(fake.running["postgres"], (retained, True))
+            self.assertEqual(fake.container_ids["postgres"], postgres_id)
+            self.assertEqual((fake.volumes["postgres"] / "data").read_bytes(), data)
+            self.assertFalse(fake.maintenance)
+            self.assertEqual(fake.steps.count("dump municode"), 2)
+            self.assertEqual(fake.steps.count("probe private API readiness"), 2)
+            self.assertTrue((host / "var/lib/municode/backups/test-op/backup-manifest.json").is_file())
+            self.assertTrue((host / "var/lib/municode/backups/second-op/backup-manifest.json").is_file())
+
+    def test_retained_postgres_rejects_image_volume_and_foreign_ownership(self):
+        with self.apply_fixture() as (host, fake, plan):
+            fake.running["postgres"] = (fake.current.with_name("municode-v0.0.0-retained"), True)
+            container, = json.loads(fake("fixture", "docker", "container", "inspect", fake.container_ids["postgres"]))
+            cases = [
+                ("image", "postgres_overrides", {"Config": container["Config"] | {
+                    "Image": "postgres@sha256:" + "0" * 64}}, "pinned image"),
+                ("image-id", "postgres_overrides", {"Image": "sha256:" + "0" * 64}, "image ID"),
+                ("volume", "postgres_overrides", {"Mounts": [
+                    container["Mounts"][0] | {"Name": "foreign_postgres"}, container["Mounts"][1]]}, "mount"),
+                ("extra-mount", "postgres_overrides", {"Mounts": container["Mounts"] + [
+                    {"Type": "bind", "Source": "/foreign", "Destination": "/extra", "RW": True}]}, "mount"),
+                ("foreign-project", "postgres_label_overrides",
+                 {"com.docker.compose.project": "foreign"}, "Compose project"),
+                ("foreign-container", "postgres_label_overrides",
+                 {"com.docker.compose.project.working_dir": "/foreign"}, "belong"),
+                ("foreign-label", "postgres_label_overrides",
+                 {deploy_host.INSTALLATION_LABEL: "foreign"}, "ownership label"),
+                ("foreign-volume", "postgres_volume_overrides",
+                 {"Labels": {deploy_host.INSTALLATION_LABEL: "foreign"}}, "owned"),
+                ("volume-driver", "postgres_volume_overrides", {"Driver": "nfs"}, "owned"),
+                ("config-hash", "postgres_label_overrides",
+                 {"com.docker.compose.config-hash": "0" * 64}, "configuration differs"),
+                ("environment", "postgres_overrides",
+                 {"Config": container["Config"] | {"Env": container["Config"]["Env"] + ["PGDATA=/foreign"]}},
+                 "runtime configuration"),
+                ("command", "postgres_overrides", {"Config": container["Config"] | {"Cmd": ["postgres", "-D", "/foreign"]}},
+                 "runtime configuration"),
+            ]
+            archive, = (self.root / "next").glob("*.tar.gz")
+            request = json.loads(Path(plan).read_text())
+            for name, field, overrides, blocker in cases:
+                with self.subTest(name=name):
+                    setattr(fake, field, overrides)
+                    for code, result in (
+                        self.stage_command(host, fake, archive, op="reject-" + name),
+                        self.preflight_command(host, fake, request),
+                        deploy_command(host, fake, "run", "--plan", plan),
+                    ):
+                        self.assertEqual(code, 1, result)
+                        self.assertIn(blocker, result["blockers"][0])
+                    self.assertNotIn("maintenance enter", fake.steps)
+                    setattr(fake, field, {})
+
+    def test_postgres_is_revalidated_after_backup_before_migrations(self):
+        with self.apply_fixture() as (host, fake, plan):
+            backup = deploy_host.create_backup
+
+            def drift(*args):
+                created = backup(*args)
+                fake.postgres_overrides = {"Image": "sha256:" + "0" * 64}
+                return created
+
+            with patch.object(deploy_host, "create_backup", side_effect=drift):
+                code, result = deploy_command(host, fake, "run", "--plan", plan)
+            self.assertEqual(code, 1, result)
+            self.assertIn("image ID", result["blockers"][0])
+            self.assertNotIn("start postgres", fake.steps)
+            self.assertNotIn("run database-initialize", fake.steps)
+            self.assertNotIn("drop municode", fake.steps)
+            self.assertTrue(fake.maintenance)
+
+    def test_retained_postgres_does_not_bypass_stuck_workspace_drain(self):
+        with self.apply_fixture() as (host, fake, plan):
+            fake.running["postgres"] = (fake.current.with_name("municode-v0.0.0-retained"), True)
+            fake.nonterminal_operations = 1
+            with patch.object(deploy_host.time, "monotonic", side_effect=[0, 0.25, 0.5, 2]):
+                code, result = deploy_command(host, fake, "run", "--plan", plan, "--drain-timeout", "1")
+            self.assertEqual((code, result["state"]["phase"]), (1, "rolled-back"), result)
+            self.assertIn("drain workspace operations timed out", result["blockers"][0])
+            self.assertNotIn("dump municode", fake.steps)
+            self.assertNotIn("run database-initialize", fake.steps)
+            self.assertFalse(fake.maintenance)
 
     def test_apply_failure_paths_and_commit_retry(self):
         cases = [

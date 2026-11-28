@@ -157,7 +157,7 @@ it("keeps an accepted start and costs visible after a failed read; checks status
   expect(getWorkspace).toHaveBeenCalledTimes(3);
 });
 
-it("shows slow startup for a temporary VM, bounds automatic reads, and lets a manual read recover", async () => {
+it("polls a starting temporary VM without a slow-start warning and lets a manual read recover", async () => {
   vi.useFakeTimers();
   vi.mocked(getWorkspace).mockResolvedValue(workspace({
     vms: [vm(), vm("temporary", { phase: "provisioning", desiredState: "running" })],
@@ -165,7 +165,7 @@ it("shows slow startup for a temporary VM, bounds automatic reads, and lets a ma
   loadDetail();
   await act(async () => {});
   await act(async () => vi.advanceTimersByTimeAsync(46_000));
-  expect(screen.getByText(/Startup is taking longer/)).toBeInTheDocument();
+  expect(screen.queryByText(/Startup is taking longer/)).not.toBeInTheDocument();
   await act(async () => vi.advanceTimersByTimeAsync(135_000));
   expect(screen.getByText(/Automatic status checks paused/)).toBeInTheDocument();
   const reads = vi.mocked(getWorkspace).mock.calls.length;

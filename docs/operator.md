@@ -405,6 +405,14 @@ release. To deploy a locally built release, build a clean bundle with
 `--bundle-dir <dir> --trust local-build`; this unsigned trust level is recorded
 on the host and in `/health/version`.
 
+PostgreSQL may retain an older release's Compose working-directory label.
+Stage and preflight accept it only after verifying the pinned image, runtime
+configuration, exact data and password mounts, and installation-owned named
+volume. Apply rechecks those conditions and preserves the volume through the
+normal maintenance, backup and readiness flow. Other service ownership checks
+remain strict; a stuck workspace operation still blocks drain and must be
+reconciled separately.
+
 Apply runs in a host systemd unit, drains nonterminal workspace operations
 (15 minutes by default), backs up the matched database and host state, migrates,
 starts the target and checks public health endpoints. `--drain-timeout

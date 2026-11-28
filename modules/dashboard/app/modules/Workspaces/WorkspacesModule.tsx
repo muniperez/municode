@@ -20,7 +20,7 @@ import { message } from "./workspaceVmLabels";
 
 const fastPollMs = 3_000;
 const slowPollMs = 10_000;
-const slowStartupMs = 45_000;
+const slowPollAfterMs = 45_000;
 const autoRefreshLimitMs = 180_000;
 const statusRequestTimeoutMs = 15_000;
 
@@ -39,7 +39,6 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
   const [items, setItems] = useState<DevelopmentWorkspace[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [delayed, setDelayed] = useState(false);
   const [paused, setPaused] = useState(false);
   const [pollCycle, setPollCycle] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -101,7 +100,6 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
     .filter(vm => vm.startAfterStop || vmStartup(vm).starting)
     .map(vm => `${vm.id}:${vm.generation}`).sort().join(",") : "";
   useEffect(() => {
-    setDelayed(false);
     setPaused(false);
     if (!startingGenerations) return;
     let active = true;
@@ -110,12 +108,11 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
     const schedule = () => {
       if (!active) return;
       const elapsed = Date.now() - started;
-      if (elapsed >= slowStartupMs) setDelayed(true);
       if (elapsed >= autoRefreshLimitMs) { setPaused(true); return; }
       timer = window.setTimeout(async () => {
         if (Date.now() - started < autoRefreshLimitMs) await refresh();
         schedule();
-      }, Math.min(elapsed >= slowStartupMs ? slowPollMs : fastPollMs, autoRefreshLimitMs - elapsed));
+      }, Math.min(elapsed >= slowPollAfterMs ? slowPollMs : fastPollMs, autoRefreshLimitMs - elapsed));
     };
     schedule();
     return () => { active = false; window.clearTimeout(timer); };
@@ -180,9 +177,8 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
       <Button variant="outline" onClick={checkStatus} disabled={loading}>{workspaceId && item ? "Retry status check" : "Retry"}</Button>
     </div>}
     {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
-    {workspaceId && <p role="status" className="text-sm text-muted-foreground">
-      {startingGenerations && (paused ? "Automatic status checks paused. Select Refresh status to check again."
-        : delayed && !error ? "Still waiting for the VM to be ready. Startup is taking longer than usual." : "")}
+    {workspaceId && startingGenerations && paused && <p role="status" className="text-sm text-muted-foreground">
+      Automatic status checks paused. Select Refresh status to check again.
     </p>}
     {loading && !items.length && <p role="status">Loading {workspaceId ? "workspace" : "workspaces"}…</p>}
     {!loading && !error && !items.length && <p>{workspaceId ? "Workspace not found." : "No workspaces yet."}

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, Boxes, Cloud, Plus } from "lucide-react";
+import { Boxes, Cloud, Plus } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { listPlans, listProviders, type ProviderAccount, type ProviderPlan } from "../../api/providersApi";
@@ -99,8 +99,8 @@ function WorkspaceSetup({ organizationId, role }: { organizationId: string; role
           )}
         </div>
         <div className="flex flex-wrap items-center justify-end gap-3 border-t bg-muted/20 px-6 py-4 sm:px-9">
-          <Button asChild variant={plan && canCreateWorkspace ? "outline" : "default"}>
-            <Link to="/workspaces">Finish <ArrowRight className="size-4" aria-hidden="true" /></Link>
+          <Button asChild variant="link">
+            <Link to="/workspaces">Skip</Link>
           </Button>
           {plan && <CreateWorkspaceDialog organizationId={organizationId} canManage={canCreateWorkspace}
             onCreated={workspace => navigate(`/workspaces/${encodeURIComponent(workspace.id)}`)} />}

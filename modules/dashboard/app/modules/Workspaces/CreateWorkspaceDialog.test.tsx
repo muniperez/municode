@@ -54,6 +54,10 @@ describe("CreateWorkspaceDialog", () => {
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Refresh/ })).not.toBeInTheDocument();
     const summary = screen.getByRole("region", { name: "Summary" });
+    expect(summary).toHaveTextContent("$0.05/hour while running");
+    expect(summary).toHaveTextContent("$1.00/month for retained storage");
+    expect(screen.queryByRole("group", { name: "Projected monthly cost" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(summary).toHaveTextContent("standard · 2 vCPU, 8 GB RAM");
     expect(summary).toHaveTextContent("20 GB");
     expect(summary).toHaveTextContent("Muni T3 with Connect");
@@ -62,9 +66,6 @@ describe("CreateWorkspaceDialog", () => {
     expect(estimate).toHaveTextContent("Storage$1.00/month, even while the VM is stopped");
     expect(estimate).toHaveTextContent("Projected monthly total$37.00 if the VM runs 720 hours this month");
     expect(estimate).toHaveTextContent("never blocks creating or starting a VM");
-    expect(within(summary).getByRole("note", { name: "Automatic start" }))
-      .toHaveTextContent("Creating starts the primary VM automatically. It's charged $0.05/hour while it runs, until you stop it.");
-    expect(summary).toHaveTextContent("doesn't link a T3 account");
     expect(createDevelopmentWorkspace).not.toHaveBeenCalled();
     expect(submitButton()).toBeDisabled();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "API sandbox" } });
@@ -82,6 +83,7 @@ describe("CreateWorkspaceDialog", () => {
     render(<CreateWorkspaceDialog {...props} />);
     await open();
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(screen.getByRole("region", { name: "Summary" })).toHaveTextContent("large · 4 vCPU, 16 GB RAM");
   });
 
@@ -94,6 +96,7 @@ describe("CreateWorkspaceDialog", () => {
     });
     render(<CreateWorkspaceDialog {...props} />);
     await open();
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
     const estimate = screen.getByRole("group", { name: "Projected monthly cost" });
     expect(estimate).toHaveTextContent(`Storage${storage}/month`);
     expect(estimate).toHaveTextContent(`Projected monthly total${total} if the VM runs 720 hours this month`);
@@ -121,6 +124,7 @@ describe("CreateWorkspaceDialog", () => {
       expect(submitButton()).toBeDisabled();
     }
     fireEvent.change(screen.getByLabelText("Storage (GB)"), { target: { value: "40" } });
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
     const estimate = screen.getByRole("group", { name: "Projected monthly cost" });
     expect(estimate).toHaveTextContent("Storage$2.00/month");
     expect(estimate).toHaveTextContent("Projected monthly total$74.00 if the VM runs 720 hours this month");
