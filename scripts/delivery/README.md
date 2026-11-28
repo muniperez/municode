@@ -11,7 +11,9 @@ The script builds the exact commit in a temporary detached worktree. The
 selected revision must include the local-build Compose contract. The script
 reuses the release package layout and the three component Dockerfiles from CI.
 It builds `linux/amd64` images by default; use `--platform linux/arm64` for an
-ARM64 deployment host. Docker must support building the selected platform.
+ARM64 deployment host. The SDK stages run on the build host's native platform and
+only the runtime stages, which have no `RUN` steps, target the selected platform,
+so an ARM64 workstation builds `linux/amd64` images without emulation.
 
 The last line is the path to `.local/artifacts/release/local-<rev12>-<bundle12>/`,
 where the suffix is the first 12 hex characters of the bundle archive's
