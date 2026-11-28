@@ -1,0 +1,38 @@
+{
+  "available": true,
+  "unavailableReason": null,
+  "options": [
+    {
+      "imageId": "img_ubuntu",
+      "imageName": "Ubuntu 24.04 + T3",
+      "profile": "standard",
+      "planId": "plan_vc2_4c_8gb",
+      "planName": "Vultr 4 vCPU / 8 GB",
+      "providerAccountName": "Vultr",
+      "region": "ewr",
+      "sku": "vc2-4c-8gb",
+      "cpuCount": 4,
+      "memoryGiB": 8,
+      "computeHourlyRate": 0.06,
+      "isDefault": true,
+      "agents": [{ "id": "codex", "name": "Codex", "version": "1.0.0" }]
+    },
+    {
+      "imageId": "img_ubuntu",
+      "imageName": "Ubuntu 24.04 + T3",
+      "profile": "large",
+      "planId": "plan_cx33",
+      "planName": "Hetzner CX33",
+      "providerAccountName": "Hetzner",
+      "region": "fsn1",
+      "sku": "cx33",
+      "cpuCount": 8,
+      "memoryGiB": 16,
+      "computeHourlyRate": 0.12,
+      "isDefault": false
+    }
+  ],
+  "currency": "USD",
+  "volumeMonthlyRatePerGb": 0.1,
+  "missingConfiguration": null
+}
