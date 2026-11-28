@@ -53,7 +53,10 @@ public sealed partial class VultrClient : IDevelopmentWorkspaceProvider
         var firewall = await GetFirewallGroupAsync(request.FirewallId, ct) ?? throw new InvalidOperationException("Workspace firewall is missing.");
         if (firewall.Description != FirewallDescription(request.Labels))
             throw new InvalidOperationException("Workspace provider ownership does not match the recorded resource identity.");
-        if (firewall.Rules < 1) throw new InvalidOperationException("Workspace firewall has no management rule.");
+        // Vultr can omit rule_count from the firewall group response.
+        var ruleCount = firewall.Rules ?? (await VultrListAsync("firewall_rules",
+            "firewalls/" + VultrResourceId(firewall.Id) + "/rules", ct)).Count;
+        if (ruleCount < 1) throw new InvalidOperationException("Workspace firewall has no management rule.");
         var body = new Dictionary<string, object>
         {
             ["region"] = request.Region, ["plan"] = request.Sku,
@@ -282,7 +285,7 @@ public sealed partial class VultrClient : IDevelopmentWorkspaceProvider
         using var deleted = await VultrRequestAsync(HttpMethod.Delete, "firewalls/" + VultrResourceId(id), null, ct);
     }
 
-    private sealed record VultrFirewallGroup(string Id, string Description, int Instances, int Rules);
+    private sealed record VultrFirewallGroup(string Id, string Description, int Instances, int? Rules);
 
     private async Task<VultrFirewallGroup?> GetFirewallGroupAsync(string id, CancellationToken ct)
     {
@@ -293,7 +296,7 @@ public sealed partial class VultrClient : IDevelopmentWorkspaceProvider
     private static VultrFirewallGroup ReadFirewallGroup(JsonElement value) =>
         new(value.GetProperty("id").GetString()!, value.TryGetProperty("description", out var d) ? d.GetString() ?? "" : "",
             value.TryGetProperty("instance_count", out var i) ? i.GetInt32() : 0,
-            value.TryGetProperty("rule_count", out var r) ? r.GetInt32() : 0);
+            value.TryGetProperty("rule_count", out var r) && r.ValueKind == JsonValueKind.Number ? r.GetInt32() : null);
 
     private static string FirewallDescription(IReadOnlyDictionary<string, string> labels) => "muw-" + WorkspaceOwnership.Digest(labels);
 

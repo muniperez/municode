@@ -303,7 +303,10 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
     {
         var handler = new TestHttpMessageHandler();
         handler.QueueJsonResponse("""{"os":[{"id":1743,"family":"ubuntu","arch":"x64"},{"id":2284,"family":"ubuntu","arch":"x64"}],"meta":{"links":{"next":""}}}""");
-        handler.QueueJsonResponse(FirewallGroup());
+        handler.QueueJsonResponse($$$"""
+            {"firewall_group":{"id":"fw-owned","description":"muw-{{{WorkspaceOwnership.Digest(ComputeLabels())}}}"}}
+            """);
+        handler.QueueJsonResponse("""{"firewall_rules":[{"protocol":"tcp","port":"22"}],"meta":{"links":{"next":""}}}""");
         handler.QueueJsonResponse($$$"""{"instance":{{{Instance(ComputeLabels(), "pending", "stopped")}}} }""", HttpStatusCode.Accepted);
         var client = Vultr(handler);
 
@@ -313,7 +316,8 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
 
         Assert.Equal(("2284", "available", "system", "x86", "ubuntu"), (image!.Id, image.Status, image.Type, image.Architecture, image.OsFlavor));
         Assert.Equal("/v2/os", new Uri(handler.RecordedRequests[0].Uri).AbsolutePath);
-        using var body = JsonDocument.Parse(handler.RecordedRequests[2].Body!);
+        Assert.Equal("/v2/firewalls/fw-owned/rules", new Uri(handler.RecordedRequests[2].Uri).AbsolutePath);
+        using var body = JsonDocument.Parse(handler.RecordedRequests[3].Body!);
         Assert.Equal(2284, body.RootElement.GetProperty("os_id").GetInt32());
         Assert.False(body.RootElement.TryGetProperty("snapshot_id", out _));
         Assert.Contains("muw:image=2284", body.RootElement.GetProperty("tags").EnumerateArray().Select(x => x.GetString()));

@@ -52,6 +52,7 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
   const [choice, setChoice] = useState("");
   const [volumeSize, setVolumeSize] = useState(defaultStorageGb);
   const [customizing, setCustomizing] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
   const [catalog, setCatalog] = useState<Catalog>({ state: "loading" });
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
@@ -102,9 +103,10 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
   const storageMonthly = validVolume && typeof ready?.volumeMonthlyRatePerGb === "number"
     ? ready.volumeMonthlyRatePerGb * volumeSizeGb : null;
   const vmHourly = formatPrice(selected?.computeHourlyRate, currency);
+  const storagePrice = formatPrice(storageMonthly, currency);
 
   const reset = () => {
-    setName(""); setChoice(""); setVolumeSize(defaultStorageGb); setCustomizing(false); setNotice(null); setError(null);
+    setName(""); setChoice(""); setVolumeSize(defaultStorageGb); setCustomizing(false); setShowDetails(false); setNotice(null); setError(null);
     setCatalog({ state: "loading" });
   };
   const changeOpen = (next: boolean) => {
@@ -161,20 +163,19 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
 
   return <Dialog open={open} onOpenChange={changeOpen}>
     <DialogTrigger asChild><Button><Plus className="mr-2 h-4 w-4" aria-hidden="true" />Create workspace</Button></DialogTrigger>
-    <DialogContent className="gap-0 overflow-y-auto p-0 sm:max-w-xl">
-      <DialogHeader className="px-6 pb-5 pt-6 text-left">
+    <DialogContent className="flex h-[34rem] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
+      <DialogHeader className="shrink-0 px-6 pb-4 pt-6 text-left">
         <DialogTitle>Create workspace</DialogTitle>
         <DialogDescription>Its primary VM starts automatically after you create it.</DialogDescription>
       </DialogHeader>
-      <form aria-label="Create workspace" onSubmit={event => void submit(event)}>
-        <div className="space-y-5 px-6 pb-6">
+      <form className="flex min-h-0 flex-1 flex-col" aria-label="Create workspace" onSubmit={event => void submit(event)}>
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-6 pb-6">
           {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
           <div className="space-y-2">
             <Label htmlFor={`${id}-name`}>Name</Label>
             <Input id={`${id}-name`} required maxLength={128} value={name} disabled={busy} autoComplete="off"
-              placeholder="api-sandbox" aria-describedby={`${id}-name-help`} aria-invalid={!!name && !validName}
+              placeholder="api-sandbox" aria-invalid={!!name && !validName}
               onChange={event => setName(event.target.value)} />
-            <p id={`${id}-name-help`} className="text-xs text-muted-foreground">Up to 128 characters.</p>
           </div>
           {catalog.state === "loading" && <p role="status" className="text-sm text-muted-foreground">Loading options…</p>}
           {catalog.state === "error" && <div role="alert" className="space-y-2 text-sm text-destructive">
@@ -191,16 +192,27 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
           </div>}
           {choiceRequired && !customizing && choiceField}
           {selected && <section aria-label="Summary" className="space-y-2 rounded-md border bg-muted/20 p-4 text-sm">
-            <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
-              <dt className="text-muted-foreground">Size</dt><dd className="break-words">{sizeLabel(selected)}</dd>
-              <dt className="text-muted-foreground">Location</dt><dd className="break-words">{selected.planName} · {selected.region}</dd>
-              <dt className="text-muted-foreground">Storage</dt><dd>{validVolume ? `${volumeSizeGb} GB` : "Enter 10–10,000 GB"}</dd>
-              <dt className="text-muted-foreground">Image</dt><dd className="break-words">{selected.imageName}</dd>
-            </dl>
-            <WorkspaceCostEstimate computeHourlyRate={selected.computeHourlyRate} monthlyStorage={storageMonthly} currency={currency}
-              className="space-y-2 border-t pt-2" />
-            <p role="note" aria-label="Automatic start">Creating starts the primary VM automatically. It's charged {vmHourly ? `${vmHourly}/hour` : "by the hour"} while it runs, until you stop it.</p>
-            <p className="text-xs text-muted-foreground">Creating doesn't link a T3 account. Storage keeps your files between starts and is charged until you delete the environment, but isn't a backup.</p>
+            <p className="break-words font-medium">{selected.planName} · {selected.region}</p>
+            <p className="text-muted-foreground">
+              {vmHourly ? `${vmHourly}/hour while running` : "Hourly VM pricing unavailable"}
+              {" · "}
+              {storagePrice ? `${storagePrice}/month for retained storage` : "Storage pricing unavailable"}
+            </p>
+            <Button type="button" variant="ghost" size="sm" className="-ml-2"
+              aria-expanded={showDetails} aria-controls={`${id}-details`} onClick={() => setShowDetails(value => !value)}>
+              {showDetails ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
+              Details
+            </Button>
+            <div id={`${id}-details`} hidden={!showDetails} className="space-y-3 border-t pt-3">
+              <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
+                <dt className="text-muted-foreground">Size</dt><dd className="break-words">{sizeLabel(selected)}</dd>
+                <dt className="text-muted-foreground">Storage</dt><dd>{validVolume ? `${volumeSizeGb} GB` : "Enter 10–10,000 GB"}</dd>
+                <dt className="text-muted-foreground">Image</dt><dd className="break-words">{selected.imageName}</dd>
+              </dl>
+              <WorkspaceCostEstimate computeHourlyRate={selected.computeHourlyRate} monthlyStorage={storageMonthly} currency={currency}
+                className="space-y-2 border-t pt-2" />
+              <p className="text-xs text-muted-foreground">Storage keeps your files between starts and is charged until you delete the workspace. Link your T3 account separately.</p>
+            </div>
           </section>}
           {ready?.available && options.length > 0 && <div className="space-y-4">
             <Button type="button" variant="ghost" size="sm" className="-ml-2" aria-expanded={customizing}
@@ -220,7 +232,7 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
             </div>}
           </div>}
         </div>
-        <DialogFooter className="gap-2 border-t px-6 py-4 sm:gap-0">
+        <DialogFooter className="shrink-0 gap-2 border-t px-6 py-4 sm:gap-0">
           <DialogClose asChild><Button type="button" variant="outline" disabled={busy}>Cancel</Button></DialogClose>
           <Button type="submit" disabled={!canSubmit}>{busy ? "Creating…" : "Create workspace"}</Button>
         </DialogFooter>
