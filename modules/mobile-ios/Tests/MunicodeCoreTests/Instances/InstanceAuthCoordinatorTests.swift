@@ -182,8 +182,10 @@ struct InstanceAuthCoordinatorTests {
 
     @Test func verifiesAndSavesManualAPIKeyWithUnknownScopes() async throws {
         let store = MockInstanceStore()
+        let client = MockMunicodeAPIClient()
+        client.stub { $0.fetchMe = { _, _ in MockFixtures.apiKeyMe } }
         let coordinator = InstanceAuthCoordinator(
-            apiClient: MockMunicodeAPIClient(), store: store, clock: MockPollingClock())
+            apiClient: client, store: store, clock: MockPollingClock())
 
         let config = try await coordinator.signInWithAPIKey(discovered(), token: "manual-secret")
 

@@ -15,8 +15,8 @@ public final class CreateWorkspaceViewController: UITableViewController {
     private let viewModel: CreateWorkspaceViewModel
     private weak var routing: (any CreateWorkspaceRouting)?
     private let writeDenied: (@MainActor () -> Void)?
-    private var nameField = UITextField()
-    private var storageField = UITextField()
+    private let nameField = UITextField(frame: .zero)
+    private let storageField = UITextField(frame: .zero)
     private var activityIndicator = UIActivityIndicatorView(style: .medium)
 
     public init(
@@ -45,6 +45,7 @@ public final class CreateWorkspaceViewController: UITableViewController {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
+        configureTextFields()
         title = "Create workspace"
         navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
             self?.cancel()
@@ -133,41 +134,49 @@ public final class CreateWorkspaceViewController: UITableViewController {
         present(alert, animated: true)
     }
 
-    private func configureNameCell(_ cell: UITableViewCell) {
-        cell.contentView.subviews.forEach { $0.removeFromSuperview() }
-        nameField = UITextField(frame: .zero)
+    /// The text fields are created once and moved into their cells, so reloads never end editing.
+    private func configureTextFields() {
         nameField.translatesAutoresizingMaskIntoConstraints = false
         nameField.placeholder = "Workspace name"
-        nameField.text = viewModel.name
         nameField.textContentType = .name
         nameField.clearButtonMode = .whileEditing
         nameField.accessibilityLabel = "Name"
-        nameField.isEnabled = !viewModel.isSubmitting
         nameField.addTarget(self, action: #selector(nameChanged), for: .editingChanged)
-        cell.contentView.addSubview(nameField)
-        NSLayoutConstraint.activate([
-            nameField.leadingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.leadingAnchor),
-            nameField.trailingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.trailingAnchor),
-            nameField.topAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.topAnchor),
-            nameField.bottomAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.bottomAnchor),
-        ])
+        storageField.translatesAutoresizingMaskIntoConstraints = false
+        storageField.keyboardType = .numberPad
+        storageField.accessibilityLabel = "Storage in GB"
+        storageField.addTarget(self, action: #selector(storageChanged), for: .editingChanged)
+    }
+
+    private func configureNameCell(_ cell: UITableViewCell) {
+        syncTextFields()
+        embed(nameField, in: cell)
     }
 
     private func configureStorageCell(_ cell: UITableViewCell) {
-        cell.contentView.subviews.forEach { $0.removeFromSuperview() }
-        storageField = UITextField(frame: .zero)
-        storageField.translatesAutoresizingMaskIntoConstraints = false
-        storageField.text = viewModel.volumeSizeText
-        storageField.keyboardType = .numberPad
-        storageField.accessibilityLabel = "Storage in GB"
+        syncTextFields()
+        embed(storageField, in: cell)
+    }
+
+    private func syncTextFields() {
+        if !nameField.isFirstResponder, nameField.text != viewModel.name { nameField.text = viewModel.name }
+        if !storageField.isFirstResponder, storageField.text != viewModel.volumeSizeText {
+            storageField.text = viewModel.volumeSizeText
+        }
+        nameField.isEnabled = !viewModel.isSubmitting
         storageField.isEnabled = !viewModel.isSubmitting
-        storageField.addTarget(self, action: #selector(storageChanged), for: .editingChanged)
-        cell.contentView.addSubview(storageField)
+    }
+
+    private func embed(_ field: UITextField, in cell: UITableViewCell) {
+        cell.contentView.subviews.filter { $0 !== field }.forEach { $0.removeFromSuperview() }
+        guard field.superview !== cell.contentView else { return }
+        field.removeFromSuperview()
+        cell.contentView.addSubview(field)
         NSLayoutConstraint.activate([
-            storageField.leadingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.leadingAnchor),
-            storageField.trailingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.trailingAnchor),
-            storageField.topAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.topAnchor),
-            storageField.bottomAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.bottomAnchor),
+            field.leadingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.leadingAnchor),
+            field.trailingAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.trailingAnchor),
+            field.topAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.topAnchor),
+            field.bottomAnchor.constraint(equalTo: cell.contentView.layoutMarginsGuide.bottomAnchor),
         ])
     }
 
@@ -193,7 +202,9 @@ public final class CreateWorkspaceViewController: UITableViewController {
             activityIndicator.stopAnimating()
             createItem?.customView = nil
         }
-        tableView.reloadData()
+        syncTextFields()
+        // Reload only the sections without text fields so typing keeps the keyboard up.
+        tableView.reloadSections(IndexSet([Section.option.rawValue, Section.summary.rawValue]), with: .none)
         configureFooter()
         if let error = viewModel.errorMessage ?? viewModel.fieldErrorMessage ?? viewModel.nameErrorMessage ?? viewModel.volumeErrorMessage {
             navigationItem.prompt = error
