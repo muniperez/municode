@@ -42,6 +42,7 @@ PROTOCOL = 1
 IDENTITY = ("releaseId", "tag", "sourceRevision", "bundleSha256", "trust")
 SHA256 = r"[0-9a-f]{64}"
 OPERATION = r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}"
+RELEASE_ID = r"municode-v[0-9][A-Za-z0-9.-]*|local-[a-f0-9]{12}-[a-f0-9]{12}"
 INSTALLATION_LABEL = "com.municode.installation-id"
 OWNERSHIP_SERVICES = {"openbao", "openbao-agent"}
 SERVICES = OWNERSHIP_SERVICES | {"postgres", "kratos", "api", "worker", "workspace-gateway", "caddy"}
@@ -105,8 +106,7 @@ class Host:
         return path
 
     def release(self, release_id):
-        require(isinstance(release_id, str) and re.fullmatch(
-            r"municode-v[0-9][A-Za-z0-9.-]*|local-[a-f0-9]{12}-[a-f0-9]{12}", release_id),
+        require(isinstance(release_id, str) and re.fullmatch(RELEASE_ID, release_id),
             "Invalid release ID.")
         path = self.releases / release_id
         require(path.is_dir() and path.resolve() == path, "Release directory is missing or not canonical.")
@@ -193,6 +193,98 @@ def identity(manifest, sha, trust):
                 tag=tag, sourceRevision=revision, bundleSha256=sha, trust=trust)
 
 
+def postgres_mount_contract(host, config, installation):
+    service = config["services"]["postgres"]
+    definition = config["volumes"]["postgres"]
+    mounts = service["volumes"]
+    require(definition["name"] == "municode_postgres"
+            and definition["labels"].get(INSTALLATION_LABEL) == installation
+            and definition.get("driver", "local") == "local" and not definition.get("driver_opts")
+            and len(mounts) == 1 and mounts[0]["type"] == "volume"
+            and mounts[0]["source"] == "postgres" and mounts[0]["target"] == "/var/lib/postgresql/data"
+            and not mounts[0].get("read_only") and not mounts[0].get("volume", {}).get("subpath"),
+            "PostgreSQL Compose config changes the persistent volume.")
+    secrets = service["secrets"]
+    password = host.secrets / "postgres-admin-password"
+    require(len(secrets) == 1 and secrets[0]["source"] == "postgres-admin-password"
+            and secrets[0].get("target", "postgres-admin-password") == "postgres-admin-password"
+            and config["secrets"]["postgres-admin-password"]["file"] == str(password)
+            and regular(password) and password.resolve() == password,
+            "PostgreSQL Compose config changes the installed password mount.")
+    return password
+
+
+def validate_postgres(host, run, release, installation, container):
+    """A retained Compose label is not ownership or proof of database compatibility."""
+    labels = container["Config"]["Labels"]
+    working_dir = Path(labels.get("com.docker.compose.project.working_dir", ""))
+    # Compose can retain the original label even after that release has been pruned.
+    require(labels.get("com.docker.compose.project") == "municode"
+            and labels.get("com.docker.compose.service") == "postgres"
+            and working_dir.parent == host.releases and re.fullmatch(RELEASE_ID, working_dir.name)
+            and labels.get(INSTALLATION_LABEL, installation) == installation,
+            "PostgreSQL container does not belong to this installation.")
+    config = json.loads(compose_at(run, release, "read PostgreSQL Compose config",
+                                   "config", "--format", "json"))
+    service = config["services"]["postgres"]
+    expected_hash = compose_at(run, release, "read PostgreSQL Compose hash", "config", "--hash", "postgres")
+    require(re.fullmatch(r"postgres " + SHA256, expected_hash)
+            and labels.get("com.docker.compose.config-hash") == expected_hash.split()[1],
+            "PostgreSQL configuration differs from the installed release.")
+    reference = service["image"]
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:" + SHA256, reference)
+            and registry_name(reference) in {
+                registry_name(ref) for ref in object_file(release / "release-manifest.json")["dependencies"].values()}
+            and registry_name(container["Config"]["Image"]) == registry_name(reference),
+            "PostgreSQL image differs from the installed pinned image.")
+    image, = json.loads(run("inspect PostgreSQL image", "docker", "image", "inspect", reference))
+    require(re.fullmatch("sha256:" + SHA256, image["Id"]) and container["Image"] == image["Id"],
+            "PostgreSQL container does not use the installed pinned image ID.")
+    image_config, actual = image["Config"], container["Config"]
+    expected_env = dict(entry.split("=", 1) for entry in image_config.get("Env", []))
+    expected_env.update(service.get("environment", {}))
+    require(sorted(actual["Env"]) == sorted(f"{key}={value}" for key, value in expected_env.items())
+            and all(actual.get(field) == service.get(option, image_config.get(field)) for field, option in (
+                ("Cmd", "command"), ("Entrypoint", "entrypoint"), ("User", "user"), ("WorkingDir", "working_dir"))),
+            "PostgreSQL runtime configuration differs from the installed release.")
+    require(container["HostConfig"]["RestartPolicy"]["Name"] == service["restart"]
+            and not container["HostConfig"].get("Privileged")
+            and bool(container["HostConfig"].get("ReadonlyRootfs")) == bool(service.get("read_only", False))
+            and set(container["NetworkSettings"]["Networks"]) == {
+                config["networks"][name]["name"] for name in service["networks"]},
+            "PostgreSQL runtime settings differ from the installed release.")
+    password = postgres_mount_contract(host, config, installation)
+    volume, = json.loads(run("inspect PostgreSQL volume", "docker", "volume", "inspect", "municode_postgres"))
+    path = Path(volume["Mountpoint"])
+    ownership = volume["Labels"]
+    require(volume["Name"] == "municode_postgres" and volume["Driver"] == "local"
+            and not volume.get("Options") and ownership.get(INSTALLATION_LABEL) == installation
+            and ownership.get("com.docker.compose.project") == "municode"
+            and ownership.get("com.docker.compose.volume") == "postgres"
+            and path.is_absolute() and path.is_dir() and path.resolve() == path,
+            "PostgreSQL volume is not a canonical local volume owned by this installation.")
+    live_mounts = container["Mounts"]
+    data = [mount for mount in live_mounts if mount.get("Type") == "volume"]
+    secret = [mount for mount in live_mounts if mount.get("Type") == "bind"]
+    require(len(live_mounts) == 2 and len(data) == len(secret) == 1
+            and data[0].get("Name") == "municode_postgres" and data[0].get("Source") == str(path)
+            and data[0].get("Destination") == "/var/lib/postgresql/data" and data[0].get("RW") is True
+            and secret[0].get("Source") == str(password)
+            and secret[0].get("Destination") == "/run/secrets/postgres-admin-password"
+            and secret[0].get("RW") is False,
+            "PostgreSQL container has an unexpected persistent or secret mount.")
+
+
+def revalidate_postgres(host, run, release, installation):
+    ids = run("find PostgreSQL container", "docker", "ps", "--no-trunc", "--quiet",
+              "--filter", "label=com.docker.compose.project=municode",
+              "--filter", "label=com.docker.compose.service=postgres").splitlines()
+    require(len(ids) == 1 and re.fullmatch(SHA256, ids[0]), "Missing or ambiguous running PostgreSQL container.")
+    container, = json.loads(run("inspect PostgreSQL container", "docker", "container", "inspect", *ids))
+    require(container["Id"] == ids[0] and container["State"]["Running"], "PostgreSQL changed during inspection.")
+    validate_postgres(host, run, release, installation, container)
+
+
 def active_installation(host, run):
     active = object_file(host.state / "active-release.json")
     require(isinstance(active.get("activatedAt"), str) and active["activatedAt"],
@@ -224,7 +316,9 @@ def active_installation(host, run):
     for container in inspected:
         labels = container["Config"]["Labels"]
         service = labels.get("com.docker.compose.service")
-        require(labels.get("com.docker.compose.project.working_dir") == str(release),
+        require(labels.get("com.docker.compose.project") == "municode",
+                "Running container belongs to a different Compose project.")
+        require(service == "postgres" or labels.get("com.docker.compose.project.working_dir") == str(release),
                 "Active release record does not match a running container's Compose working directory.")
         if service in OWNERSHIP_SERVICES or INSTALLATION_LABEL in labels:
             require(labels.get(INSTALLATION_LABEL) == installation,
@@ -233,6 +327,8 @@ def active_installation(host, run):
                 "Unexpected or duplicate running Municode Compose service.")
         containers[service] = container
     require(OWNERSHIP_SERVICES <= containers.keys(), "Running installation has no OpenBao ownership evidence.")
+    if "postgres" in containers:
+        validate_postgres(host, run, release, installation, containers["postgres"])
     return active, release, manifest, current_env, installation, containers
 
 
@@ -523,6 +619,7 @@ def preflight(host, plan, run, prepared=None):
             return result
         result["composeConfigValid"] = True
         services = config["services"]
+        postgres_mount_contract(host, config, installation)
         images = sorted({service["image"] for service in services.values()})
         refs, local = allowed_images(release, manifest)
         require(set(map(registry_name, images)) <= set(map(registry_name, refs)),
@@ -977,6 +1074,18 @@ def guard_recovery(host, state, run):
     for container in containers:
         labels = container["Config"]["Labels"]
         service = labels.get("com.docker.compose.service")
+        require(labels.get("com.docker.compose.project") == "municode"
+                and labels.get(INSTALLATION_LABEL, state["installationId"]) == state["installationId"],
+                "A Compose container is not owned by this deploy operation.")
+        if service == "postgres":
+            for record in (previous, target):
+                try:
+                    validate_postgres(host, run, host.release(record["releaseId"]), state["installationId"], container)
+                    break
+                except ValueError:
+                    if record is target:
+                        raise
+            continue
         # Stopped setup jobs can predate deploys from either release directory.
         if not container["State"].get("Running") and service not in SERVICES:
             continue
@@ -1165,6 +1274,7 @@ def apply_release(journal, plan, approval, streamed, timeout):
             active = host.release(state["previousRelease"]["releaseId"])
             release = host.release(state["targetRelease"]["releaseId"])
             key = unseal_key(host, streamed)
+            revalidate_postgres(host, run, active, state["installationId"])
             journal.effect("drain", "enter-maintenance",
                            lambda: require(maintain(run, active, "enter", op=op)["enabled"],
                                            "Maintenance mode did not enter."), drainStarted=True)
@@ -1174,6 +1284,7 @@ def apply_release(journal, plan, approval, streamed, timeout):
             journal.effect("backup", "matched-snapshot", lambda: {
                 "backupCreatedAt": create_backup(host, op, state["previousRelease"], state["installationId"], active, run)})
             require(host_config_hashes(host) == state["configHashes"], "Host configuration changed during drain or backup.")
+            revalidate_postgres(host, run, active, state["installationId"])
             journal.effect("migrate", "target-postgres", lambda: start_services(run, release, "postgres"),
                            migrationsStarted=True)
             for name in JOBS:
