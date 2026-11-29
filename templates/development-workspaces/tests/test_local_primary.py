@@ -325,6 +325,7 @@ class LocalBindTests(unittest.TestCase):
         self.options = "rw,nodev,nosuid"
         self.commands = []
         original_stat, original_lstat = Path.stat, Path.lstat
+        original_subprocess_run = rt.subprocess.run
 
         def stat_path(path, *args, **kwargs):
             if path == self.workspace and self.mounted:
@@ -349,9 +350,18 @@ class LocalBindTests(unittest.TestCase):
                 return self.options if argv[-1] == "OPTIONS" else str(self.workspace)
             return ""
 
+        def subprocess_run(argv, **kwargs):
+            if argv[:5] == ["findmnt", "-rn", "-M", str(self.workspace), "-o"] and argv[5:] == ["TARGET"]:
+                return SimpleNamespace(
+                    returncode=0 if self.mounted else 1,
+                    stdout=f"{self.workspace}\n" if self.mounted else "",
+                    stderr="",
+                )
+            return original_subprocess_run(argv, **kwargs)
+
         for patcher in (patch.object(self.adapter, "system_disk_root", return_value=self.backing),
                         patch.object(Path, "stat", stat_path), patch.object(Path, "lstat", lstat_path),
-                        patch.object(rt.os.path, "ismount", side_effect=lambda path: self.mounted),
+                        patch.object(rt.subprocess, "run", side_effect=subprocess_run),
                         patch.object(rt, "run", side_effect=command)):
             patcher.start()
             self.addCleanup(patcher.stop)

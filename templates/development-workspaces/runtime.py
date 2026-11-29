@@ -1046,10 +1046,17 @@ class Linux:
             require(create and not any(root.iterdir()), "Unclaimed local workspace data")
             atomic_json(path, expected)
 
+    def has_local_mount(self):
+        # Python's ismount cannot identify a bind mount on the same filesystem.
+        result = subprocess.run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "TARGET"],
+                                capture_output=True, text=True, timeout=5)
+        require(result.returncode in (0, 1), "Cannot inspect local workspace mount")
+        return result.returncode == 0 and result.stdout.strip() == str(self.workspace)
+
     def verify_local_mount(self, writable=None):
         root = self.system_disk_root()
         self.local_marker(root)
-        require(not self.workspace.is_symlink() and os.path.ismount(self.workspace),
+        require(not self.workspace.is_symlink() and self.has_local_mount(),
                 "Local workspace bind mount is missing")
         live, backing = self.workspace.stat(), root.stat()
         require((live.st_dev, live.st_ino) == (backing.st_dev, backing.st_ino),
@@ -1065,7 +1072,7 @@ class Linux:
         root = self.system_disk_root()
         self.local_marker(root, create=create)
         require(not self.workspace.is_symlink(), "Workspace layout symlink")
-        if not os.path.ismount(self.workspace):
+        if not self.has_local_mount():
             self.workspace.mkdir(mode=0o755, parents=True, exist_ok=True)
             require(not any(self.workspace.iterdir()), "Refuse to hide existing workspace data")
             run(["mount", "--bind", str(root), str(self.workspace)])
@@ -1609,7 +1616,7 @@ class Linux:
 
     def writable(self):
         if self.local_only():
-            if not os.path.ismount(self.workspace):
+            if not self.has_local_mount():
                 self.mount_local()
             else:
                 self.verify_local_mount()
