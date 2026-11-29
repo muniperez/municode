@@ -566,7 +566,7 @@ const scenarios = [
     await page.getByRole("link", { name: "gamma-ml" }).click();
     const card = vmCard(page, "vm-gamma");
     await expect(card.getByText("Still starting…", { exact: true })).toBeVisible();
-    await expect(card.getByRole("status").filter({ hasText: "Still starting: reconciling…" })).toBeVisible();
+    await expect(card.getByRole("status").filter({ hasText: "Reconciling VM startup…" })).toBeVisible();
     await expect(card.getByText("VM startup failed")).toHaveCount(0);
     await expect(card.getByRole("button", { name: "Retry start" })).toHaveCount(0);
     const reads = api.state.requests.filter(entry => entry.path === "/api/development-workspaces/ws-gamma").length;
