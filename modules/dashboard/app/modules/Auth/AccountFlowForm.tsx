@@ -12,7 +12,22 @@ import {
 import { accountErrorMessage } from "../../api/apiClient";
 import { useAuth } from "../../core/auth/AuthProvider";
 import { ApiError } from "../../models/controlPlane";
-import { createPasskey, getPasskeyAssertion, passkeyErrorMessage, passkeysSupported } from "./passkeys";
+import { createPasskey, getPasskeyAssertion, passkeyErrorMessage, passkeyPromptCanceled, passkeysSupported } from "./passkeys";
+
+function diagnosticMessage(error: unknown, sensitiveValues: readonly string[] = []) {
+  let message = error instanceof Error ? error.message : "No additional details are available.";
+  for (const value of sensitiveValues) {
+    if (value) message = message.replaceAll(value, "[redacted]");
+  }
+  return message;
+}
+
+function flowDiagnosticMessage(error: unknown, flow: BrowserFlow, submittedFields: Record<string, string>) {
+  return diagnosticMessage(error, [
+    ...Object.values(submittedFields),
+    ...flow.ui.nodes.map(node => node.value ?? "")
+  ]);
+}
 
 function fieldLabel(name: string) {
   switch (name) {
@@ -63,11 +78,13 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
   const { capabilities, refreshSession } = useAuth();
   const [flow, setFlow] = useState<BrowserFlow | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [diagnostic, setDiagnostic] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [complete, setComplete] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
   const [revision, setRevision] = useState(0);
   const [status, setStatus] = useState<string | null>(null);
+  const [flowNotice, setFlowNotice] = useState(notice ?? null);
   const [confirmIdentity, setConfirmIdentity] = useState(false);
   const generation = useRef(0);
   const enabled = kind === "recovery" ? capabilities?.emailRecovery === true : capabilities?.password === true;
@@ -80,6 +97,7 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     setFlow(null);
     setComplete(false);
     setError(null);
+    setDiagnostic(null);
     setRestartRequired(false);
     setConfirmIdentity(false);
     if (!enabled) return;
@@ -87,6 +105,7 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     const request = flowId && revision === 0 ? getAccountFlow(kind, flowId) : startAccountFlow(kind, returnTo);
     request.catch(loadError => {
       if (current === generation.current && revision === 0 && expiredLoginFlow(kind, loadError)) {
+        setStatus("The sign-in form expired. Review and submit the fresh form below.");
         return startAccountFlow(kind, returnTo);
       }
       throw loadError;
@@ -95,6 +114,8 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     }).catch(loadError => {
       if (current === generation.current) {
         setError(accountErrorMessage(loadError));
+        setDiagnostic(diagnosticMessage(loadError));
+        setFlowNotice(null);
         setRestartRequired(true);
       }
     }).finally(() => { if (current === generation.current) setBusy(false); });
@@ -103,9 +124,10 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
 
   function handleExpiredFlow() {
     if (kind === "login") {
+      setStatus("The sign-in form expired. Review and submit the fresh form below.");
       restartFlow();
     } else {
-      setError("This form expired. Restart to try again.");
+      setError("This form expired. Start again.");
       setRestartRequired(true);
     }
   }
@@ -124,6 +146,8 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     const current = generation.current;
     setBusy(true);
     setError(null);
+    setDiagnostic(null);
+    setFlowNotice(null);
     try {
       const destination = await startProviderRedirect(flow, "google", returnTo, keepSignedInChoice);
       if (current !== generation.current) return;
@@ -132,18 +156,26 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     } catch (providerError) {
       if (current !== generation.current) return;
       if (expiredLoginFlow(kind, providerError)) {
+        setStatus("The sign-in form expired. Review and submit the fresh form below.");
         restartFlow();
         return;
       }
       setError(accountErrorMessage(providerError));
+      setDiagnostic(diagnosticMessage(providerError, flow.ui.nodes.map(node => node.value ?? "")));
       setRestartRequired(true);
       setBusy(false);
     }
   }
 
   /** Shared submit-error recovery; returns true while a fresh login form is loading. */
-  async function recoverFromSubmitError(submitError: unknown, current: number, failedFlow: BrowserFlow) {
+  async function recoverFromSubmitError(
+    submitError: unknown,
+    current: number,
+    failedFlow: BrowserFlow,
+    submittedFields: Record<string, string>
+  ) {
     if (expiredLoginFlow(kind, submitError)) {
+      setStatus("The sign-in form expired. Review and submit the fresh form below.");
       restartFlow();
       return true;
     }
@@ -154,6 +186,7 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     if (submitError instanceof ApiError &&
       (submitError.code === "auth_flow_invalid" || submitError.code === "auth_password_rejected")) {
       setError(accountErrorMessage(submitError));
+      setDiagnostic(flowDiagnosticMessage(submitError, failedFlow, submittedFields));
       try {
         const result = await getAccountFlow(kind, failedFlow.id);
         if (current === generation.current) setFlow(result.flow);
@@ -164,12 +197,14 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
             return true;
           }
           setError(accountErrorMessage(readError));
+          setDiagnostic(flowDiagnosticMessage(readError, failedFlow, submittedFields));
           setRestartRequired(true);
         }
       }
       return false;
     }
     setError(accountErrorMessage(submitError));
+    setDiagnostic(flowDiagnosticMessage(submitError, failedFlow, submittedFields));
     setRestartRequired(true);
     return false;
   }
@@ -192,6 +227,8 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     setBusy(true);
     setError(null);
     setStatus(null);
+    setDiagnostic(null);
+    setFlowNotice(null);
     let refreshing = false;
     let fields: Record<string, string>;
     try {
@@ -201,7 +238,13 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
       else fields.passkey_remove = operation.node.value ?? "";
     } catch (promptError) {
       if (current === generation.current) {
-        setError(passkeyErrorMessage(promptError, operation.kind === "login" ? "login" : "register"));
+        if (operation.kind === "login" && passkeyPromptCanceled(promptError)) {
+          setError(null);
+          setStatus("Passkey sign-in canceled. Use your password to continue.");
+        } else {
+          setError(passkeyErrorMessage(promptError, operation.kind === "login" ? "login" : "register"));
+          setDiagnostic(diagnosticMessage(promptError));
+        }
         setBusy(false);
       }
       return;
@@ -223,7 +266,7 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
         await refreshSession();
       }
     } catch (submitError) {
-      if (current === generation.current) refreshing = await recoverFromSubmitError(submitError, current, flow);
+      if (current === generation.current) refreshing = await recoverFromSubmitError(submitError, current, flow, fields);
     } finally {
       if (current === generation.current && !refreshing) setBusy(false);
     }
@@ -254,6 +297,8 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     setBusy(true);
     setError(null);
     setStatus(null);
+    setDiagnostic(null);
+    setFlowNotice(null);
     let refreshing = false;
     try {
       const result = await submitAccountFlow(flow, fields, keepSignedInChoice);
@@ -264,7 +309,7 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     } catch (submitError) {
       if (current !== generation.current) return;
       form.reset();
-      refreshing = await recoverFromSubmitError(submitError, current, flow);
+      refreshing = await recoverFromSubmitError(submitError, current, flow, fields);
     } finally {
       if (current === generation.current && !refreshing) setBusy(false);
     }
@@ -280,6 +325,8 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
     ? flow?.ui.nodes.filter(node => node.group === "passkey" && node.type === "submit" && node.name === "passkey_remove" && node.value) ?? []
     : [];
   const passkeySettings = passkeyRegister !== undefined || passkeys.length > 0;
+  const passkeyAvailableButUnsupported = passkeyEnabled && kind === "login" &&
+    passkeyNode(flow, "passkey_challenge") !== undefined && !passkeysSupported();
   const firstSubmit = nodes.findIndex(node => node.type === "submit");
   const hasSubmit = firstSubmit >= 0;
   const keepSignedInControl = offerKeepSignedIn ? (
@@ -297,16 +344,22 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
         <CardDescription>
           {reauthenticate ? "Sign in again to change your account security settings." : kind === "settings"
             ? passkeySettings ? "Change your password and manage passkeys." : "Change your password."
-            : "Access your Municode account."}
+            : kind === "recovery" ? "Recover your account access." : "Sign in to your Municode account."}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {!enabled ? <p>This authentication method is not enabled. Contact the host administrator.</p> : null}
-        {busy && !flow ? <p role="status">Loading account form</p> : null}
+        {busy && !flow && !status ? <p role="status">Loading sign-in form</p> : null}
         {complete ? <p role="status">{kind === "settings" ? "Password updated." : "Account verified."}</p> : null}
         {status && !complete ? <p role="status">{status}</p> : null}
-        {notice ? <p role="alert" className="text-sm text-destructive">{notice}</p> : null}
+        {flowNotice ? <p role="alert" className="text-sm text-destructive">{flowNotice}</p> : null}
         {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+        {diagnostic && error ? (
+          <details className="text-sm">
+            <summary className="cursor-pointer">Technical details</summary>
+            <p className="mt-2 break-words">{diagnostic}</p>
+          </details>
+        ) : null}
         {confirmIdentity ? (
           <AccountFlowForm kind="login" returnTo={returnTo} reauthenticate onComplete={identityConfirmed} />
         ) : null}
@@ -316,9 +369,14 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
             Sign in with passkey
           </Button>
         ) : null}
+        {passkeyAvailableButUnsupported ? (
+          <details className="text-sm">
+            <summary className="cursor-pointer">Passkey details</summary>
+            <p className="mt-2">This browser does not support passkeys. Use your password to sign in.</p>
+          </details>
+        ) : null}
         {flow && !complete && !confirmIdentity ? (
           <form key={flow.id} className="space-y-4" onSubmit={submit}>
-            {flow.ui.messages.length > 0 ? <p role="status">Review your account details to continue.</p> : null}
             {nodes.map((node, index) => {
               const id = `account-${index}`;
               const key = `${node.group}:${node.name}:${node.type}`;
@@ -376,7 +434,12 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
               <Button type="button" variant="outline" disabled={busy || restartRequired} onClick={() => void submitPasskey({ kind: "register" })}>
                 Add passkey
               </Button>
-            ) : passkeyRegister ? <p className="text-sm">This browser does not support passkeys.</p> : null}
+            ) : passkeyRegister ? (
+              <details className="text-sm">
+                <summary className="cursor-pointer">Passkey details</summary>
+                <p className="mt-2">This browser does not support passkeys.</p>
+              </details>
+            ) : null}
           </section>
         ) : null}
         {flow && !complete && !confirmIdentity && google ? (

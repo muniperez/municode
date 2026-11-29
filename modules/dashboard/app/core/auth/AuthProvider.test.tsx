@@ -158,7 +158,7 @@ it("blocks outages without redirecting or revealing protected content", async ()
     </MemoryRouter>
   </AuthContext.Provider>);
   expect(screen.queryByText("Private consent")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByText("Retry"));
+  fireEvent.click(screen.getByRole("button", { name: "Retry account status" }));
   await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
 });
 it("returns authenticated guests to their safe intended path, not always apps", async () => {

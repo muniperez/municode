@@ -22,33 +22,46 @@ function CliLoginContent() {
   const { selectedOrganization } = useAuth();
   const [session, setSession] = useState<CliLoginSessionResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [diagnostic, setDiagnostic] = useState<string | null>(null);
   const [isApproving, setIsApproving] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   useEffect(() => {
     if (!sessionId) {
       return;
     }
 
+    let active = true;
+    setSession(null);
+    setError(null);
+    setDiagnostic(null);
     getCliLoginSession(sessionId)
-      .then(setSession)
-      .catch((loadError) => setError(loadError instanceof Error ? loadError.message : "Unable to load CLI login session."));
-  }, [sessionId]);
+      .then((result) => { if (active) setSession(result); })
+      .catch((loadError) => {
+        if (!active) return;
+        setError("Could not load the CLI login request.");
+        setDiagnostic(loadError instanceof Error ? loadError.message : "No additional details are available.");
+      });
+    return () => { active = false; };
+  }, [sessionId, loadAttempt]);
 
   if (!sessionId) {
     return <Navigate replace to="/workspaces" />;
   }
 
   async function approve() {
-    if (!sessionId || !selectedOrganization || !["owner", "admin"].includes(selectedOrganization.role)) {
+    if (!sessionId || session?.status !== "pending" || !selectedOrganization || !["owner", "admin"].includes(selectedOrganization.role)) {
       return;
     }
 
     setIsApproving(true);
     setError(null);
+    setDiagnostic(null);
     try {
       setSession(await approveCliLoginSession(sessionId, selectedOrganization.id));
     } catch (approveError) {
-      setError(approveError instanceof Error ? approveError.message : "Unable to approve CLI login.");
+      setError("Could not approve this CLI request.");
+      setDiagnostic(approveError instanceof Error ? approveError.message : "No additional details are available.");
     } finally {
       setIsApproving(false);
     }
@@ -57,6 +70,10 @@ function CliLoginContent() {
   const isApproved = session?.status === "approved" || session?.status === "exchanged";
   const isExpired = session?.status === "expired";
   const canApprove = selectedOrganization?.role === "owner" || selectedOrganization?.role === "admin";
+  const statusLabel = session?.status === "pending" ? canApprove ? "Pending approval." : "An organization owner or admin must approve this request."
+    : isApproved ? "Approved. Return to your terminal."
+      : isExpired ? "Request expired. Run municode login again."
+        : error ? "CLI login request unavailable." : "Checking CLI login request…";
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4 py-8">
@@ -66,30 +83,50 @@ function CliLoginContent() {
             {isApproved ? <CheckCircle2 className="h-5 w-5" /> : <Terminal className="h-5 w-5" />}
           </div>
           <CardTitle>Municode CLI login</CardTitle>
-          <CardDescription>{selectedOrganization ? `Authorize CLI access for ${selectedOrganization.name}.` : "Choose an organization before approving CLI access."}</CardDescription>
+          <CardDescription>
+            {session?.status === "pending" && canApprove && selectedOrganization
+              ? `Approve CLI access for ${selectedOrganization.name}?`
+              : "Review the CLI login request."}
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {session ? (
-            <div className="rounded-md border border-border p-3 text-sm">
-              <div>Status: {session.status}</div>
-              <div>Expires: {formatDate(session.expiresAt)}</div>
-              <div>Scopes: {session.scopes.join(", ")}</div>
-            </div>
-          ) : (
-            <div className="flex items-center text-sm text-muted-foreground">
+          {!session && !error ? (
+            <div className="flex items-center text-sm text-muted-foreground" role="status">
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              Loading CLI request
+              Checking CLI login request…
             </div>
-          )}
-          {error ? <p className="text-sm text-destructive">{error}</p> : null}
-          {!canApprove ? <p role="alert">You do not have permission to approve CLI access.</p> : null}
-          {isApproved ? <p className="text-sm text-muted-foreground">You can return to your terminal.</p> : null}
-          {isExpired ? <p className="text-sm text-destructive">This CLI login session expired. Run `municode login` again.</p> : null}
-          {!isApproved && !isExpired ? (
-            <Button className="w-full" disabled={!session || !canApprove || isApproving} onClick={approve}>
+          ) : null}
+          {session ? <p role="status">{statusLabel}</p> : null}
+          {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+          {diagnostic ? (
+            <details className="text-sm">
+              <summary className="cursor-pointer">Request details</summary>
+              <p className="mt-2 break-words">{diagnostic}</p>
+            </details>
+          ) : null}
+          {session?.status === "pending" && canApprove ? (
+            <p className="text-sm">Requested access: {session.scopes.join(", ") || "no API-key scopes"}.</p>
+          ) : null}
+          {session ? (
+            <details className="text-sm">
+              <summary className="cursor-pointer">Session details</summary>
+              <dl className="mt-2 space-y-1">
+                <div><dt className="inline font-medium">Request state: </dt><dd className="inline">{session.status}</dd></div>
+                <div><dt className="inline font-medium">Expires: </dt><dd className="inline">{formatDate(session.expiresAt)}</dd></div>
+                <div><dt className="inline font-medium">Scopes: </dt><dd className="inline">{session.scopes.join(", ") || "None"}</dd></div>
+                {session.approvedAt ? <div><dt className="inline font-medium">Approved: </dt><dd className="inline">{formatDate(session.approvedAt)}</dd></div> : null}
+                {session.exchangedAt ? <div><dt className="inline font-medium">Exchanged: </dt><dd className="inline">{formatDate(session.exchangedAt)}</dd></div> : null}
+              </dl>
+            </details>
+          ) : null}
+          {session?.status === "pending" && canApprove ? (
+            <Button className="w-full" disabled={isApproving} onClick={approve}>
               {isApproving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Terminal className="h-4 w-4" />}
-              Approve CLI login
+              {error ? "Retry approval" : "Approve CLI login"}
             </Button>
+          ) : null}
+          {error && !session ? (
+            <Button className="w-full" onClick={() => setLoadAttempt(value => value + 1)}>Retry</Button>
           ) : null}
         </CardContent>
       </Card>

@@ -38,16 +38,16 @@ export function apiUrl(path: string) {
 export function accountErrorMessage(error: unknown) {
   if (error instanceof ApiError) {
     switch (error.code) {
-      case "auth_flow_expired": return "This form expired. Restart to try again.";
+      case "auth_flow_expired": return "This form expired. Start again.";
       case "auth_flow_invalid": return "Check your details and try again.";
       case "auth_password_rejected": return "The password was rejected. Choose a different password and try again.";
       case "session_refresh_required": return "Confirm it's you before updating account settings.";
-      case "unauthenticated": return "Sign in was rejected or your session expired.";
-      case "csrf_invalid": return "This form is no longer valid. Restart to try again.";
+      case "unauthenticated": return "Sign in again to continue.";
+      case "csrf_invalid": return "This form expired. Start again.";
       case "forbidden": return "You do not have permission to perform this action.";
     }
   }
-  return "Account service is unavailable. Retry when it is available.";
+  return "Account service is unavailable. Try again when it is available.";
 }
 
 async function request(path: string, options: RequestOptions): Promise<Response> {

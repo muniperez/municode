@@ -62,11 +62,11 @@ describe("setup transport", () => {
 
   it.each([
     ["setup_token_invalid", "invalid"],
-    ["setup_token_expired", "rotate"],
+    ["setup_token_expired", "replacement"],
     ["setup_already_completed", "Sign in"],
-    ["setup_in_progress", "reconciliation"],
+    ["setup_in_progress", "in progress"],
     ["setup_rate_limited", "Wait a minute"],
-    ["auth_unavailable", "temporarily unavailable"]
+    ["auth_unavailable", "could not be confirmed"]
   ])("uses safe guidance for %s, never upstream diagnostics", (code, text) => {
     const message = setupErrorMessage(new ApiError(409, { code, message: "synthetic-password token diagnostic", details: [] }));
     expect(message).toContain(text);

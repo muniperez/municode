@@ -23,7 +23,9 @@ function OnboardingForm() {
   const [slug, setSlug] = useState("");
   const [isSlugEdited, setIsSlugEdited] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [diagnostic, setDiagnostic] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [needsProfileRefresh, setNeedsProfileRefresh] = useState(false);
   const navigate = useNavigate();
 
   if (profile && profile.organizations.length > 0) {
@@ -33,13 +35,35 @@ function OnboardingForm() {
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
+    setDiagnostic(null);
     setIsSubmitting(true);
+    let organizationCreated = false;
     try {
       await createOrganization({ name, slug: slug || slugify(name) });
+      organizationCreated = true;
       await refreshProfile();
       navigate("/workspaces", { replace: true });
     } catch (submitError) {
-      setError(submitError instanceof Error ? submitError.message : "Organization creation failed.");
+      setError(organizationCreated
+        ? "Organization was created, but account details could not be refreshed."
+        : "Organization could not be created. Check the details and try again.");
+      setDiagnostic(submitError instanceof Error ? submitError.message : "No additional details are available.");
+      setNeedsProfileRefresh(organizationCreated);
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  async function refreshAccount() {
+    setError(null);
+    setDiagnostic(null);
+    setIsSubmitting(true);
+    try {
+      await refreshProfile();
+      navigate("/workspaces", { replace: true });
+    } catch (refreshError) {
+      setError("Account details could not be refreshed. Try again.");
+      setDiagnostic(refreshError instanceof Error ? refreshError.message : "No additional details are available.");
     } finally {
       setIsSubmitting(false);
     }
@@ -65,7 +89,19 @@ function OnboardingForm() {
           <CardDescription>Your organization owns workspaces, provider plans, and API keys.</CardDescription>
         </CardHeader>
         <CardContent>
-          <form className="space-y-4" onSubmit={submit}>
+          {error ? <p className="mb-4 text-sm text-destructive" role="alert">{error}</p> : null}
+          {diagnostic ? (
+            <details className="mb-4 text-sm">
+              <summary className="cursor-pointer">Technical details</summary>
+              <p className="mt-2 break-words">{diagnostic}</p>
+            </details>
+          ) : null}
+          {needsProfileRefresh ? (
+            <Button className="w-full" disabled={isSubmitting} onClick={() => void refreshAccount()}>
+              {isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+              Refresh account
+            </Button>
+          ) : <form className="space-y-4" onSubmit={submit}>
             <div className="space-y-2">
               <Label htmlFor="organization-name">Name</Label>
               <Input id="organization-name" onChange={(event) => updateName(event.target.value)} required value={name} />
@@ -79,12 +115,11 @@ function OnboardingForm() {
                 value={slug}
               />
             </div>
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
             <Button className="w-full" disabled={isSubmitting} type="submit">
               {isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-              Create organization
+              {error ? "Try again" : "Create organization"}
             </Button>
-          </form>
+          </form>}
         </CardContent>
       </Card>
     </main>
