@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useAuth } from "@/core/auth/AuthProvider";
+import { Disclosure } from "@/core/components/Disclosure";
 import { PageScaffold } from "@/core/components/PageScaffold";
 
 type Connection = {
@@ -109,59 +110,40 @@ export function GitHubSettingsModule({ notice, requestedOrganizationId }: { noti
 
   return <PageScaffold breadcrumbs={[{ label: "Settings" }, { label: "GitHub" }]} title="GitHub">
     {notice}
-    {connection?.status !== "connected" && <Card>
-      <CardHeader>
-        <CardTitle>Connect GitHub in two steps</CardTitle>
-        <CardDescription>Use your own private GitHub App to choose which repositories Municode can access.</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3 text-sm">
-        <ol className="list-inside list-decimal space-y-2">
-          <li>Register your App on GitHub under your personal account or organization.
-            Creating an App does not install it or grant repository access.</li>
-          <li>Return here, then install the App on the same account. Choose <strong>Only select repositories</strong> on
-            GitHub and select the repositories to connect.</li>
-        </ol>
-        <p>Requests Contents and Pull requests read/write and mandatory Metadata read.
-          Organization registration requires an organization owner; enterprise policies may require approval.</p>
-        <p>If GitHub shows “We didn’t find an App Manifest for your request” (often after asking you to sign in
-          again), or you cancel or the attempt expires, come back to this panel. Discard the pending attempt, then submit
-          a fresh setup form. Do not reload or resubmit the old GitHub page.</p>
-      </CardContent>
-    </Card>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!connection && !error && <p role="status">Loading GitHub connection...</p>}
     {connection && <Card>
       <CardHeader>
         <CardTitle>{connection.status === "connected" ? "GitHub connected" : "GitHub connection"}</CardTitle>
-        <CardDescription role="status">Status: {connection.status}{connection.ownerLogin ? ` - ${connection.ownerLogin}` : ""}</CardDescription>
+        <CardDescription role="status">{connection.status}{connection.ownerLogin ? ` - ${connection.ownerLogin}` : ""}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
-        {connection.status === "connected" && <p>Installation verified with GitHub.
-          {connection.installationId ? ` Installation ID: ${connection.installationId}.` : ""}
-          {connection.lastVerifiedAt ? ` Last verified: ${new Date(connection.lastVerifiedAt).toLocaleString()}.` : ""}</p>}
+        {connection.status === "connected" && <p>Repository access is connected and checked independently with GitHub.</p>}
         {checkingRepositories && <p>Checking current repository access with GitHub...</p>}
-        {connection.status === "app_created" && <p>App registered. Install it next and select repositories to finish connecting.</p>}
-        {connection.status === "setup_pending" && <>
-          <p>Registration pending. Municode has not received an App from GitHub, and repository access has not been verified.</p>
-          <p>If GitHub showed “We didn’t find an App Manifest for your request”, asked you to sign in again, or you
-            cancelled or the attempt expired, check your GitHub App settings for a newly created App. If none was
-            created, discard this pending attempt below and submit a fresh setup form. If an App was created, do not
-            register a duplicate; ask an administrator to inspect the existing setup.</p>
-          {connection.ownerLogin && <a className="inline-block underline" target="_blank" rel="noreferrer"
-            href={connection.ownerType === "Organization"
-              ? `https://github.com/organizations/${encodeURIComponent(connection.ownerLogin)}/settings/apps`
-              : "https://github.com/settings/apps"}>Check GitHub App settings</a>}
-        </>}
-        {connection.status === "converting" && <p>App registration is being processed or needs recovery.
-          Do not create another App. Ask an administrator to inspect GitHub and the stored credentials.</p>}
-        {connection.failureCode && <p>Last failure: {connection.failureCode}. Check GitHub ownership, approval and App settings, then reconcile.</p>}
-        {connection.appSlug && <a className="inline-block underline" href={`https://github.com/apps/${encodeURIComponent(connection.appSlug)}`} target="_blank" rel="noreferrer">View your GitHub App</a>}
+        {connection.status === "app_created" && <p>App registered. Install it to finish connecting repositories.</p>}
+        {connection.status === "setup_pending" && <p>Setup is pending. Municode has not verified repository access yet.</p>}
+        {connection.status === "converting" && <p>Setup needs recovery. Do not create another App.</p>}
+        {connection.status === "disconnected" && <p>The stored App is disconnected. Reconnect it to restore repository access.</p>}
+        {["revoked", "suspended", "repositories_unverified"].includes(connection.status) &&
+          <p>GitHub access is unavailable or unverified. Reinstall or reconcile before relying on it.</p>}
         {connection.status === "connected" && repositories !== null && <div>
-          <p>Verified repository access: {repositories.length} {repositories.length === 1 ? "repository" : "repositories"}.</p>
+          <p>{repositories.length} {repositories.length === 1 ? "repository" : "repositories"} accessible.</p>
           {repositories.length > 0 ? <ul aria-label="Accessible repositories" className="list-inside list-disc">{repositories.map(repo =>
             <li key={repo.id}>{repo.fullName}{repo.private ? " (private)" : ""}</li>)}</ul> :
-            <p>No repositories are currently accessible. Review repository selection on GitHub, then verify again.</p>}
+            <p>No repositories are currently accessible. Recheck repository selection on GitHub.</p>}
         </div>}
+        <Disclosure label="Details" contentClassName="space-y-2 text-xs text-muted-foreground">
+          {connection.status === "setup_pending" && <>
+            <p>If GitHub reports an expired or missing App Manifest, check GitHub App settings for a newly created App.</p>
+            {connection.ownerLogin && <p>GitHub owner: {connection.ownerLogin}</p>}
+          </>}
+          {connection.status === "converting" && <p>Registration conversion is uncertain. Inspect the existing setup rather than starting a duplicate.</p>}
+          {connection.appSlug && <p>GitHub App: {connection.appSlug}</p>}
+          {connection.installationId !== undefined && <p>Installation ID: {connection.installationId}</p>}
+          {connection.connectionId && <p>Connection ID: {connection.connectionId}</p>}
+          {connection.lastVerifiedAt && <p>Last verified: {new Date(connection.lastVerifiedAt).toLocaleString()}</p>}
+          {connection.failureCode && <p>Failure code: {connection.failureCode}</p>}
+        </Disclosure>
       </CardContent>
     </Card>}
     {admin && connection?.status === "not_configured" && <form className="space-y-3" onSubmit={event => { event.preventDefault(); void run(begin); }}>
@@ -172,6 +154,11 @@ export function GitHubSettingsModule({ notice, requestedOrganizationId }: { noti
         <option value="User">Personal account</option><option value="Organization">Organization</option>
       </select>
       <Button disabled={busy || Boolean(requestedOrg && requestedOrg !== organizationId)} type="submit">Set up GitHub</Button>
+      <Disclosure label="Setup details" contentClassName="space-y-2 text-xs text-muted-foreground">
+        <p>Create an App, then install it and choose which repositories Municode can access.</p>
+        <p>Municode needs read/write access to repository contents and pull requests, plus metadata access.</p>
+        <p>Organization setup may need owner approval. If setup expires, check GitHub for an existing App before retrying.</p>
+      </Disclosure>
     </form>}
     {admin && connection?.connectionId && <div className="flex flex-wrap gap-3">
       {connection.status === "setup_pending" && <Button disabled={busy} variant="outline" onClick={() => {
@@ -254,9 +241,11 @@ export function GitHubCallbackModule() {
     <CardContent className="space-y-3 text-sm">
       {error ? <>
         <p role="alert" className="text-destructive">{error}</p>
-        <p>Check the current connection below before retrying. If GitHub asked you to sign in again, you cancelled, or the
-          attempt expired, discard the pending attempt and submit a fresh setup form. Continue an App that was already
-          registered instead of creating another one.</p>
+        <p>Check the current connection below before retrying. Continue an existing App instead of registering another.</p>
+        <Disclosure label="Recovery details" contentClassName="space-y-2 text-xs text-muted-foreground">
+          <p>If GitHub asked you to sign in again, you cancelled, or the attempt expired, remove only a pending attempt that created no App. Submit a fresh setup only after the old attempt is cleared.</p>
+          <p>Do not reload or resubmit an expired callback URL. Use the current connection state to choose whether to install, reconnect, or reconcile.</p>
+        </Disclosure>
       </> : installationUpdated ?
         <p>GitHub saved your installation changes. Municode re-checked the connection and current repository access below.
           You do not need to set up GitHub again.</p> :
