@@ -210,6 +210,8 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
     onClick={() => void action("start", stopping ? "Queueing start…" : startingLabel)}>{stopping ? "Start VM after it stops" : vm.errorCode ? "Retry start" : "Start VM"}</Button>;
   const retryControl = failed && vm.kind === "primary" && canManage && <Button disabled={blocked}
     onClick={() => void retryStart()}>Retry start</Button>;
+  const refreshControl = reconciling && canManage && <Button variant="outline" disabled={blocked}
+    onClick={() => void run("Refreshing status…", async () => { await refresh(); })}>Refresh status</Button>;
   const canDiscard = vm.kind === "ephemeral";
   const discardDisabled = blocked || vm.phase === "stopped";
 
@@ -247,7 +249,7 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
           <Button variant="outline" disabled={blocked} aria-expanded={previewOpen} onClick={() => {
             ++request.current; setLaunch(null); setPreviewOpen(previous => !previous);
           }}>Open preview</Button>
-        </section> : !stopping ? startControl || retryControl
+        </section> : !stopping ? startControl || retryControl || refreshControl
           : startControl || <span className="text-xs text-muted-foreground">{awaitingGit ? "Waiting for Git save" : "Stopping…"}</span>}
         <DropdownMenu modal={false}>
           <DropdownMenuTrigger asChild>
@@ -293,7 +295,7 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
     {vm.startAfterStop && <p role="status" className="px-5 py-2 text-sm">This VM will start again after it finishes stopping. Select Stop VM to cancel.</p>}
     {pending && !startingRequest && <p role="status" className="px-5 py-2 text-sm">{pending}</p>}
     {!canManage && <p className="px-5 py-2 text-xs text-muted-foreground">You can view this VM but can't start, stop or open it.</p>}
-    {vm.errorCode && !awaitingGit && !reconciling && <p role="alert" className="break-words px-5 py-2 text-sm text-destructive">{vm.errorCode}: {vm.errorMessage ?? "No additional details reported."}</p>}
+    {vm.errorCode && !awaitingGit && !reconciling && !failed && <p role="alert" className="break-words px-5 py-2 text-sm text-destructive">{vm.errorCode}: {vm.errorMessage ?? "No additional details reported."}</p>}
     {error && <p role="alert" className="break-words px-5 py-2 text-sm text-destructive">{error}</p>}
     {ready && previewOpen && <form aria-label={`Open preview for VM ${vm.id}`} className="flex flex-wrap items-end gap-2 border-t px-5 py-3" onSubmit={event => { event.preventDefault(); authorize(previewSlug.trim()); }}>
       <label className="min-w-0 space-y-1 text-sm">Preview name<Input className="w-full sm:w-48" value={previewSlug} disabled={blocked} placeholder="my-preview" required onChange={event => { ++request.current; setLaunch(null); setPreviewSlug(event.target.value); }} /></label>
