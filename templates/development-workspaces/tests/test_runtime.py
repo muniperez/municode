@@ -1963,6 +1963,18 @@ class LocalCheckoutTests(unittest.TestCase):
 
 
 class LinuxAdapterTests(unittest.TestCase):
+    def test_local_workspace_accepts_same_device_bind_mount(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace"
+            workspace.mkdir()
+            adapter = rt.Linux(dict(workspace=str(workspace), storageLayout=3))
+            with patch.object(rt.os.path, "ismount", return_value=False), \
+                    patch.object(adapter, "system_disk_root", return_value=workspace), \
+                    patch.object(adapter, "local_marker"), \
+                    patch.object(rt.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=str(workspace))), \
+                    patch.object(rt, "run", side_effect=["rw,nodev,nosuid", str(workspace)]):
+                adapter.verify_local_mount(writable=True)
+
     def test_wrong_uuid_rejected_without_mount_or_format(self):
         adapter = rt.Linux(dict(workspace="/workspace"))
         claim = dict(device="/dev/disk/by-id/scsi-volume", providerDeviceId="scsi-volume",
