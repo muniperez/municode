@@ -41,7 +41,7 @@ describe("Google callback continuation", () => {
     vi.stubGlobal("fetch", fetcher);
     mount(`result=failed&kind=login&flow=${flow.id}&returnTo=%2Fcli%2Flogin%3Fsession%3Drequest-1`, "unauthenticated");
     expect(await screen.findByLabelText("Password")).toBeInTheDocument();
-    expect(screen.getByText(/did not complete/)).toBeInTheDocument();
+    expect(screen.getByText(/did not finish/)).toBeInTheDocument();
     await waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
     expect(fetcher.mock.calls[0][0]).toContain(`/api/account/flows/login?id=${flow.id}`);
   });

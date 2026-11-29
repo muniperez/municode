@@ -82,6 +82,7 @@ function showCosts() {
   const tab = screen.getByRole("tab", { name: "Storage & costs" });
   fireEvent.mouseDown(tab, { button: 0, ctrlKey: false });
   fireEvent.click(tab);
+  fireEvent.click(screen.getByRole("button", { name: "Storage details" }));
 }
 
 beforeEach(() => {
@@ -181,6 +182,9 @@ it("retains idempotency on unchanged failed retries, changes it with payload, th
   fireEvent.change(within(form).getByLabelText(/Repository credential reference/), { target: { value: " vault/repository " } });
   fireEvent.submit(form);
   await screen.findByText("Timed out");
+  expect(within(form).getByRole("alert")).toHaveTextContent("Timed out");
+  expect(within(form).getByText(/Launch wasn't confirmed. The temporary VM may not have started/)).toBeInTheDocument();
+  expect(within(form).getByRole("button", { name: "Launch temporary VM" })).toBeEnabled();
   fireEvent.submit(form);
   await screen.findByText("Try again");
   const calls = vi.mocked(launchEphemeralVm).mock.calls;
@@ -233,8 +237,9 @@ it("locks other controls while deleting and offers only an explicit retry after 
     errorCode: "workspace_delete_volume_attached", errorMessage: "Detach it before retrying." });
   failed.vms![0] = { ...failed.vms![0], phase: "delete_failed" };
   view.rerender(detail(failed));
-  expect(screen.getByRole("alert")).toHaveTextContent("workspace_delete_volume_attached: Detach it before retrying.");
-  expect(screen.getByText(/Deleting this workspace failed/)).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("Deletion failed. The workspace was not deleted.");
+  expect(screen.getByText("Technical Details")).toBeInTheDocument();
+  expect(screen.getByText(/Lifecycle code: workspace_delete_volume_attached/)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Stop all VMs" })).not.toBeInTheDocument();
 });
 
@@ -255,6 +260,6 @@ it("leaves a primary VM's start failure to its card instead of repeating it abov
     kind: "primary", desiredState: "stopped", phase: "stopped", computeReserved: false, ...failure })] }))}</MemoryRouter>);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   view.rerender(<MemoryRouter>{detail(workspace({ errorCode: "workspace_other", errorMessage: "Other." }))}</MemoryRouter>);
-  expect(screen.getByRole("alert")).toHaveTextContent("workspace_other: Other.");
+  expect(screen.getByRole("alert")).toHaveTextContent("Other.");
   expect(workspaceOperation).not.toHaveBeenCalled();
 });

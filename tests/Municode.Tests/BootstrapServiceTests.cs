@@ -33,6 +33,20 @@ public sealed class BootstrapServiceTests
         new(token, "operator@example.test", "Synthetic-password-123!", "Test Operator", "Workspace", "workspace");
 
     [Fact]
+    public async Task BrowserSetupDerivesSlugWhenOnlyNameIsSupplied()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var output = new TokenOutput();
+        await fixture.Service.PrepareAsync(Installation, Operation, output);
+        var request = new CompleteSetupRequest(output.Token!, "operator@example.test",
+            "Synthetic-password-123!", "Test Operator", "  New Team!!!  ", null);
+
+        await fixture.Service.CompleteBrowserAsync(Installation, request);
+
+        Assert.Equal("new-team", (await fixture.Db.Organizations.SingleAsync()).Slug);
+    }
+
+    [Fact]
     public async Task TokenIsVerifierOnlyBoundExpiringAndRotatable()
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -85,12 +99,13 @@ public sealed class BootstrapServiceTests
         await using var otherDb = fixture.CreateDb();
         var other = fixture.CreateService(otherDb);
         var results = await Task.WhenAll(
-            fixture.Service.CompleteHostAsync(Installation, Operation, Request(token.Token!)),
-            other.CompleteHostAsync(Installation, Operation, Request(token.Token!)));
+            fixture.Service.CompleteHostAsync(Installation, Operation, Request(token.Token!) with { OrganizationSlug = null }),
+            other.CompleteHostAsync(Installation, Operation, Request(token.Token!) with { OrganizationSlug = null }));
         Assert.Equal(results[0], results[1]);
         Assert.Equal(1, fixture.Identities.Creates);
         Assert.Equal(1, await fixture.Db.Users.CountAsync());
         Assert.Equal(1, await fixture.Db.Organizations.CountAsync());
+        Assert.Equal("workspace", (await fixture.Db.Organizations.SingleAsync()).Slug);
         Assert.Equal(1, await fixture.Db.OrganizationMembers.CountAsync());
     }
 

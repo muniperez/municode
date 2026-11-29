@@ -44,16 +44,16 @@ export function completeSetup(request: CompleteSetupRequest) {
 export function setupErrorMessage(error: unknown) {
   if (error instanceof ApiError) {
     switch (error.code) {
-      case "setup_token_invalid": return "The setup token is invalid. Check the protected token from your host administrator.";
-      case "setup_token_expired": return "The setup token expired. Ask the host administrator to rotate it using the host bootstrap command.";
-      case "setup_already_completed": return "Setup is already complete. Sign in with the operator account.";
-      case "setup_in_progress": return "Setup is awaiting identity reconciliation. Ask the host administrator to check the original operation before retrying.";
-      case "setup_state_conflict": return "Check your operator and workspace details. If setup is blocked, the host administrator must reconcile it.";
-      case "setup_rate_limited": return "Too many setup attempts. Wait a minute before trying again.";
-      case "csrf_invalid": return "Setup origin was rejected. Open the configured HTTPS dashboard.";
-      case "setup_https_required": return "Setup requires the configured HTTPS dashboard and API.";
-      case "setup_request_invalid": return "The setup form is invalid or too large. Check your details.";
+      case "setup_token_invalid": return "The setup token is invalid. Check it with your host administrator.";
+      case "setup_token_expired": return "The setup token expired. Ask the host administrator for a replacement.";
+      case "setup_already_completed": return "Setup is complete. Sign in.";
+      case "setup_in_progress": return "Setup is in progress. Check status before trying again.";
+      case "setup_state_conflict": return "Setup is blocked. Contact the host administrator.";
+      case "setup_rate_limited": return "Too many attempts. Wait a minute before trying again.";
+      case "csrf_invalid": return "Open the configured HTTPS dashboard.";
+      case "setup_https_required": return "Setup requires the configured HTTPS dashboard.";
+      case "setup_request_invalid": return "Check your setup details.";
     }
   }
-  return "Setup is temporarily unavailable. Check status before explicitly trying again; do not assume the previous attempt failed.";
+  return "Setup could not be confirmed. Check status before trying again.";
 }

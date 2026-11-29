@@ -64,25 +64,34 @@ export function WorkspaceLaunchEphemeralDialog({ item, organizationId, refresh, 
   };
   return <Dialog open={open && canManage} onOpenChange={next => { if (!busy) { setOpen(next && canManage); setError(null); } }}>
     {canManage && <DialogTrigger asChild><Button size="icon" variant="ghost" className="size-8" aria-label="Launch temporary VM" title="Launch temporary VM"><Plus aria-hidden="true" className="size-4" /></Button></DialogTrigger>}
-    <DialogContent className="max-w-2xl" onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
+    <DialogContent className="flex max-h-[90dvh] max-w-2xl flex-col overflow-hidden p-0" onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
       onInteractOutside={event => { if (busy) event.preventDefault(); }}>
-      <DialogHeader>
+      <DialogHeader className="shrink-0 px-6 pt-6">
         <DialogTitle>Launch temporary VM</DialogTitle>
-        <DialogDescription>{lossDisclosure} If the VM is lost unexpectedly, you may lose everything since your last push.</DialogDescription>
+        <DialogDescription>{lossDisclosure}</DialogDescription>
       </DialogHeader>
-      <form aria-label={`Launch temporary VM in ${item.name}`} onSubmit={event => void submit(event)} className="space-y-4">
-        <fieldset disabled={busy} className="grid min-w-0 gap-4">
-          <WorkspaceSelectionFields organizationId={organizationId} workspaceId={item.id} value={selection} onChange={setSelection} onReadyChange={setSelectionReady} disabled={busy} />
-          <label className="space-y-1 text-sm font-medium">Repository URL<Input required value={repository} onChange={event => setRepository(event.target.value)} /></label>
-          <label className="space-y-1 text-sm font-medium">Base ref<Input required value={baseRef} onChange={event => setBaseRef(event.target.value)} /></label>
-          <label className="space-y-1 text-sm font-medium">Resolved base commit SHA<Input required pattern="[a-fA-F0-9]{40}|[a-fA-F0-9]{64}" value={baseCommit} onChange={event => setBaseCommit(event.target.value)} /></label>
-          <label className="space-y-1 text-sm font-medium">Repository credential reference (optional; not a token)<Input value={credentialRef} onChange={event => setCredentialRef(event.target.value)} /></label>
-          <label className="flex items-start gap-2 text-sm"><input type="checkbox" required className="mt-1 accent-primary" checked={pushAuthorized} onChange={event => setPushAuthorized(event.target.checked)} /><span>I authorize task-scoped pushes to this repository's isolated work branch.</span></label>
-          <label className="flex items-start gap-2 text-sm"><input type="checkbox" required className="mt-1 accent-primary" checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} /><span>I understand that untracked files and files ignored by Git are deleted with this VM.</span></label>
-        </fieldset>
-        <p className="text-sm text-muted-foreground">Launching doesn't push, force-push, open a PR or merge. Files, credentials and storage from other VMs aren't copied. Launching starts a VM right away, and it costs money while it runs.</p>
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-        <DialogFooter className="gap-2">
+      <form aria-label={`Launch temporary VM in ${item.name}`} onSubmit={event => void submit(event)} className="flex min-h-0 flex-1 flex-col">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
+          <fieldset disabled={busy} className="grid min-w-0 gap-4">
+            <WorkspaceSelectionFields organizationId={organizationId} workspaceId={item.id} value={selection} onChange={setSelection} onReadyChange={setSelectionReady} disabled={busy} />
+            <label className="space-y-1 text-sm font-medium">Repository URL<Input required value={repository} onChange={event => setRepository(event.target.value)} /></label>
+            <label className="space-y-1 text-sm font-medium">Base ref<Input required value={baseRef} onChange={event => setBaseRef(event.target.value)} /></label>
+            <label className="space-y-1 text-sm font-medium">Resolved base commit SHA<Input required pattern="[a-fA-F0-9]{40}|[a-fA-F0-9]{64}" value={baseCommit} onChange={event => setBaseCommit(event.target.value)} /></label>
+            <label className="space-y-1 text-sm font-medium">Repository credential reference (optional; not a token)<Input value={credentialRef} onChange={event => setCredentialRef(event.target.value)} /></label>
+            <label className="flex items-start gap-2 text-sm"><input type="checkbox" required className="mt-1 accent-primary" checked={pushAuthorized} onChange={event => setPushAuthorized(event.target.checked)} /><span>I authorize task-scoped pushes to this repository's isolated work branch.</span></label>
+            <label className="flex items-start gap-2 text-sm"><input type="checkbox" required className="mt-1 accent-primary" checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} /><span>I understand that untracked files and files ignored by Git are deleted with this VM.</span></label>
+          </fieldset>
+          <p className="text-sm text-muted-foreground">Launch creates a separate temporary VM. It costs compute while running and does not copy files or credentials from another VM.</p>
+          <details className="rounded-md border p-3 text-xs">
+            <summary className="cursor-pointer font-medium">Technical Details</summary>
+            <p className="mt-2 break-words text-muted-foreground">Launch is generation-scoped and does not open a PR or merge work. Repository and Git commit fields are included to create the isolated work branch.</p>
+          </details>
+          {error && <>
+            <p role="alert" className="text-sm text-destructive">{error}</p>
+            <p className="text-sm text-muted-foreground">Launch wasn't confirmed. The temporary VM may not have started. Refresh status before retrying.</p>
+          </>}
+        </div>
+        <DialogFooter className="shrink-0 gap-2 border-t px-6 py-4">
           <Button type="button" variant="outline" disabled={busy} onClick={() => setOpen(false)}>Cancel launch</Button>
           <Button disabled={!canManage || !valid || busy}>
             {busy && <LoaderCircle aria-hidden="true" className="mr-2 size-4 motion-safe:animate-spin" />}

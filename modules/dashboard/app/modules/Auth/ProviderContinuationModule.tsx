@@ -6,9 +6,9 @@ import { AccountStatus } from "../../core/auth/AccountStatus";
 import { AccountFlowForm } from "./AccountFlowForm";
 
 const failureMessages = {
-  failed: "Google sign-in did not complete. Try again or use your password.",
+  failed: "Google sign-in did not finish. Sign in again or use your password.",
   forbidden: "This Google account is not admitted to this Municode instance.",
-  unavailable: "Account service is unavailable. Retry when it is available."
+  unavailable: "Account service is unavailable. Try again when it is available."
 } as const;
 
 /** Landing route for the API's fixed Google callback; it never follows provider URLs itself. */
@@ -34,7 +34,7 @@ export function ProviderContinuationModule() {
         <Card className="w-full max-w-md">
           <CardHeader>
             <CardTitle>{continuation.kind === "settings" ? "Account settings" : "Sign in"}</CardTitle>
-            <CardDescription>{status === "initializing" ? "Loading account" : "Access your Municode account."}</CardDescription>
+            <CardDescription>{status === "initializing" ? "Checking account status…" : "Continue to your account."}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <p role="alert" className="text-sm text-destructive">{message}</p>

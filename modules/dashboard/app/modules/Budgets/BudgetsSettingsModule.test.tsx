@@ -60,9 +60,12 @@ it("labels projections as estimates with provider breakdown, warnings and over-b
   const card = await screen.findByLabelText("Budget Team");
   expect(within(card).getByText("Over budget")).toBeInTheDocument();
   expect(within(card).getByText("Incomplete estimate")).toBeInTheDocument();
-  expect(within(card).getByText(/Estimated \$76\.00/)).toBeInTheDocument();
+  expect(within(card).getByText("$76.00")).toBeInTheDocument();
+  expect(within(card).getByText("$26.00 over budget")).toBeInTheDocument();
+  expect(within(card).getByText("152% used")).toBeInTheDocument();
   expect(within(card).getByText(/The estimate does not include provider-reported charges/)).toBeInTheDocument();
   expect(within(card).queryByRole("region", { name: "Team provider-reported charges" })).not.toBeInTheDocument();
+  fireEvent.click(within(card).getByRole("button", { name: "Estimate by provider" }));
   expect(within(card).getByRole("table", { name: "Team estimate by provider" })).toHaveTextContent("Droplets (digital-ocean)");
   expect(within(card).getByText(/missing pricing/)).toBeInTheDocument();
   expect(within(card).getByText("Missing prices")).toBeInTheDocument();
@@ -93,6 +96,7 @@ it("lists provider-reported charges apart from the estimate by currency and fres
     notes: ["Amounts are in each provider's billing currency. Different currencies are listed separately and never converted or summed."],
   } })]);
   render(<BudgetsSettingsModule />);
+  fireEvent.click(await screen.findByRole("button", { name: "Provider-reported charges" }));
   const section = await screen.findByRole("region", { name: "Team provider-reported charges" });
   expect(within(section).getByText(/Reported for 2026-11 so far: .*7\.25 \(1 account\) · \$12\.50 \(1 account\)/)).toBeInTheDocument();
   const rows = within(section).getAllByRole("row").slice(1);
@@ -103,7 +107,7 @@ it("lists provider-reported charges apart from the estimate by currency and fres
   expect(rows[3]).toHaveTextContent("Provider-reported charges not available: Hetzner has no billing API.");
   expect(within(section).getByText(/never converted or summed/)).toBeInTheDocument();
   // The estimate stays the projection only.
-  expect(screen.getByText(/Estimated \$76\.00/)).toBeInTheDocument();
+  expect(screen.getByText("$76.00")).toBeInTheDocument();
 });
 
 it("shows provider-reported charges as not available when no account reported any", async () => {
@@ -111,6 +115,7 @@ it("shows provider-reported charges as not available when no account reported an
     accounts: [{ providerAccountId: "do", providerName: "Droplets", providerType: "digital-ocean", status: "not_retrieved", amount: null,
       currency: null, asOf: null, attemptedAt: null, source: null, message: "Provider-reported charges not available yet." }] } })]);
   render(<BudgetsSettingsModule />);
+  fireEvent.click(await screen.findByRole("button", { name: "Provider-reported charges" }));
   const section = await screen.findByRole("region", { name: "Team provider-reported charges" });
   expect(within(section).getByText("Provider-reported charges not available for 2026-11.")).toBeInTheDocument();
   expect(within(section).getByText("Not available yet")).toBeInTheDocument();
@@ -223,6 +228,7 @@ it("rotates an existing webhook secret without resending the write-only URL and 
   fireEvent.click(within(card).getByText("Recent notifications (1)"));
   const deliveries = within(card).getByRole("table", { name: "Team recent notifications" });
   expect(deliveries).toHaveTextContent("Retrying");
+  fireEvent.click(within(deliveries).getByRole("button", { name: "Details" }));
   expect(deliveries).toHaveTextContent("HTTP 503");
 
   fireEvent.click(within(card).getByRole("button", { name: "Edit" }));
@@ -258,7 +264,8 @@ it("sends budget email to a member audience and explains when the operator has n
   fireEvent.click(within(card).getByText("Recent notifications (1)"));
   const deliveries = within(card).getByRole("table", { name: "Team recent notifications" });
   expect(within(deliveries).getByRole("cell", { name: "Email" })).toBeInTheDocument();
-  expect(deliveries).toHaveTextContent("Failed6SMTP error (451)");
+  fireEvent.click(within(deliveries).getByRole("button", { name: "Details" }));
+  expect(deliveries).toHaveTextContent("SMTP error (451)");
 
   fireEvent.click(within(card).getByRole("button", { name: "Edit" }));
   expect(screen.getByText(/Outbound email is not configured/)).toBeInTheDocument();
@@ -266,6 +273,18 @@ it("sends budget email to a member audience and explains when the operator has n
   fireEvent.click(screen.getByRole("button", { name: "Save budget" }));
   await waitFor(() => expect(updateBudget).toHaveBeenCalledWith("budget-1", expect.objectContaining({
     notifications: { inApp: true, webhook: false, email: true, emailAudience: "members" } })));
+});
+
+it("uses one retryable budget error state", async () => {
+  vi.mocked(listBudgets).mockRejectedValueOnce(new Error("Synthetic budgets failure"));
+  render(<BudgetsSettingsModule />);
+  const error = await screen.findByRole("alert");
+  expect(error).toHaveTextContent("Budgets could not be loaded");
+  expect(error).toHaveTextContent("Synthetic budgets failure");
+  expect(within(error).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  vi.mocked(listBudgets).mockResolvedValue([budget()]);
+  fireEvent.click(within(error).getByRole("button", { name: "Retry" }));
+  await screen.findByLabelText("Budget Team");
 });
 
 it("creates weekly budgets scoped to workspaces or single VMs and shows the period estimate", async () => {
@@ -281,13 +300,17 @@ it("creates weekly budgets scoped to workspaces or single VMs and shows the peri
   render(<BudgetsSettingsModule />);
   const card = await screen.findByLabelText("Budget Team");
   await waitFor(() => expect(card).toHaveTextContent("$10.00 per week · All provider accounts · workspaces API · VMs Web ephemeral VM"));
-  expect(card).toHaveTextContent("Estimated $17.27 of $10.00 for 2026-W49 (Nov 30 – Dec 6, UTC) (172.7%)");
+  expect(card).toHaveTextContent("$17.27");
+  expect(card).toHaveTextContent("$7.27 over budget");
+  expect(card).toHaveTextContent("172.7% used");
   expect(card).toHaveTextContent("($76.00/month)");
+  fireEvent.click(within(card).getByRole("button", { name: "Estimate by provider" }));
   expect(within(card).getByRole("table", { name: "Team estimate by provider" })).toHaveTextContent("Estimated / week");
 
   fireEvent.click(screen.getByRole("button", { name: "Create budget" }));
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Sprint" } });
-  fireEvent.change(screen.getByLabelText("Period"), { target: { value: "week" } });
+  fireEvent.click(screen.getByLabelText("Period"));
+  fireEvent.click(await screen.findByRole("option", { name: "Weekly" }));
   fireEvent.change(screen.getByLabelText("Amount per week"), { target: { value: "10" } });
   fireEvent.click(await screen.findByRole("checkbox", { name: "VM API primary s-2vcpu" }));
   fireEvent.click(screen.getByRole("checkbox", { name: "Workspace API" }));

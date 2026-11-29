@@ -118,11 +118,12 @@ it("shows only reported startup stages, distinguishes failure, and waits for con
   const view = render(card(vm({ kind: "primary", phase: "provisioning" })));
   expectStatus("Starting VM…");
   expect(screen.queryByRole("list", { name: "VM startup stages" })).not.toBeInTheDocument();
-  expect(screen.getByText(/T3 and previews become available/)).toBeInTheDocument();
+  expect(screen.queryByText(/T3 and previews become available/)).not.toBeInTheDocument();
   expect(screen.getAllByText(/Waiting for first activity/)).not.toHaveLength(0);
   expect(screen.queryByText(/Last activity: unavailable/i)).not.toBeInTheDocument();
 
   view.rerender(card(vm({ kind: "primary", phase: "attaching", startupStage: "preparing_storage" })));
+  fireEvent.click(screen.getByRole("button", { name: "Details" }));
   const progress = screen.getByRole("list", { name: "VM startup stages" });
   expect(within(progress).getByText("Completed:")).toBeInTheDocument();
   expect(progress.querySelector("[aria-current=step]")).toHaveTextContent("Current: Preparing storage");
@@ -131,12 +132,15 @@ it("shows only reported startup stages, distinguishes failure, and waits for con
   view.rerender(card(vm({ kind: "primary", phase: "blocked", startupStage: "setting_up", errorCode: "workspace_reconciliation_required",
     startupOperationStatus: "failed" })));
   expectStatus("VM startup failed");
+  if (screen.getByRole("button", { name: "Details" }).getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+  }
   expect(progress.querySelector("[aria-current=step]")).toHaveTextContent("Last reported: Setting up VM");
-  expect(screen.getByText(/contact your operator/)).toBeInTheDocument();
+  expect(screen.getByText(/Contact your operator/)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Start VM" })).not.toBeInTheDocument();
 
   view.rerender(card(vm({ phase: "provisioning", startupStage: "checking_readiness" })));
-  expect(screen.getByText("Checking readiness…")).toHaveAttribute("role", "status");
+  expectStatus("Starting VM…");
   expect(screen.queryByText("Preparing storage")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Connect to T3" })).not.toBeInTheDocument();
   view.rerender(card(vm()));
@@ -158,7 +162,7 @@ it("shows why a newly created VM wasn't started and retries Start once for its g
   vi.mocked(mutateWorkspaceVm).mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve(undefined as never); }));
   render(card(vm({ kind: "primary", generation: 0, desiredState: "stopped", phase: "stopped", computeReserved: false,
     errorCode: "workspace_admission_limit", errorMessage: "Organization VM concurrency limit reached." })));
-  expect(screen.getByRole("alert")).toHaveTextContent("workspace_admission_limit: Organization VM concurrency limit reached.");
+  expect(screen.getByRole("alert")).toHaveTextContent("Organization VM concurrency limit reached.");
   const retry = screen.getByRole("button", { name: "Retry start" });
   fireEvent.click(retry);
   fireEvent.click(retry);
@@ -173,7 +177,11 @@ it("retries a failed startup on the same environment by stopping the attempt and
   render(card(vm({ kind: "primary", generation: 1, phase: "blocked", startupStage: "setting_up", startupOperationStatus: "failed",
     errorCode: "workspace_reconciliation_required", errorMessage: "Provider state is unconfirmed." })));
   expectStatus("VM startup failed");
-  expect(screen.getByRole("alert")).toHaveTextContent("Provider state is unconfirmed.");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByText("workspace_reconciliation_required")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Details" }));
+  expect(screen.getByText("workspace_reconciliation_required")).toBeInTheDocument();
+  expect(screen.getByText("Provider state is unconfirmed.")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Retry start" }));
   await waitFor(() => expect(refresh).toHaveBeenCalledExactlyOnceWith(observation));
   expect(vi.mocked(mutateWorkspaceVm).mock.calls).toEqual([
@@ -181,30 +189,36 @@ it("retries a failed startup on the same environment by stopping the attempt and
   ]);
 });
 
-it("shows a start that is still being retried as reconciling and offers Retry start only after terminal failure", () => {
+it("shows a start that is still being retried as reconciling and offers Retry start only after terminal failure", async () => {
   const reconciling = vm({ kind: "primary", generation: 1, phase: "blocked", startupStage: "preparing_storage",
     startupOperationStatus: "pending", errorCode: "workspace_reconciliation_required",
     errorMessage: "Provider/runtime state is unconfirmed. Resources remain reserved and billed." });
   const view = render(card(reconciling));
-  expectStatus("Still starting: reconciling…");
-  expect(screen.getByText("Still starting…")).toBeInTheDocument();
+  expectStatus("Reconciling VM startup…");
   expect(screen.queryByText("VM startup failed")).not.toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(screen.getByText(/Resources remain reserved and billed meanwhile/)).toHaveTextContent(
-    "Last reported stage: Preparing storage.");
-  expect(screen.getByText(/Reported reason: workspace_reconciliation_required/)).toBeInTheDocument();
+  expect(screen.getAllByText(/Resources remain reserved and billed/).length).toBeGreaterThan(0);
+  expect(screen.queryByText(/workspace_reconciliation_required/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Details" }));
+  expect(screen.getByText(/workspace_reconciliation_required/)).toBeInTheDocument();
   expect(screen.getByRole("list", { name: "VM startup stages" }).querySelector("[aria-current=step]"))
     .toHaveTextContent("Current: Preparing storage");
   expect(screen.queryByRole("button", { name: "Retry start" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Start VM" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Refresh status" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
 
   view.rerender(card({ ...reconciling, startupOperationStatus: "running", revision: 2 }));
-  expectStatus("Still starting: reconciling…");
+  expectStatus("Reconciling VM startup…");
   expect(screen.queryByRole("button", { name: "Retry start" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Refresh status" })).toBeEnabled();
 
   view.rerender(card({ ...reconciling, startupOperationStatus: "failed", revision: 3 }));
   expectStatus("VM startup failed");
-  expect(screen.getByRole("alert")).toHaveTextContent("workspace_reconciliation_required");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Refresh status" })).not.toBeInTheDocument();
+  expect(screen.getByText(/workspace_reconciliation_required/)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Retry start" })).toBeEnabled();
   expect(mutateWorkspaceVm).not.toHaveBeenCalled();
 });
@@ -219,9 +233,8 @@ it("offers failed-startup retry only to managers of the primary VM", () => {
 
 it("scopes stop retries and shows the Git-save reason, reservation and recovery steps", async () => {
   render(card(vm({ phase: "awaiting_git_save", desiredState: "stopped", errorCode: "remote_unavailable", errorMessage: "Restore repository access." })));
-  expect(screen.getByText(/server is still allocated/)).toBeInTheDocument();
-  expect(screen.getByText(/Reported reason: Restore repository access/)).toBeInTheDocument();
   expect(screen.getByText(/Restore repository access and authentication/)).toBeInTheDocument();
+  expect(screen.queryByText("remote_unavailable")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Connect to T3" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Retry stop" }));
   await waitFor(() => expect(mutateWorkspaceVm).toHaveBeenCalledWith("workspace", "task-vm", "org", "stop", { generation: 3 }));
@@ -650,9 +663,9 @@ it("shows prominent Git recovery with retry stop and discard, and full Git metad
   expect(screen.getAllByText("Git save blocked").length).toBeGreaterThan(0);
   const recovery = screen.getByRole("region", { name: "Git save recovery for VM task-vm" });
   expect(recovery).toHaveClass("bg-warning-surface");
-  expect(recovery).toHaveTextContent("Remote unavailable.");
-  expect(recovery).toHaveTextContent("server is still allocated");
-  expect(within(recovery).getByRole("button", { name: "Discard local data…" })).toBeEnabled();
+  expect(recovery).toHaveTextContent("Git work could not be saved");
+  expect(recovery).toHaveTextContent(/Ignored or unpushed files/i);
+  expect(within(recovery).getByRole("button", { name: "Retry stop" })).toBeEnabled();
   const menu = openMenu();
   expect(within(menu).queryByRole("menuitem", { name: "Retry stop" })).not.toBeInTheDocument();
   expect(within(menu).queryByRole("menuitem", { name: "Discard local data…" })).not.toBeInTheDocument();

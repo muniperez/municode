@@ -11,6 +11,7 @@ type RequestOptions = {
 
 let csrfToken: string | null = null;
 const authListeners = new Set<(status: 401 | 503) => void>();
+const maintenanceListeners = new Set<() => void>();
 
 export function setCsrfToken(token: string | null) {
   csrfToken = token;
@@ -19,6 +20,11 @@ export function setCsrfToken(token: string | null) {
 export function subscribeAuthFailures(listener: (status: 401 | 503) => void) {
   authListeners.add(listener);
   return () => { authListeners.delete(listener); };
+}
+
+export function subscribeMaintenanceFailures(listener: () => void) {
+  maintenanceListeners.add(listener);
+  return () => { maintenanceListeners.delete(listener); };
 }
 
 export function apiUrl(path: string) {
@@ -38,16 +44,16 @@ export function apiUrl(path: string) {
 export function accountErrorMessage(error: unknown) {
   if (error instanceof ApiError) {
     switch (error.code) {
-      case "auth_flow_expired": return "This form expired. Restart to try again.";
+      case "auth_flow_expired": return "This form expired. Start again.";
       case "auth_flow_invalid": return "Check your details and try again.";
       case "auth_password_rejected": return "The password was rejected. Choose a different password and try again.";
       case "session_refresh_required": return "Confirm it's you before updating account settings.";
-      case "unauthenticated": return "Sign in was rejected or your session expired.";
-      case "csrf_invalid": return "This form is no longer valid. Restart to try again.";
+      case "unauthenticated": return "Sign in again to continue.";
+      case "csrf_invalid": return "This form expired. Start again.";
       case "forbidden": return "You do not have permission to perform this action.";
     }
   }
-  return "Account service is unavailable. Retry when it is available.";
+  return "Account service is unavailable. Try again when it is available.";
 }
 
 async function request(path: string, options: RequestOptions): Promise<Response> {
@@ -83,6 +89,9 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
 function requestError(status: number, payload: unknown, options: RequestOptions) {
   const error = normalizeError(status, payload);
+  if (status === 503 && error.code === "workspace_maintenance") {
+    maintenanceListeners.forEach(listener => listener());
+  }
   if (options.notifyAuth !== false && (status === 401 || status === 503 && error.code === "auth_unavailable")) {
     if (status === 401) setCsrfToken(null);
     authListeners.forEach(listener => listener(status));

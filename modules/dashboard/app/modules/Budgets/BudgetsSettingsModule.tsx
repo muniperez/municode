@@ -5,6 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Disclosure } from "@/core/components/Disclosure";
 import { EmptyState } from "@/core/components/EmptyState";
@@ -29,8 +30,6 @@ export function budgetStatus(budget: Budget) {
 
 const periodLabels = { month: "Monthly", week: "Weekly", quarter: "Quarterly" } as const;
 const periodNouns = { month: "month", week: "week", quarter: "quarter" } as const;
-const selectClass = "h-10 w-full rounded-md border border-input bg-background px-3 text-sm";
-
 /** For example "2026-W49 (Nov 30 – Dec 6, UTC)"; the end is exclusive. */
 export function periodLabel(projection: BudgetProjection) {
   const day = (value: Date) => value.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
@@ -109,7 +108,10 @@ export function BudgetsSettingsModule() {
       All amounts are estimates from the operator's price catalog or recorded rates, not provider invoices.
     </p>
     {!canManage && <p className="text-sm text-muted-foreground">You can view budgets. Owners and admins can change them.</p>}
-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    {error && <EmptyState role="alert" title="Budgets could not be loaded"
+      action={<Button variant="outline" onClick={() => void load()}>Retry</Button>}>
+      {error}
+    </EmptyState>}
     {canManage && editing !== null && organizationId && <BudgetForm organizationId={organizationId}
       budget={editing === "new" ? null : editing} providers={providers} workspaces={workspaces}
       onCancel={() => setEditing(null)} onSaved={async saved => {
@@ -126,7 +128,7 @@ export function BudgetsSettingsModule() {
         <Button size="sm" variant="outline" onClick={() => setRevealed(null)}>Done</Button>
       </CardContent>
     </Card>}
-    {budgets === null && !error && <p className="text-sm text-muted-foreground">Loading budgets…</p>}
+    {budgets === null && !error && <EmptyState role="status" title="Loading budgets">Fetching budget estimates and settings…</EmptyState>}
     {budgets?.length === 0 && <EmptyState title="No budgets yet">
       {canManage ? "Create a monthly, weekly or quarterly budget to compare estimated spend with your thresholds." : "No budgets have been set for this organization."}
     </EmptyState>}
@@ -145,6 +147,10 @@ function BudgetCard({ budget, canManage, providers, workspaces, onEdit, onDelete
   const money = (value: number) => formatPrice(value, budget.currency) ?? `${value} ${budget.currency}`;
   const scope = scopeLabel(budget, providers, workspaces);
   const monthly = budget.period === "month";
+  const remaining = budget.amount - projection.projectedAmount;
+  const remainingLabel = remaining >= 0
+    ? `${money(remaining)} remaining`
+    : `${money(Math.abs(remaining))} over budget`;
   async function remove() {
     try { await deleteBudget(budget.id); await onDeleted(); }
     catch (cause) { onError(cause instanceof Error ? cause.message : "Budget could not be deleted."); }
@@ -170,8 +176,15 @@ function BudgetCard({ budget, canManage, providers, workspaces, onEdit, onDelete
       </div>}
     </CardHeader>
     <CardContent className="space-y-3 text-sm">
+      <div className="grid gap-2 rounded-md border border-border p-3 sm:grid-cols-3">
+        <div><p className="text-xs text-muted-foreground">Estimated</p><p className="text-lg font-semibold">{money(projection.projectedAmount)}</p></div>
+        <div><p className="text-xs text-muted-foreground">Remaining</p><p className={`text-lg font-semibold ${remaining < 0 ? "text-destructive" : ""}`}>{remainingLabel}</p></div>
+        <div><p className="text-xs text-muted-foreground">{money(budget.amount)} per {periodNouns[budget.period]}</p>
+          <p className="text-lg font-semibold">{projection.percentOfBudget}% used</p></div>
+      </div>
       <div>
-        <p><span className="font-medium">Estimated {money(projection.projectedAmount)}</span> of {money(budget.amount)} for {periodLabel(projection)} ({projection.percentOfBudget}%)</p>
+        <p className="text-muted-foreground">{periodLabel(projection)}
+        </p>
         <p className="text-muted-foreground">Estimated current run rate {money(projection.projectedHourly)}/hour
           {monthly ? "" : ` (${money(projection.projectedMonthly)}/month)`}. The estimate does not include provider-reported charges.</p>
         <div className="mt-2 h-2 overflow-hidden rounded bg-muted" role="progressbar" aria-label={`${budget.name} estimated spend`}
@@ -182,7 +195,8 @@ function BudgetCard({ budget, canManage, providers, workspaces, onEdit, onDelete
       {projection.warnings.length > 0 && <ul className="list-disc space-y-1 pl-5 text-amber-700 dark:text-amber-400">
         {projection.warnings.map(warning => <li key={warning}>{warning}</li>)}
       </ul>}
-      {projection.providers.length > 0 && <Table aria-label={`${budget.name} estimate by provider`}>
+      {projection.providers.length > 0 && <Disclosure label="Estimate by provider">
+        <Table aria-label={`${budget.name} estimate by provider`}>
         <TableHeader><TableRow><TableHead>Provider account</TableHead><TableHead>Compute / month</TableHead>
           <TableHead>Storage / month</TableHead><TableHead>Estimated / month</TableHead>
           {!monthly && <TableHead>Estimated / {periodNouns[budget.period]}</TableHead>}</TableRow></TableHeader>
@@ -193,7 +207,8 @@ function BudgetCard({ budget, canManage, providers, workspaces, onEdit, onDelete
           <TableCell>{money(provider.projectedMonthly)}</TableCell>
           {!monthly && <TableCell>{money(provider.projectedAmount)}</TableCell>}
         </TableRow>)}</TableBody>
-      </Table>}
+        </Table>
+      </Disclosure>}
       {projection.providers.some(provider => provider.assumptions.length > 0) && <Disclosure label="Pricing assumptions by provider">
         <div className="space-y-2">{projection.providers.filter(provider => provider.assumptions.length > 0).map(provider =>
           <section key={provider.providerAccountId} aria-label={`${provider.providerName} pricing assumptions`}>
@@ -223,13 +238,17 @@ function BudgetCard({ budget, canManage, providers, workspaces, onEdit, onDelete
       {budget.deliveries.length > 0 && <Disclosure label={`Recent notifications (${budget.deliveries.length})`}>
         <Table aria-label={`${budget.name} recent notifications`}>
           <TableHeader><TableRow><TableHead>Channel</TableHead><TableHead>Threshold</TableHead>
-            <TableHead>Status</TableHead><TableHead>Attempts</TableHead><TableHead>Details</TableHead></TableRow></TableHeader>
+            <TableHead>Status</TableHead><TableHead>Attempts</TableHead><TableHead>Delivery details</TableHead></TableRow></TableHeader>
           <TableBody>{budget.deliveries.map(item => <TableRow key={item.id}>
             <TableCell>{channelLabel[item.channel]}</TableCell>
             <TableCell>{item.threshold}% · {item.period}</TableCell>
             <TableCell>{deliveryStatus[item.status]}</TableCell>
             <TableCell>{item.attempts}</TableCell>
-            <TableCell>{item.lastError ?? ""}{item.nextAttemptAt ? `${item.lastError ? " · " : ""}next try ${new Date(item.nextAttemptAt).toLocaleString()}` : ""}</TableCell>
+            <TableCell><Disclosure label="Details" className="w-32" contentClassName="px-0">
+              {item.lastError && <p>{item.lastError}</p>}
+              {item.nextAttemptAt && <p>Next try {new Date(item.nextAttemptAt).toLocaleString()}</p>}
+              {!item.lastError && !item.nextAttemptAt && <p>No additional details</p>}
+            </Disclosure></TableCell>
           </TableRow>)}</TableBody>
         </Table>
       </Disclosure>}
@@ -313,9 +332,13 @@ function BudgetForm({ organizationId, budget, providers, workspaces, onCancel, o
           <Input id="budget-name" value={name} maxLength={128} required onChange={event => setName(event.target.value)} /></div>
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="grid gap-2"><Label htmlFor="budget-period">Period</Label>
-            <select id="budget-period" className={selectClass} value={period} onChange={event => setPeriod(event.target.value as BudgetPeriod)}>
-              {(Object.keys(periodLabels) as BudgetPeriod[]).map(value => <option key={value} value={value}>{periodLabels[value]}</option>)}
-            </select>
+            <Select value={period} onValueChange={value => setPeriod(value as BudgetPeriod)}>
+              <SelectTrigger id="budget-period"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {(Object.keys(periodLabels) as BudgetPeriod[]).map(value =>
+                  <SelectItem key={value} value={value}>{periodLabels[value]}</SelectItem>)}
+              </SelectContent>
+            </Select>
             <p className="text-xs text-muted-foreground">UTC calendar months, ISO weeks (Monday to Sunday) or calendar quarters.</p></div>
           <div className="grid gap-2"><Label htmlFor="budget-amount">Amount per {periodNouns[period]}</Label>
             <Input id="budget-amount" type="number" min="0.01" step="0.01" required value={amount} onChange={event => setAmount(event.target.value)} /></div>

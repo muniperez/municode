@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { Disclosure } from "@/core/components/Disclosure";
 import { PageScaffold } from "@/core/components/PageScaffold";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 type Connection = {
   organizationId: string; status: string; connectionId?: string; ownerLogin?: string; ownerType?: string;
@@ -26,9 +27,23 @@ function githubDestination(value: string) {
   return url.href;
 }
 
-export function GitHubSettingsModule({ notice, requestedOrganizationId }: { notice?: ReactNode; requestedOrganizationId?: string } = {}) {
+export function GitHubSettingsModule({
+  notice,
+  requestedOrganizationId,
+  embedded = false,
+  onboarding = false,
+  onSkip,
+  onContinue,
+}: {
+  notice?: ReactNode;
+  requestedOrganizationId?: string;
+  embedded?: boolean;
+  onboarding?: boolean;
+  onSkip?: () => void;
+  onContinue?: () => void;
+} = {}) {
   const { selectedOrganization, selectOrganization } = useAuth();
-  const [connection, setConnection] = useState<Connection | null>(null);
+  const [storedConnection, setConnection] = useState<Connection | null>(null);
   const [repositories, setRepositories] = useState<Repository[] | null>(null);
   const [owner, setOwner] = useState("");
   const [ownerType, setOwnerType] = useState("User");
@@ -40,6 +55,8 @@ export function GitHubSettingsModule({ notice, requestedOrganizationId }: { noti
   const activeOrganization = useRef(organizationId);
   activeOrganization.current = organizationId;
   const requestedOrg = requestedOrganizationId ?? new URLSearchParams(window.location.search).get("organizationId");
+  const connection = storedConnection?.organizationId === organizationId &&
+    (!requestedOrg || requestedOrg === organizationId) ? storedConnection : null;
   const admin = ["owner", "admin"].includes(selectedOrganization?.role.toLowerCase() ?? "");
 
   async function refresh() {
@@ -95,7 +112,7 @@ export function GitHubSettingsModule({ notice, requestedOrganizationId }: { noti
   }
   async function begin() {
     const result = await apiRequest<Manifest>("/api/github-apps/setup", {
-      method: "POST", body: { organizationId, ownerLogin: owner, ownerType },
+      method: "POST", body: { organizationId, ownerLogin: owner, ownerType, onboarding },
     });
     const form = document.createElement("form");
     form.method = "POST"; form.action = githubDestination(result.postUrl);
@@ -108,7 +125,7 @@ export function GitHubSettingsModule({ notice, requestedOrganizationId }: { noti
     setRepositories(null); await refresh();
   }
 
-  return <PageScaffold breadcrumbs={[{ label: "Settings" }, { label: "GitHub" }]} title="GitHub">
+  const content = <>
     {notice}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!connection && !error && <p role="status">Loading GitHub connection...</p>}
@@ -150,9 +167,15 @@ export function GitHubSettingsModule({ notice, requestedOrganizationId }: { noti
       <label htmlFor="github-owner">GitHub owner login</label>
       <Input id="github-owner" value={owner} onChange={event => setOwner(event.target.value)} required maxLength={39} />
       <label htmlFor="github-owner-type">App owner type</label>
-      <select id="github-owner-type" value={ownerType} onChange={event => setOwnerType(event.target.value)}>
-        <option value="User">Personal account</option><option value="Organization">Organization</option>
-      </select>
+      <Select value={ownerType} onValueChange={setOwnerType}>
+        <SelectTrigger id="github-owner-type" aria-label="App owner type">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="User">Personal account</SelectItem>
+          <SelectItem value="Organization">Organization</SelectItem>
+        </SelectContent>
+      </Select>
       <Button disabled={busy || Boolean(requestedOrg && requestedOrg !== organizationId)} type="submit">Set up GitHub</Button>
       <Disclosure label="Setup details" contentClassName="space-y-2 text-xs text-muted-foreground">
         <p>Create an App, then install it and choose which repositories Municode can access.</p>
@@ -192,7 +215,14 @@ export function GitHubSettingsModule({ notice, requestedOrganizationId }: { noti
     </div>}
     <p>This connects the control plane only. Workspace Git credentials and Codex/Claude authentication are separate;
       this does not enable automatic workspace clone, push or pull-request authentication.</p>
-  </PageScaffold>;
+    {onboarding && <div className="flex flex-wrap gap-3">
+      {connection?.status === "connected" && onContinue &&
+        <Button onClick={onContinue}>Continue to workspaces</Button>}
+      {onSkip && <Button variant="outline" onClick={onSkip}>Skip for now</Button>}
+    </div>}
+  </>;
+  return embedded ? <div className="space-y-4">{content}</div> :
+    <PageScaffold breadcrumbs={[{ label: "Settings" }, { label: "GitHub" }]} title="GitHub">{content}</PageScaffold>;
 }
 
 const callback = typeof window !== "undefined" && /^\/settings\/github\/(callback|installed)$/.test(window.location.pathname)
@@ -206,31 +236,59 @@ export function GitHubCallbackModule() {
   const [error, setError] = useState("");
   const [missingContext, setMissingContext] = useState(false);
   const [connectionOrganizationId, setConnectionOrganizationId] = useState<string>();
+  const [lookupFailed, setLookupFailed] = useState(false);
   useEffect(() => {
     if (status !== "authenticated" || started.current) return;
     started.current = true;
     const parameters = callback?.parameters;
     const connectionId = parameters?.get("connectionId");
     const state = parameters?.get("state");
-    if (!parameters || !connectionId || !state) {
-      // GitHub's installation-update redirect has no setup state; find which organization owns the connection.
-      const organizations = profile?.organizations ?? [];
-      if (!connectionId || organizations.length < 2) { setMissingContext(true); return; }
-      void Promise.all(organizations.map(organization =>
-        apiRequest<Connection>(`/api/github-apps?organizationId=${encodeURIComponent(organization.id)}`).catch(() => null)))
-        .then(values => setConnectionOrganizationId(values.find(value => value?.connectionId === connectionId)?.organizationId))
-        .finally(() => setMissingContext(true));
-      return;
+    const onboarding = parameters?.get("continuation") === "onboarding";
+    const organizations = profile?.organizations ?? [];
+    async function findConnection() {
+      if (!connectionId) return;
+      const candidates = onboarding
+        ? organizations.filter(organization => ["owner", "admin"].includes(organization.role.toLowerCase()))
+        : organizations;
+      const values = await Promise.allSettled(candidates.map(organization =>
+        apiRequest<Connection>(`/api/github-apps?organizationId=${encodeURIComponent(organization.id)}`)
+          .then(value => value.organizationId === organization.id && value.connectionId === connectionId ? organization.id : undefined)));
+      const match = values.find(value => value.status === "fulfilled" && value.value !== undefined);
+      if (match?.status === "fulfilled") setConnectionOrganizationId(match.value);
+      if (values.some(value => value.status === "rejected")) setLookupFailed(true);
     }
     const installation = callback?.path.endsWith("/installed");
-    void apiRequest<Connection>(installation ? "/api/github-apps/installation" : "/api/github-apps/complete", {
-      method: "POST", body: installation
-        ? { connectionId, state, installationId: Number(parameters.get("installation_id")) }
-        : { connectionId, state, code: parameters.get("code") },
-    }).then(setResult).catch(reason => setError(message(reason)));
-  }, [status]);
-  const verifiedOrganizationId = result?.organizationId ?? connectionOrganizationId;
-  const settingsUrl = `/workspaces?${new URLSearchParams({ settings: "github", ...(verifiedOrganizationId ? { organizationId: verifiedOrganizationId } : {}) })}`;
+    const callbackValue = installation ? parameters?.get("installation_id") : parameters?.get("code");
+    if (!parameters || !connectionId || !state || !callbackValue) {
+      // GitHub's installation-update redirect has no setup state; find which organization owns the connection.
+      if (!connectionId || (!onboarding && organizations.length < 2)) { setMissingContext(true); return; }
+      void findConnection().finally(() => setMissingContext(true));
+      return;
+    }
+    void (async () => {
+      try {
+        const value = await apiRequest<Connection>(installation ? "/api/github-apps/installation" : "/api/github-apps/complete", {
+          method: "POST", body: installation
+            ? { connectionId, state, installationId: Number(callbackValue) }
+            : { connectionId, state, code: callbackValue },
+        });
+        setResult(value);
+      } catch (reason) {
+        if (onboarding) await findConnection();
+        setError(message(reason));
+      }
+    })();
+  }, [status, profile]);
+  const onboardingContinuation = callback?.parameters.get("continuation") === "onboarding";
+  const candidateOrganizationId = result?.organizationId ?? connectionOrganizationId;
+  const verifiedOrganizationId = onboardingContinuation
+    ? profile?.organizations.find(organization => organization.id === candidateOrganizationId &&
+      ["owner", "admin"].includes(organization.role.toLowerCase()))?.id
+    : candidateOrganizationId;
+  const canResumeOnboarding = onboardingContinuation && Boolean(verifiedOrganizationId);
+  const settingsUrl = canResumeOnboarding
+    ? `/onboarding?${new URLSearchParams({ github: "callback", organizationId: verifiedOrganizationId! })}`
+    : `/workspaces?${new URLSearchParams({ settings: "github", ...(verifiedOrganizationId ? { organizationId: verifiedOrganizationId } : {}) })}`;
   const installationUpdated = missingContext && callback?.parameters.get("setup_action") === "update";
   const title = error ? "GitHub callback could not be verified"
     : installationUpdated ? "GitHub installation updated"
@@ -257,9 +315,14 @@ export function GitHubCallbackModule() {
             result?.status === "app_created" ?
               <p>Step 1 of 2 is complete. Next, install the App and choose <strong>Only select repositories</strong> to grant access.</p> :
               <p>The callback was processed. Check the current connection and repository access below.</p>}
-      <Button asChild><Link to={settingsUrl}>{result?.status === "connected" || installationUpdated ? "View or manage connection" : "Open GitHub settings"}</Link></Button>
+      {lookupFailed && <p role="status">Some organization connections could not be checked. Open GitHub settings to recover.</p>}
+      {onboardingContinuation && !verifiedOrganizationId && <p>The organization could not be verified. Open GitHub settings to recover.</p>}
+      <Button asChild><Link to={settingsUrl}>{canResumeOnboarding ? "Continue onboarding" :
+        result?.status === "connected" || installationUpdated ? "View or manage connection" : "Open GitHub settings"}</Link></Button>
     </CardContent>
   </Card>;
+  if (status === "authenticated" && (result || error || missingContext) && onboardingContinuation && !verifiedOrganizationId)
+    return <PageScaffold breadcrumbs={[{ label: "Settings" }, { label: "GitHub" }]} title="GitHub connection">{notice}</PageScaffold>;
   if (status === "authenticated" && (result || error || missingContext))
     return <GitHubSettingsModule requestedOrganizationId={verifiedOrganizationId} notice={notice} />;
   return <PageScaffold breadcrumbs={[{ label: "Settings" }, { label: "GitHub" }]} title="GitHub connection">

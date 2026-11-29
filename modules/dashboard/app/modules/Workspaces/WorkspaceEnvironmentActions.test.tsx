@@ -83,10 +83,9 @@ it("enumerates all stop-all impacts, cancels without mutation and confirms only 
   let dialog = await openStopAll();
   const affected = within(dialog).getAllByRole("listitem");
   expect(affected).toHaveLength(3);
-  expect(affected[0]).toHaveTextContent(/sibling-one · Running · Git save: pending.*sibling-one · generation 3/);
-  expect(affected[1]).toHaveTextContent(/Primary VM · Running .*primary · generation 3/);
-  expect(affected[2]).toHaveTextContent(/Stopped .*sibling-two · generation 3/);
-  expect(dialog).toHaveTextContent(/a VM that can't stop keeps its server and may keep charging/);
+  expect(affected[0]).toHaveTextContent("sibling-one · Running");
+  expect(affected[1]).toHaveTextContent("Primary VM · Running");
+  expect(affected[2]).toHaveTextContent("sibling-two · Stopped");
   expect(workspaceOperation).not.toHaveBeenCalled();
   fireEvent.click(within(dialog).getByRole("button", { name: "Cancel stop all" }));
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

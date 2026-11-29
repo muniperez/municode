@@ -18,6 +18,16 @@ const auth = vi.hoisted(() => ({
   role: "owner",
 }));
 
+async function chooseSelect(
+  container: ReturnType<typeof within>,
+  label: string,
+  optionName: string,
+) {
+  fireEvent.click(container.getByLabelText(label));
+  const option = await screen.findByRole("option", { name: optionName });
+  fireEvent.click(option);
+}
+
 vi.mock("../../core/auth/AuthProvider", () => ({
   useAuth: () => ({
     selectedOrganization: auth.organizationId
@@ -332,7 +342,7 @@ it("UX06: guides connecting an account when no enabled accounts exist and resume
       name: "Add plan",
     }),
   ).toBeInTheDocument();
-  expect(screen.getByLabelText("Provider account")).toHaveValue("account-h1");
+  expect(screen.getByLabelText("Provider account")).toHaveTextContent("Hetzner primary");
 });
 
 it("UX06: warns when a newly added plan is hidden by active filters and offers Clear filters", async () => {
@@ -364,9 +374,7 @@ it("UX06: warns when a newly added plan is hidden by active filters and offers C
   fireEvent.change(within(dialog).getByLabelText("Name"), {
     target: { value: "vultr-hidden-plan" },
   });
-  fireEvent.change(within(dialog).getByLabelText("Provider account"), {
-    target: { value: "account-v1" },
-  });
+  await chooseSelect(within(dialog), "Provider account", "Vultr primary (Vultr)");
   fireEvent.change(within(dialog).getByLabelText("Location"), {
     target: { value: "ewr" },
   });
@@ -463,9 +471,7 @@ it("UX06/UX07: duplicates a plan with a fresh UUID and clears incompatible place
   expect(within(dialog).getByLabelText("Server type")).toHaveValue("cx23");
 
   // Switch account to Vultr primary: clears region/sku and resets image default
-  fireEvent.change(within(dialog).getByLabelText("Provider account"), {
-    target: { value: "account-v1" },
-  });
+  await chooseSelect(within(dialog), "Provider account", "Vultr primary (Vultr)");
   expect(within(dialog).getByLabelText("Location")).toHaveValue("");
   expect(within(dialog).getByLabelText("Server type")).toHaveValue("");
 
@@ -700,7 +706,7 @@ it("does not publish an old organization's hidden-plan notice when creation refr
   fireEvent.click(screen.getByRole("button", { name: "Add plan" }));
   const dialog = await screen.findByRole("dialog");
   fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "vultr-created" } });
-  fireEvent.change(within(dialog).getByLabelText("Provider account"), { target: { value: "account-v1" } });
+  await chooseSelect(within(dialog), "Provider account", "Vultr primary (Vultr)");
   fireEvent.change(within(dialog).getByLabelText("Location"), { target: { value: "ewr" } });
   fireEvent.change(within(dialog).getByLabelText("Server type"), { target: { value: "vc2-1c-1gb" } });
   vi.mocked(api.createPlan).mockResolvedValue({ ...planVultr, id: "created", name: "vultr-created" });

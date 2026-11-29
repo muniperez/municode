@@ -10,8 +10,7 @@ import { ApiError } from "../../models/controlPlane";
 const draftFields = [
   ["email", "Email", "email", 254],
   ["displayName", "Display name", "text", 200],
-  ["organizationName", "Workspace name", "text", 200],
-  ["organizationSlug", "Workspace slug", "text", 63]
+  ["organizationName", "Workspace name", "text", 200]
 ] as const;
 
 function linkedSetupToken(hash: string) {
@@ -19,13 +18,22 @@ function linkedSetupToken(hash: string) {
   return value && value.length <= 1024 ? value : null;
 }
 
+function diagnosticMessage(error: unknown, secrets: readonly string[] = []) {
+  let message = error instanceof Error ? error.message : "No additional details are available.";
+  for (const secret of secrets) {
+    if (secret) message = message.replaceAll(secret, "[redacted]");
+  }
+  return message;
+}
+
 export function SetupModule() {
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [phase, setPhase] = useState<"initializing" | "loaded" | "unavailable">("initializing");
-  const [draft, setDraft] = useState({ email: "", displayName: "", organizationName: "", organizationSlug: "" });
+  const [draft, setDraft] = useState({ email: "", displayName: "", organizationName: "" });
   const [setupToken, setSetupToken] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [diagnostic, setDiagnostic] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const linkedToken = useRef<string | null>(null);
@@ -36,6 +44,7 @@ export function SetupModule() {
   async function load(signal?: AbortSignal) {
     setPhase("initializing");
     setError(null);
+    setDiagnostic(null);
     setSetupToken("");
     setPassword("");
     try {
@@ -45,8 +54,11 @@ export function SetupModule() {
       setPhase("loaded");
       if (linkedToken.current && (next.state === "required" || next.state === "in_progress")) setSetupToken(linkedToken.current);
       linkedToken.current = null;
-    } catch {
-      if (!signal?.aborted) setPhase("unavailable");
+    } catch (failure) {
+      if (!signal?.aborted) {
+        setDiagnostic(diagnosticMessage(failure));
+        setPhase("unavailable");
+      }
     }
   }
 
@@ -67,18 +79,22 @@ export function SetupModule() {
     submitting.current = true;
     setBusy(true);
     setError(null);
-    const request = { ...draft, setupToken, password };
+    setDiagnostic(null);
+    const request = { ...draft, organizationSlug: "", setupToken, password };
     setSetupToken("");
     setPassword("");
     try {
       await completeSetup(request);
       setStatus({ state: "ready" });
     } catch (failure) {
-      setError(setupErrorMessage(failure));
       if (failure instanceof ApiError && failure.code === "setup_already_completed") {
         setStatus({ state: "ready" });
-      } else if (!(failure instanceof ApiError) || failure.status === 503) {
-        setPhase("unavailable");
+      } else {
+        setError(setupErrorMessage(failure));
+        setDiagnostic(diagnosticMessage(failure, [request.setupToken, request.password]));
+        if (!(failure instanceof ApiError) || failure.status === 503) {
+          setPhase("unavailable");
+        }
       }
     } finally {
       submitting.current = false;
@@ -91,27 +107,40 @@ export function SetupModule() {
     navigate("/sign-in", { state: { from: "/getting-started" } });
   }
 
+  const tokenExpired = status?.expiresAt != null && Date.parse(status.expiresAt) <= Date.now();
+
   return (
     <main className="mx-auto flex min-h-screen max-w-lg flex-col justify-center gap-4 px-6 py-10">
       <h1 className="text-2xl font-semibold">First operator setup</h1>
-      {phase === "initializing" ? <p role="status">Checking installation setup…</p> : null}
+      {phase === "initializing" ? <p role="status">Checking setup status…</p> : null}
       {phase === "unavailable" ? <>
-        <p role="status">Setup is temporarily unavailable. This does not mean a new installation is required.</p>
-        <Button onClick={() => void load()}>Check status</Button>
+        <p role="status">Setup status is unavailable.</p>
+        <Button onClick={() => void load()}>Retry status</Button>
       </> : null}
       {error ? <p role="alert">{error}</p> : null}
+      {diagnostic && (error || phase === "unavailable") ? (
+        <details className="text-sm">
+          <summary className="cursor-pointer">Technical details</summary>
+          <p className="mt-2 break-words">{diagnostic}</p>
+        </details>
+      ) : null}
       {phase === "loaded" && status?.state === "blocked" ? <>
-        <p role="status">Setup is blocked. Contact the host administrator to reconcile existing state. Do not delete installation data or create a replacement operator.</p>
+        <p role="status">Setup is blocked. Contact the host administrator.</p>
         <Button onClick={() => void load()}>Check status</Button>
+        <details className="text-sm">
+          <summary className="cursor-pointer">Setup details</summary>
+          <p className="mt-2">The host administrator must reconcile existing installation state. Do not delete installation data or create a replacement operator.</p>
+        </details>
       </> : null}
       {phase === "loaded" && status?.state === "ready" ? <>
-        <p role="status">Setup is complete. Sign in to create your first workspace.</p>
+        <p role="status">Setup is complete.</p>
         <Button onClick={() => void signIn()}>Continue to sign in</Button>
       </> : null}
       {phase === "loaded" && (status?.state === "required" || status?.state === "in_progress") ? <>
-        <p>Open the HTTPS setup link printed by seed, or paste the one-time token from protected host output. The link carries the token only in the URL fragment, which browsers do not send to the server; this screen removes it from the address bar as soon as it is read. Setup creates one operator and workspace, not a VPS.</p>
-        {status.state === "in_progress" ? <p role="status">Setup is in progress. Retry only the original operator details to reconcile the original operation; do not start a new installation.</p> : null}
-        {status.expiresAt ? <p>Token expiry: <time dateTime={status.expiresAt}>{new Date(status.expiresAt).toLocaleString()}</time>. Expired tokens must be rotated on the host.</p> : <p>The host administrator must prepare setup before this form can be completed.</p>}
+        <p role="status">
+          {status.state === "in_progress" ? "Setup is in progress." : "First operator setup is required."}
+          {tokenExpired ? " The setup token has expired. Ask the host administrator for a replacement." : ""}
+        </p>
         <form className="space-y-4" onSubmit={(event) => void submit(event)} autoComplete="off">
           <div>
             <Label htmlFor="setup-token">Setup token</Label>
@@ -121,7 +150,6 @@ export function SetupModule() {
           {draftFields.map(([key, label, type, maxLength]) => <div key={key}>
             <Label htmlFor={`setup-${key}`}>{label}</Label>
             <Input id={`setup-${key}`} type={type} maxLength={maxLength} required disabled={busy}
-              pattern={key === "organizationSlug" ? "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" : undefined}
               value={draft[key]} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value }))} />
           </div>)}
           <div>
@@ -129,11 +157,18 @@ export function SetupModule() {
             <Input id="setup-password" type="password" autoComplete="new-password" minLength={8} maxLength={1024} required
               disabled={busy} value={password} onChange={(event) => setPassword(event.target.value)} />
           </div>
-          <p>Token and password are cleared after every submission or status check and are never saved in browser storage. Other draft fields remain only while this screen is open. Retrying status never resubmits setup.</p>
-          <Button type="submit" disabled={busy}>{busy ? "Completing setup…" : "Complete setup"}</Button>
-          <Button type="button" variant="outline" disabled={busy} onClick={() => void load()}>Check status</Button>
+          <Button type="submit" disabled={busy}>{busy ? "Submitting…" : status.state === "in_progress" ? "Retry setup" : "Complete setup"}</Button>
         </form>
-        <p>Token rotation and password recovery require host access using the shared bootstrap command; they are not public registration or recovery endpoints.</p>
+        <details className="text-sm">
+          <summary className="cursor-pointer">Setup details</summary>
+          <div className="mt-2 space-y-2">
+            <p>Use the one-time token from protected host output or the HTTPS setup link. A link token is kept in the URL fragment and removed from the address bar when read.</p>
+            <p>Tokens and passwords are cleared after submission or status checks and are never saved in browser storage. Draft fields stay only while this page is open.</p>
+            <p>If setup is in progress, retry only the original operator details. Checking status never resubmits setup. Token preparation or rotation requires the host administrator; setup is not public registration.</p>
+            {!status.expiresAt ? <p>The host administrator may need to prepare a setup token before this form can be completed.</p> : null}
+            <Button type="button" variant="outline" disabled={busy} onClick={() => void load()}>Check status</Button>
+          </div>
+        </details>
       </> : null}
     </main>
   );

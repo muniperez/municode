@@ -115,6 +115,43 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task MaintenanceReadContractRequiresWorkspaceReadAndExposesOnlyEnabledState()
+    {
+        await using var scope = factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<WorkspaceDbContext>();
+        var tokens = scope.ServiceProvider.GetRequiredService<IApiKeyTokenService>();
+        var readToken = AddKey(db, tokens, "org", [ApiKeyScopes.WorkspacesRead]);
+        var noReadToken = AddKey(db, tokens, "org", [ApiKeyScopes.PlansRead]);
+        await db.SaveChangesAsync();
+
+        using var readClient = Client(readToken);
+        using var disabled = await readClient.GetAsync($"{Root}/maintenance?organizationId=org");
+        Assert.Equal(HttpStatusCode.OK, disabled.StatusCode);
+        using var disabledJson = JsonDocument.Parse(await disabled.Content.ReadAsStringAsync());
+        Assert.False(disabledJson.RootElement.GetProperty("enabled").GetBoolean());
+        Assert.Equal(1, disabledJson.RootElement.EnumerateObject().Count());
+
+        Assert.Equal(new WorkspaceMaintenanceStatus(true, 0), await RunMaintenance("enter"));
+        using var enabled = await readClient.GetAsync($"{Root}/maintenance?organizationId=org");
+        Assert.Equal(HttpStatusCode.OK, enabled.StatusCode);
+        using var enabledJson = JsonDocument.Parse(await enabled.Content.ReadAsStringAsync());
+        Assert.True(enabledJson.RootElement.GetProperty("enabled").GetBoolean());
+        Assert.False(enabledJson.RootElement.TryGetProperty("nonterminalOperations", out _));
+
+        using var noReadClient = Client(noReadToken);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await noReadClient.GetAsync($"{Root}/maintenance?organizationId=org")).StatusCode);
+        using var otherOrgClient = Client(otherToken);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await otherOrgClient.GetAsync($"{Root}/maintenance?organizationId=org")).StatusCode);
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync($"{Root}/maintenance?organizationId=org")).StatusCode);
+
+        Assert.Equal(new WorkspaceMaintenanceStatus(false, 0), await RunMaintenance("exit"));
+    }
+
+    [Fact]
     public async Task MaintenanceRejectsNewOperationsAndLeavesReadsAndOtherWritesAvailable()
     {
         using var owner = Client(token);

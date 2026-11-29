@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Outlet } from "react-router-dom";
+import { Outlet, useLocation } from "react-router-dom";
 import { Menu } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,9 +13,12 @@ import { AuthenticatedArea } from "../auth/AuthenticatedArea";
 import { SidebarNavigation } from "./SidebarNavigation";
 import { SettingsProvider } from "@/modules/Settings/SettingsProvider";
 import { BudgetAlertBanner } from "@/modules/Budgets/BudgetAlertBanner";
+import { WorkspaceMaintenanceBanner } from "@/modules/Workspaces/WorkspaceMaintenanceBanner";
 export function AppShell() {
   const [open, setOpen] = useState(false);
   const main = useRef<HTMLElement>(null);
+  const location = useLocation();
+  const workspacePage = location.pathname === "/workspaces" || location.pathname.startsWith("/workspaces/");
   return (
     <AuthenticatedArea>
       <SettingsProvider fallbackFocus={main}>
@@ -47,6 +50,7 @@ export function AppShell() {
             </header>
             <main ref={main} tabIndex={-1} className="mx-auto min-w-0 max-w-7xl p-4 md:p-6">
               <BudgetAlertBanner />
+              {workspacePage ? <WorkspaceMaintenanceBanner /> : null}
               <Outlet />
             </main>
           </div>

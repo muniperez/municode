@@ -129,6 +129,18 @@ public sealed class BootstrapService(
         if (record.KratosIdentityId is not null && record.KratosIdentityId != identity.Id)
             throw BootstrapException.Conflict();
 
+        string organizationSlug;
+        try
+        {
+            organizationSlug = await OrganizationSlug.ResolveAsync(db, request.OrganizationName,
+                request.OrganizationSlug, ct);
+        }
+        catch (OrganizationSlugTakenException)
+        {
+            throw new BootstrapException("setup_state_conflict", 409,
+                "The requested organization slug is already taken.");
+        }
+
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var now = clock.GetUtcNow();
         var user = new User
@@ -138,7 +150,7 @@ public sealed class BootstrapService(
         };
         var org = new Organization
         {
-            Id = ids.NewId("org"), Name = request.OrganizationName, Slug = request.OrganizationSlug,
+            Id = ids.NewId("org"), Name = request.OrganizationName, Slug = organizationSlug,
             CreatedAt = now, UpdatedAt = now
         };
         db.Users.Add(user);
@@ -354,8 +366,8 @@ public sealed class BootstrapService(
             !MailAddress.TryCreate(request.Email, out var address) || address.Address != request.Email ||
             string.IsNullOrWhiteSpace(request.DisplayName) || request.DisplayName.Length > 200 ||
             string.IsNullOrWhiteSpace(request.OrganizationName) || request.OrganizationName.Length > 200 ||
-            string.IsNullOrWhiteSpace(request.OrganizationSlug) ||
-            !Regex.IsMatch(request.OrganizationSlug, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z"))
+            (!string.IsNullOrWhiteSpace(request.OrganizationSlug) &&
+             !Regex.IsMatch(request.OrganizationSlug, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z")))
             throw new BootstrapException("setup_state_conflict", 409, "The operator and organization fields are invalid.");
     }
 }

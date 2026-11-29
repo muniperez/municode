@@ -29,6 +29,19 @@ The dashboard child project owns its UI and browser behavior. Delivery only
 serves its built `dist` output and applies no application-hosting redirects or
 account assumptions.
 
+The first operator setup asks for the workspace name and derives the internal
+organization slug. Later users who create an organization in the dashboard
+follow a short first-run wizard: create the organization, then optionally connect
+a GitHub App. Skipping leaves GitHub setup available later in **Settings →
+GitHub**.
+
+When an operator enables workspace maintenance during a deploy, the dashboard
+shows an accessible maintenance banner on workspace pages. Workspace changes
+are paused while the banner is active, but workspace reads and existing T3 or
+preview connections continue. The banner clears when maintenance is disabled.
+If the maintenance check fails, **Retry maintenance status** checks again without
+treating a connection error as confirmation that maintenance is active.
+
 ## CLI
 
 The release archive stores executables below `cli/<runtime>/municode`

@@ -2,6 +2,7 @@ import { apiRequest } from "./apiClient";
 import type { DevelopmentWorkspace, DevelopmentWorkspaceTaskLease } from "@/models/controlPlane";
 
 export type WorkspaceResize = { generation: number; imageId: string; profile: string; planId: string };
+export type WorkspaceMaintenance = { enabled: boolean };
 export type EphemeralLaunch = {
   imageId: string; profile: string; planId: string; repository: string; baseRef: string; baseCommit: string;
   pushAuthorized: boolean; acknowledgeIgnoredDataLoss: boolean; idempotencyKey: string; repositoryCredentialRef?: string;
@@ -15,6 +16,13 @@ function workspacePath(id: string, organizationId: string, operation: string) {
 export function listDevelopmentWorkspaces(organizationId: string, signal?: AbortSignal) {
   return apiRequest<DevelopmentWorkspace[]>(
     `/api/development-workspaces?organizationId=${encodeURIComponent(organizationId)}`,
+    { signal },
+  );
+}
+
+export function getWorkspaceMaintenance(organizationId: string, signal?: AbortSignal) {
+  return apiRequest<WorkspaceMaintenance>(
+    `/api/development-workspaces/maintenance?organizationId=${encodeURIComponent(organizationId)}`,
     { signal },
   );
 }

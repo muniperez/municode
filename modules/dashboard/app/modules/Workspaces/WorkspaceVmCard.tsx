@@ -159,8 +159,8 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
         if (current()) {
           setLaunch(null);
           setError(`${error} This didn't start the VM. ${oneClick
-            ? "Check that the VM is running, then try again or contact your operator."
-            : "Check that the VM is running and the preview name is registered, then try again or contact your operator."}`);
+            ? "Check that it is running and refresh status, then try again."
+            : "Check that the VM is running and the preview name is registered, then refresh status and try again."}`);
         }
       };
       let result: Awaited<ReturnType<typeof getWorkspaceLaunchUrl>>;
@@ -210,6 +210,8 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
     onClick={() => void action("start", stopping ? "Queueing start…" : startingLabel)}>{stopping ? "Start VM after it stops" : vm.errorCode ? "Retry start" : "Start VM"}</Button>;
   const retryControl = failed && vm.kind === "primary" && canManage && <Button disabled={blocked}
     onClick={() => void retryStart()}>Retry start</Button>;
+  const refreshControl = reconciling && canManage && <Button variant="outline" disabled={blocked}
+    onClick={() => void run("Refreshing status…", async () => { await refresh(); })}>Refresh status</Button>;
   const canDiscard = vm.kind === "ephemeral";
   const discardDisabled = blocked || vm.phase === "stopped";
 
@@ -227,10 +229,8 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
           : "Waiting for first activity"}
       </p>
       {localOnly && <p role="note" className="text-sm text-muted-foreground">
-        Local-only disk: Stop pauses the guest and keeps the same VPS and data; compute billing continues while stopped.
-        Start resumes the same server and generation. Reboot keeps data; provider deletion or replacement loses the only copy.
-        Only separately confirmed workspace Delete destroys the VPS and disk. Next-start resizing is not supported.
-        {vm.computeReserved && <> Allocated compute: {vm.estimatedMonthlyCompute.toFixed(2)} {currency}/month ({vm.computeHourlyRate.toFixed(4)} {currency}/hour), including stopped time.</>}
+        Stopped: the VPS and local disk are retained; compute billing continues while stopped.
+        {vm.computeReserved && <> Estimated cost: {vm.estimatedMonthlyCompute.toFixed(2)} {currency}/month while retained.</>}
       </p>}
       {vm.kind === "ephemeral" && <dl className="grid gap-x-6 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
         <dt className="text-muted-foreground">Repository</dt><dd className="break-all">{vm.repository ?? "Repository unavailable"}</dd>
@@ -247,7 +247,7 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
           <Button variant="outline" disabled={blocked} aria-expanded={previewOpen} onClick={() => {
             ++request.current; setLaunch(null); setPreviewOpen(previous => !previous);
           }}>Open preview</Button>
-        </section> : !stopping ? startControl || retryControl
+        </section> : !stopping ? startControl || retryControl || refreshControl
           : startControl || <span className="text-xs text-muted-foreground">{awaitingGit ? "Waiting for Git save" : "Stopping…"}</span>}
         <DropdownMenu modal={false}>
           <DropdownMenuTrigger asChild>
@@ -274,17 +274,10 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
         <AlertTriangle className="mt-0.5 size-5 shrink-0 text-warning" aria-hidden="true" />
         <div className="min-w-0 space-y-2">
           <h4 className="font-medium">Git save needs attention</h4>
-          <p className="break-words text-muted-foreground">Reported reason: {vm.errorMessage ?? vm.errorCode ?? "No reason reported. Ask your operator to inspect this generation's Git-save operation."}</p>
-          <p className="text-muted-foreground">Restore repository access, then retry stop. {vm.computeReserved ? "The VM's server is still allocated and may keep charging." : "No server is allocated, but this doesn't confirm the provider deleted it."}</p>
-          <ol className="list-inside list-decimal space-y-1 text-xs text-muted-foreground">
-            <li>Restore repository access and authentication; check remote availability and resolve any reported Git conflicts.</li>
-            <li>Verify the isolated work branch can be pushed, then choose Retry stop for this VM generation.</li>
-            <li>Keep the VM while saving, or explicitly discard this generation's local data. Other VMs are not affected.</li>
-          </ol>
+          <p className="break-words text-muted-foreground">Git work could not be saved, so the VM could not stop.</p>
+          <p className="text-muted-foreground">Restore repository access and authentication, then retry stop. Ignored or unpushed files will be lost if you discard this VM instead.</p>
           <div className="flex flex-wrap gap-2 pt-1">
             <Button variant="outline" disabled={blocked} onClick={stop}>{stopLabel}</Button>
-            {canDiscard && <Button variant="ghost" className="text-destructive hover:text-destructive" disabled={discardDisabled}
-              onClick={() => closeDiscard(true)}>Discard local data…</Button>}
           </div>
         </div>
       </div>
@@ -293,7 +286,9 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
     {vm.startAfterStop && <p role="status" className="px-5 py-2 text-sm">This VM will start again after it finishes stopping. Select Stop VM to cancel.</p>}
     {pending && !startingRequest && <p role="status" className="px-5 py-2 text-sm">{pending}</p>}
     {!canManage && <p className="px-5 py-2 text-xs text-muted-foreground">You can view this VM but can't start, stop or open it.</p>}
-    {vm.errorCode && !awaitingGit && !reconciling && <p role="alert" className="break-words px-5 py-2 text-sm text-destructive">{vm.errorCode}: {vm.errorMessage ?? "No additional details reported."}</p>}
+    {vm.errorCode && !awaitingGit && !reconciling && !failed && <p role="alert" className="break-words px-5 py-2 text-sm text-destructive">
+      {vm.errorMessage ?? "This VM needs attention. Refresh status and try the available recovery action."}
+    </p>}
     {error && <p role="alert" className="break-words px-5 py-2 text-sm text-destructive">{error}</p>}
     {ready && previewOpen && <form aria-label={`Open preview for VM ${vm.id}`} className="flex flex-wrap items-end gap-2 border-t px-5 py-3" onSubmit={event => { event.preventDefault(); authorize(previewSlug.trim()); }}>
       <label className="min-w-0 space-y-1 text-sm">Preview name<Input className="w-full sm:w-48" value={previewSlug} disabled={blocked} placeholder="my-preview" required onChange={event => { ++request.current; setLaunch(null); setPreviewSlug(event.target.value); }} /></label>
@@ -359,6 +354,16 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
             <div><dt className="text-muted-foreground">Activity</dt><dd>{vm.lastActivityAt ? `Last activity: ${vm.lastActivityAt}` : "Waiting for first activity"} · Idle stop deadline: {vm.shutdownDeadline ?? "none reported"}</dd></div>
             <div><dt className="text-muted-foreground">Image / plan / server</dt><dd>{vm.imageId} · {vm.planId} · {vm.providerServerId ?? "none reported"}{vm.lastReadyAt && ` · Last ready: ${vm.lastReadyAt}`}</dd></div>
           </dl>
+          <details className="rounded-md border p-3 text-xs">
+            <summary className="cursor-pointer font-medium">Technical Details</summary>
+            <dl className="mt-3 grid gap-2 break-words sm:grid-cols-2">
+              <div><dt className="text-muted-foreground">Lifecycle code</dt><dd>{vm.errorCode ?? "none"}</dd></div>
+              <div><dt className="text-muted-foreground">Revision / generation</dt><dd>{vm.revision} / {vm.generation}</dd></div>
+              {awaitingGit && <div><dt className="text-muted-foreground">Git status</dt><dd>{vm.gitStatus}</dd></div>}
+              {vm.errorMessage && <div className="sm:col-span-2"><dt className="text-muted-foreground">Reported message</dt><dd>{vm.errorMessage}</dd></div>}
+              {vm.startupOperationStatus && <div><dt className="text-muted-foreground">Startup operation</dt><dd>{vm.startupOperationStatus}</dd></div>}
+            </dl>
+          </details>
           <div className="space-y-2 break-words text-xs text-muted-foreground">
             {vm.kind === "primary" ? <p>{localOnly
               ? "The local disk is the only copy. Stop pauses the guest and retains billed compute; Start resumes the same VPS and generation. Reboot keeps data. Provider deletion or replacement loses it. Only separately confirmed workspace Delete destroys the VPS and disk. Next-start resizing and automatic replacement are not supported."
@@ -375,12 +380,12 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
       </DialogContent>
     </Dialog>
     <Dialog open={discardOpen && canManage} onOpenChange={open => { if (!inFlight.current) closeDiscard(open); }}>
-      <DialogContent onCloseAutoFocus={restoreFocus}>
-        <DialogHeader>
+      <DialogContent className="flex max-h-[90dvh] max-w-lg flex-col overflow-hidden p-0" onCloseAutoFocus={restoreFocus}>
+        <DialogHeader className="shrink-0 px-6 pt-6">
           <DialogTitle>Discard VM {vm.id} generation {vm.generation}</DialogTitle>
-          <DialogDescription>Irreversibly delete this ephemeral generation's local data without a verified Git save. Ignored, untracked and unpushed data can be lost permanently. Sibling VMs and the primary retained volume are not affected.</DialogDescription>
+          <DialogDescription>Irreversibly delete this temporary VM's local data. Ignored, untracked and unpushed work can be lost permanently. Sibling VMs are not affected.</DialogDescription>
         </DialogHeader>
-        <form aria-label={`Discard VM ${vm.id} generation ${vm.generation}`} className="space-y-4" onSubmit={event => {
+        <form aria-label={`Discard VM ${vm.id} generation ${vm.generation}`} className="flex min-h-0 flex-1 flex-col" onSubmit={event => {
           event.preventDefault();
           if (!discardOpen || discardText !== confirmText || !acknowledged) return;
           void run("Discarding this generation…", async () => {
@@ -388,10 +393,12 @@ function VmGenerationCard({ workspaceId, organizationId, vm, currency, refresh, 
             if (mounted.current) closeDiscard(false);
           });
         }}>
-          <label className="block space-y-2 text-sm">Type {confirmText}<Input autoComplete="off" disabled={blocked} value={discardText} onChange={event => setDiscardText(event.target.value)} /></label>
-          <label className="flex items-start gap-2 text-sm"><input type="checkbox" disabled={blocked} checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} />I acknowledge irreversible ignored, untracked and unpushed local data loss for VM {vm.id}, generation {vm.generation}.</label>
-          <PanelFeedback pending={pending} error={error} />
-          <DialogFooter>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
+            <label className="block space-y-2 text-sm">Type {confirmText}<Input autoComplete="off" disabled={blocked} value={discardText} onChange={event => setDiscardText(event.target.value)} /></label>
+            <label className="flex items-start gap-2 text-sm"><input type="checkbox" disabled={blocked} checked={acknowledged} onChange={event => setAcknowledged(event.target.checked)} />I acknowledge irreversible ignored, untracked and unpushed local data loss.</label>
+            <PanelFeedback pending={pending} error={error} />
+          </div>
+          <DialogFooter className="shrink-0 gap-2 border-t px-6 py-4">
             <Button type="button" variant="outline" disabled={busy} onClick={() => closeDiscard(false)}>Cancel discard</Button>
             <Button variant="destructive" disabled={blocked || discardText !== confirmText || !acknowledged}>Confirm irreversible discard</Button>
           </DialogFooter>

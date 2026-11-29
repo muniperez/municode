@@ -8,7 +8,7 @@ public sealed record CompleteSetupRequest(
     string Password,
     string DisplayName,
     string OrganizationName,
-    string OrganizationSlug);
+    string? OrganizationSlug);
 
 public sealed record BootstrapResult(
     string InstallationId,

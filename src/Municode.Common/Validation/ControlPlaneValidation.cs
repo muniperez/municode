@@ -10,7 +10,8 @@ public static partial class ControlPlaneValidation
     {
         var result = new ValidationResult();
         Require(result, request.Name, "name", "Name is required.");
-        ValidateSlug(result, request.Slug, "slug", "Organization slug is invalid.");
+        if (!string.IsNullOrWhiteSpace(request.Slug))
+            ValidateSlug(result, request.Slug, "slug", "Organization slug is invalid.");
         return result;
     }
 

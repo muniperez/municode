@@ -84,7 +84,8 @@ const clone = value => structuredClone(value);
 function createApi({ role = "owner", workspaces = seed(), selections } = {}) {
   const state = {
     workspaces, creates: new Map(), requests: [], mutations: [], failures: [], once: [], gitRepaired: false,
-    launches: [], selections: selections ?? { available: true, options: [option], currency: "EUR", volumeMonthlyRatePerGb: 0.08 },
+    launches: [], maintenance: false,
+    selections: selections ?? { available: true, options: [option], currency: "EUR", volumeMonthlyRatePerGb: 0.08 },
   };
   const find = id => state.workspaces.find(item => item.id === id);
   const bump = (item, target) => { item.revision += 1; if (target) target.revision += 1; };
@@ -164,6 +165,8 @@ function createApi({ role = "owner", workspaces = seed(), selections } = {}) {
       state.failures.push(`Viewer sent a mutation: ${method} ${path}`);
       return apiError(403, "forbidden", "You do not have permission to perform this action.");
     }
+    if (path === "/api/development-workspaces/maintenance" && method === "GET")
+      return { json: { enabled: state.maintenance } };
     if (path === "/api/development-workspaces/selections" && method === "GET") return { json: clone(state.selections) };
     if (path === "/api/development-workspaces") {
       if (method === "GET") { state.workspaces.forEach(advance); return { json: clone(state.workspaces) }; }
@@ -287,6 +290,35 @@ async function assertNoHorizontalOverflow(page) {
 const workspaceActions = { manager: ["Refresh status", "Stop all VMs", "Delete workspace"], viewer: ["Refresh status"] };
 
 const scenarios = [
+  async function maintenanceVisibilityAndReadFailures() {
+    {
+      const { api, context, page } = await open();
+      api.state.maintenance = true;
+      await page.clock.install();
+      await page.goto(`${origin}/workspaces`);
+      const banner = alertWith(page, "Workspace maintenance is in progress.");
+      await expect(banner).toBeVisible();
+      await expect(page.getByRole("link", { name: "alpha-api", exact: true })).toBeVisible();
+      api.state.maintenance = false;
+      await page.clock.fastForward(15_000);
+      await expect(banner).toHaveCount(0);
+      assert.deepEqual(api.mutations(), []);
+      await context.close();
+    }
+    {
+      const { api, context, page } = await open();
+      api.state.once.push({ method: "GET", path: /\/maintenance$/,
+        respond: () => apiError(503, "service_unavailable", "Synthetic read failure.") });
+      await page.goto(`${origin}/workspaces`);
+      await expect(page.getByRole("status").filter({ hasText: "Maintenance status could not be refreshed." })).toBeVisible();
+      await expect(alertWith(page, "Workspace maintenance is in progress.")).toHaveCount(0);
+      await page.getByRole("button", { name: "Retry maintenance status", exact: true }).click();
+      await expect(page.getByText("Maintenance status could not be refreshed.", { exact: true })).toHaveCount(0);
+      assert.deepEqual(api.mutations(), []);
+      await context.close();
+    }
+  },
+
   async function listFilterDetailsAndDirectLinks() {
     const { api, context, page } = await open();
     await page.goto(`${origin}/workspaces`);
@@ -310,8 +342,9 @@ const scenarios = [
     await expect(page.getByRole("heading", { level: 1, name: "beta-docs" })).toBeVisible();
     await expect(vmCard(page, "vm-beta").getByRole("button", { name: "Start VM", exact: true })).toBeEnabled();
     await page.getByRole("tab", { name: "Storage & costs" }).click();
+    await page.getByRole("button", { name: "Storage details" }).click();
     await expect(page.getByText("3.20 EUR", { exact: true })).toBeVisible();
-    await expect(page.getByText(/Storage is charged even when all VMs are stopped/)).toBeVisible();
+    await expect(page.getByText(/retained volume stays billed/)).toBeVisible();
     await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "Workspaces" }).click();
     await expect(page).toHaveURL(`${origin}/workspaces`);
     await expect(table.getByRole("link")).toHaveText(["beta-docs"]);
@@ -319,7 +352,8 @@ const scenarios = [
     await expect(page.getByRole("heading", { level: 1, name: "beta-docs" })).toBeVisible();
     await page.goBack();
     await page.getByRole("textbox", { name: "Search workspaces" }).fill("no-such-workspace");
-    await expect(page.getByText("Adjust search or Filter & sort to find a workspace.")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "No matching workspaces", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear search and filters", exact: true })).toBeVisible();
     await page.getByRole("textbox", { name: "Search workspaces" }).fill("");
     // Direct links, reloads and manual refreshes only read state.
     for (const id of ["ws-alpha", "ws-beta", "ws-gamma"]) {
@@ -334,7 +368,8 @@ const scenarios = [
       await expect(page.getByRole("menu")).toHaveCount(0);
     }
     await page.goto(`${origin}/workspaces/ws-missing`);
-    await expect(page.getByText("Workspace not found.")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 2, name: "Workspace not found", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Back to workspaces", exact: true })).toBeVisible();
     assert.deepEqual(api.mutations(), []);
     await page.screenshot({ path: join(artifacts, "list-detail-desktop.png"), fullPage: true });
     await context.close();
@@ -353,10 +388,12 @@ const scenarios = [
     await trigger.click();
     await dialog.getByRole("textbox", { name: "Name" }).fill("delta-web");
     await expect(dialog.getByText("EU standard · eu-central")).toBeVisible();
-    await expect(dialog.getByRole("region", { name: "Summary" })).toContainText("even while stopped");
-    await expect(dialog.getByRole("group", { name: "Projected monthly cost" })).toBeHidden();
-    await dialog.getByRole("button", { name: "Details" }).click();
-    await expect(dialog.getByRole("group", { name: "Projected monthly cost" })).toContainText("no separate storage charge");
+    await expect(dialog.getByRole("region", { name: "Summary" })).toContainText("Local VM disk included in the compute price.");
+    const estimate = dialog.getByRole("group", { name: "Projected monthly cost" });
+    await expect(estimate).toContainText("Estimated monthly total:");
+    await expect(estimate).toContainText("if the VM is allocated for a full month");
+    await estimate.getByRole("button", { name: "Cost details" }).click();
+    await expect(estimate).toContainText("no separate storage charge");
     // The first response is lost after the server created the workspace; the retry must reuse the same key.
     api.state.once.push({ method: "POST", path: /^\/api\/development-workspaces$/, respond: (_, created) => {
       created();
@@ -375,6 +412,7 @@ const scenarios = [
       idempotencyKey: undefined });
     assert.equal(api.state.workspaces.filter(item => item.name === "delta-web").length, 1);
     const card = vmCard(page, "vm-delta-web");
+    await card.getByRole("button", { name: "Details" }).click();
     await expect(card.getByRole("list", { name: "VM startup stages" })).toBeVisible();
     await page.screenshot({ path: join(artifacts, "create-starting.png") });
     await expect(card.getByRole("button", { name: "Open instance T3" })).toBeEnabled({ timeout: 30_000 });
@@ -413,8 +451,11 @@ const scenarios = [
     await page.getByRole("link", { name: "delta-web" }).click();
     await expect(vmCard(page, "vm-delta-web").getByRole("button", { name: "Start VM", exact: true })).toBeEnabled();
     await page.getByRole("tab", { name: "Storage & costs" }).click();
-    await expect(page.getByText("0.00 EUR", { exact: true })).toBeVisible();
-    await expect(page.getByRole("cell", { name: "Allocated · billed even while stopped" })).toBeVisible();
+    const costTab = page.getByRole("tabpanel", { name: "Storage & costs" });
+    await expect(costTab.getByRole("region", { name: "Projected cost" })).toContainText("Estimated monthly total:");
+    await expect(costTab).toContainText("Stop keeps the same VPS and disk, so compute remains billed.");
+    await costTab.getByRole("button", { name: "VM cost details" }).click();
+    await expect(costTab.getByRole("cell", { name: "Allocated · billed even while stopped" })).toBeVisible();
     assert.equal(api.mutations().length, stopped);
     assert.deepEqual(api.mutations().slice(2), [
       "POST /api/development-workspaces/ws-delta-web/vms/vm-delta-web/launch#1",
@@ -429,11 +470,17 @@ const scenarios = [
     await page.goto(`${origin}/workspaces/ws-alpha`);
     await page.getByRole("button", { name: "Launch temporary VM" }).click();
     const dialog = page.getByRole("dialog", { name: "Launch temporary VM" });
-    await dialog.getByRole("combobox", { name: "Image" }).selectOption(option.imageId);
-    await expect(dialog.getByRole("combobox", { name: "Image" })).toHaveValue(option.imageId);
-    await expect(dialog.getByRole("combobox", { name: "Size" })).toBeEnabled();
-    await dialog.getByRole("combobox", { name: "Size" }).selectOption(option.profile);
-    await dialog.getByRole("combobox", { name: "Plan" }).selectOption(option.planId);
+    const image = dialog.getByRole("combobox", { name: "Image" });
+    await image.click();
+    await page.getByRole("option", { name: option.imageName }).click();
+    await expect(image).toContainText(option.imageName);
+    const size = dialog.getByRole("combobox", { name: "Size" });
+    await expect(size).toBeEnabled();
+    await size.click();
+    await page.getByRole("option", { name: option.profile, exact: true }).click();
+    const plan = dialog.getByRole("combobox", { name: "Plan" });
+    await plan.click();
+    await page.getByRole("option", { name: `${option.planName} · ${option.region}` }).click();
     await dialog.getByRole("textbox", { name: "Repository URL" }).fill("https://github.com/example/alpha.git");
     await dialog.getByRole("textbox", { name: "Base ref" }).fill("main");
     await dialog.getByRole("textbox", { name: "Resolved base commit SHA" }).fill(sha);
@@ -452,20 +499,22 @@ const scenarios = [
     const vms = page.getByRole("region", { name: "Virtual machines" });
     await expect(vms.getByRole("button", { name: /^Work branch pending, https:\/\/github\.com\/example\/alpha\.git, / })).toBeVisible();
 
-    // Git save blocked: retry is rejected, discard confirmation can be cancelled, then repair and retry succeeds.
+    // Git save blocked: inspect details, confirm discard is unavailable, then repair and retry succeeds.
     await vms.getByRole("button", { name: /^municode\/task-2, .*Git save blocked$/ }).click();
     const blocked = vmCard(page, "vm-task-2");
     const recovery = blocked.getByRole("region", { name: "Git save recovery for VM vm-task-2" });
-    await expect(recovery).toContainText("The remote rejected the work branch push.");
+    await blocked.getByRole("button", { name: /More actions/ }).click();
+    await page.getByRole("menuitem", { name: "VM details…" }).click();
+    const vmDetails = page.getByRole("dialog", { name: /VM details for/ });
+    await vmDetails.getByText("Technical Details").click();
+    await expect(vmDetails).toContainText("The remote rejected the work branch push.");
+    await page.keyboard.press("Escape");
+    await expect(vmDetails).toHaveCount(0);
     await recovery.getByRole("button", { name: "Retry stop" }).click();
     await expect(alertWith(blocked, "still rejects")).toBeVisible();
-    await recovery.getByRole("button", { name: "Discard local data…" }).click();
-    const discard = page.getByRole("dialog", { name: "Discard VM vm-task-2 generation 3" });
-    await discard.getByRole("textbox").fill("discard vm-task-2 2");
-    await discard.getByRole("checkbox").check();
-    await expect(discard.getByRole("button", { name: "Confirm irreversible discard" })).toBeDisabled();
-    await discard.getByRole("button", { name: "Cancel discard" }).click();
-    await expect(discard).toHaveCount(0);
+    await blocked.getByRole("button", { name: /More actions/ }).click();
+    await expect(page.getByRole("menuitem", { name: "Discard local data…" })).toHaveCount(0);
+    await page.keyboard.press("Escape");
     api.state.gitRepaired = true;
     await recovery.getByRole("button", { name: "Retry stop" }).click();
     await expect(vms.getByRole("button", { name: /^municode\/task-2, .*Stopped$/ })).toBeVisible();
@@ -565,7 +614,7 @@ const scenarios = [
     await page.getByRole("link", { name: "gamma-ml" }).click();
     const card = vmCard(page, "vm-gamma");
     await expect(card.getByText("Still starting…", { exact: true })).toBeVisible();
-    await expect(card.getByRole("status").filter({ hasText: "Still starting: reconciling…" })).toBeVisible();
+    await expect(card.getByRole("status").filter({ hasText: "Reconciling VM startup…" })).toBeVisible();
     await expect(card.getByText("VM startup failed")).toHaveCount(0);
     await expect(card.getByRole("button", { name: "Retry start" })).toHaveCount(0);
     const reads = api.state.requests.filter(entry => entry.path === "/api/development-workspaces/ws-gamma").length;
@@ -574,8 +623,10 @@ const scenarios = [
     await expect(card.getByText("VM startup failed").first()).toBeVisible({ timeout: 15_000 });
     assert.ok(api.state.requests.filter(entry => entry.path === "/api/development-workspaces/ws-gamma").length > reads);
     await expect(card.getByText("Still starting…", { exact: true })).toHaveCount(0);
+    await card.getByRole("button", { name: "Details" }).click();
     await expect(card.getByRole("list", { name: "VM startup stages" })).toContainText("Last reported: Setting up VM");
-    await expect(alertWith(card, "bootstrap_failed: Cloud-init reported a failed unit.")).toBeVisible();
+    await expect(card.getByText("bootstrap_failed", { exact: true })).toBeVisible();
+    await expect(card.getByText("Cloud-init reported a failed unit.", { exact: true })).toBeVisible();
     await page.waitForTimeout(3_500);
     assert.deepEqual(api.mutations(), []);
     await card.getByRole("button", { name: "Retry start" }).click();
@@ -595,8 +646,10 @@ const scenarios = [
     assert.equal(api.find("ws-beta").vms[0].desiredState, "stopped");
     await page.getByRole("button", { name: "Workspace actions" }).click();
     await page.getByRole("menuitem", { name: "Refresh status" }).click();
-    await vmCard(page, "vm-beta").getByRole("button", { name: "Start VM", exact: true }).click();
-    await expect(vmCard(page, "vm-beta").getByRole("list", { name: "VM startup stages" })).toBeVisible();
+    const betaVm = vmCard(page, "vm-beta");
+    await betaVm.getByRole("button", { name: "Start VM", exact: true }).click();
+    await betaVm.getByRole("button", { name: "Details" }).click();
+    await expect(betaVm.getByRole("list", { name: "VM startup stages" })).toBeVisible();
     assert.deepEqual(api.mutations().slice(2), [
       "POST /api/development-workspaces/ws-beta/vms/vm-beta/start#2",
       "POST /api/development-workspaces/ws-beta/vms/vm-beta/start#3",
@@ -626,7 +679,8 @@ const scenarios = [
     await context.close();
     const empty = await open({ role: "viewer", workspaces: [] });
     await empty.page.goto(`${origin}/workspaces`);
-    await expect(empty.page.getByText("No workspaces yet. Ask an organization administrator to create one.")).toBeVisible();
+    await expect(empty.page.getByRole("heading", { name: "No workspaces yet", exact: true })).toBeVisible();
+    await expect(empty.page.getByText("This organization does not have a workspace.", { exact: true })).toBeVisible();
     await empty.context.close();
   },
 
@@ -637,9 +691,9 @@ const scenarios = [
       respond: () => apiError(503, "unavailable", "Control plane unavailable.") });
     await page.goto(`${origin}/workspaces`);
     await expect(alertWith(page, "Control plane unavailable.")).toBeVisible();
-    await expect(page.getByText("No workspaces yet.")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "No workspaces yet", exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "Retry", exact: true }).click();
-    await expect(page.getByText("No workspaces yet.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "No workspaces yet", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Create workspace" }).click();
     const dialog = page.getByRole("dialog", { name: "Create workspace" });
     await expect(dialog.getByText("You can't create workspaces right now. Workspaces are paused for maintenance.")).toBeVisible();
@@ -659,9 +713,11 @@ const scenarios = [
       respond: () => apiError(503, "unavailable", "Status service unavailable.") });
     await page.getByRole("button", { name: "Workspace actions" }).click();
     await page.getByRole("menuitem", { name: "Refresh status" }).click();
-    await expect(alertWith(page, "Status refresh failed. Updates are delayed; showing the last reported status.")).toBeVisible();
+    const delayed = page.getByRole("alert");
+    await expect(delayed.getByText("Status refresh delayed.", { exact: true })).toBeVisible();
+    await expect(delayed.getByText("Showing the last reported status.", { exact: true })).toBeVisible();
     await expect(vmCard(page, "vm-beta").getByRole("button", { name: "Start VM", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Retry status check" }).click();
+    await delayed.getByRole("button", { name: "Retry", exact: true }).click();
     await expect(page.getByRole("alert")).toHaveCount(0);
     assert.deepEqual(api.mutations(), []);
     await context.close();

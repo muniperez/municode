@@ -96,7 +96,9 @@ describe("passkey sign-in", () => {
     const auth = mount("login");
     fireEvent.click(await screen.findByRole("button", { name: "Sign in with passkey" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Passkey sign-in was canceled. Try again or sign in with your password.");
+    expect(await screen.findByRole("status")).toHaveTextContent("Passkey sign-in canceled. Use your password to continue.");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("status")).toHaveLength(1);
     expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Sign in with passkey" })).toBeEnabled();
     expect(posts(fetcher)).toHaveLength(0);

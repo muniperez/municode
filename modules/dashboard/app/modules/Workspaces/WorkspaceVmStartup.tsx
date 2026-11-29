@@ -1,5 +1,6 @@
 import { LoaderCircle } from "lucide-react";
 import type { DevelopmentWorkspaceVm } from "@/models/controlPlane";
+import { Disclosure } from "@/core/components/Disclosure";
 
 const stages = [
   { id: "preparing_vm", label: "Preparing VM" },
@@ -27,7 +28,7 @@ export function WorkspaceVmStartup({ vm, pending = false }: { vm: DevelopmentWor
   const { ready, starting, reconciling, failed, stages, current } = vmStartup(vm);
   const stage = stages[current];
   const status = pending || starting
-    ? (reconciling && !pending ? "Still starting: reconciling…" : starting && stage ? `${stage.label}…` : "Starting VM…")
+    ? reconciling ? "Reconciling VM startup…" : "Starting VM…"
     : failed ? "VM startup failed" : ready ? "Ready" : "";
 
   return <div className={pending || starting || failed ? "space-y-2 border-t px-5 py-3 text-sm" : undefined}>
@@ -35,24 +36,28 @@ export function WorkspaceVmStartup({ vm, pending = false }: { vm: DevelopmentWor
       {(pending || starting) && <LoaderCircle aria-hidden="true" className="size-4 motion-safe:animate-spin" />}
       {status}
     </p>
-    {(starting || failed) && stage && <ol aria-label="VM startup stages" className="flex flex-wrap gap-2">
-      {stages.map(({ id, label }, index) => <li key={id} aria-current={index === current ? "step" : undefined}
-        className={`rounded-md border px-2 py-1 text-xs ${index < current ? "bg-success-surface text-success"
-          : index === current ? "border-current font-medium" : "text-muted-foreground"}`}>
-        <span className="sr-only">{index < current ? "Completed: " : index > current ? "Upcoming: " : failed ? "Last reported: " : "Current: "}</span>
-        {label}
-      </li>)}
-    </ol>}
-    {failed && <p className="text-muted-foreground">
-      {stage ? `Last reported stage: ${stage.label}. ` : ""}
-      Select Refresh status to check again, or contact your operator if startup stays blocked. Checking status doesn't start another VM.
-    </p>}
     {reconciling && !pending && <p className="text-muted-foreground">
-      {stage ? `Last reported stage: ${stage.label}. ` : ""}
-      This start is still in progress: a step couldn't be confirmed yet, so it's being checked and retried automatically.
-      Resources remain reserved and billed meanwhile. You don't need to start the VM again; contact your operator if it stays here.
-      {vm.errorCode && <span className="mt-1 block break-words">Reported reason: {vm.errorCode}: {vm.errorMessage ?? "No additional details reported."}</span>}
+      Resources remain reserved and billed while provider state is reconciled.
     </p>}
-    {(pending || starting) && <p className="text-muted-foreground">T3 and previews become available when the VM is ready.</p>}
+    {(starting || failed) && <Disclosure label="Details" className="rounded-md border text-sm" contentClassName="space-y-3 text-muted-foreground">
+        {stage && <ol aria-label="VM startup stages" className="flex flex-wrap gap-2">
+          {stages.map(({ id, label }, index) => <li key={id} aria-current={index === current ? "step" : undefined}
+            className={`rounded-md border px-2 py-1 text-xs ${index < current ? "bg-success-surface text-success"
+              : index === current ? "border-current font-medium" : "text-muted-foreground"}`}>
+            <span className="sr-only">{index < current ? "Completed: " : index > current ? "Upcoming: " : failed ? "Last reported: " : "Current: "}</span>
+            {label}
+          </li>)}
+        </ol>}
+        {reconciling
+          ? <p>The worker automatically retries unconfirmed provider steps. Refresh status checks provider state but does not start another VM.</p>
+          : failed
+            ? <p>Refresh status checks provider state without starting another VM. Retry start stops this failed attempt and starts this VM generation once.</p>
+            : <p>Automatic startup is in progress. Refresh status checks provider state without starting another VM.</p>}
+        <p>Check provider account access, region/capacity, runtime health and provider console state. Contact your operator if the problem persists.</p>
+        {vm.errorCode && <div className="break-words">
+          <p>Reported code: <code>{vm.errorCode}</code></p>
+          <p>{vm.errorMessage ?? "No additional details reported."}</p>
+        </div>}
+    </Disclosure>}
   </div>;
 }

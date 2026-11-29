@@ -1,7 +1,9 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Municode.Api.Auth;
 using Municode.Common.Data;
 using Municode.Common.Contracts;
@@ -52,33 +54,69 @@ public sealed class OrganizationsController : ControllerBase
             return EndpointResults.ValidationProblem("Organization request is invalid.", validation);
         }
 
-        if (await db.Organizations.AnyAsync(x => x.Slug.ToLower() == request.Slug.ToLower(), cancellationToken))
+        string slug;
+        try
+        {
+            slug = await OrganizationSlug.ResolveAsync(db, request.Name, request.Slug, cancellationToken);
+        }
+        catch (OrganizationSlugTakenException)
         {
             return EndpointResults.Conflict("organization_slug_taken", "Organization slug is already taken.");
         }
 
         var now = timeProvider.GetUtcNow();
-        var organization = new Organization
+        for (var attempt = 0; attempt < 100; attempt++)
         {
-            Id = ids.NewId("org"),
-            Name = request.Name,
-            Slug = request.Slug,
-            CreatedAt = now,
-            UpdatedAt = now
-        };
-        db.Organizations.Add(organization);
-        db.OrganizationMembers.Add(new OrganizationMember
-        {
-            Id = ids.NewId("mem"),
-            OrganizationId = organization.Id,
-            UserId = principal.UserId,
-            Role = OrganizationRole.Owner,
-            CreatedAt = now,
-            UpdatedAt = now
-        });
-        await db.SaveChangesAsync(cancellationToken);
-        return Results.Created($"/api/organizations/{organization.Id}", organization.ToResponse());
+            var organization = new Organization
+            {
+                Id = ids.NewId("org"),
+                Name = request.Name,
+                Slug = slug,
+                CreatedAt = now,
+                UpdatedAt = now
+            };
+            db.Organizations.Add(organization);
+            db.OrganizationMembers.Add(new OrganizationMember
+            {
+                Id = ids.NewId("mem"),
+                OrganizationId = organization.Id,
+                UserId = principal.UserId,
+                Role = OrganizationRole.Owner,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+            try
+            {
+                await db.SaveChangesAsync(cancellationToken);
+                return Results.Created($"/api/organizations/{organization.Id}", organization.ToResponse());
+            }
+            catch (DbUpdateException exception) when (IsSlugUniqueViolation(exception))
+            {
+                db.ChangeTracker.Clear();
+                if (!string.IsNullOrWhiteSpace(request.Slug) || attempt == 99)
+                    return EndpointResults.Conflict("organization_slug_taken", "Organization slug is already taken.");
+                try
+                {
+                    slug = await OrganizationSlug.ResolveAsync(db, request.Name, null, cancellationToken);
+                }
+                catch (OrganizationSlugTakenException)
+                {
+                    return EndpointResults.Conflict("organization_slug_taken", "An organization slug could not be allocated.");
+                }
+            }
+        }
+        return EndpointResults.Conflict("organization_slug_taken", "An organization slug could not be allocated.");
     }
+
+    internal static bool IsSlugUniqueViolation(DbUpdateException exception) =>
+        exception.InnerException switch
+        {
+            SqliteException sqlite => sqlite.SqliteExtendedErrorCode == 2067 &&
+                sqlite.Message.Contains("'UNIQUE constraint failed: organizations.slug'", StringComparison.Ordinal),
+            PostgresException postgres => postgres.SqlState == PostgresErrorCodes.UniqueViolation &&
+                postgres.TableName == "organizations" && postgres.ConstraintName == "IX_organizations_slug",
+            _ => false
+        };
 
     [HttpGet("{organizationId}")]
     public async Task<IResult> GetOrganization([FromRoute] string organizationId, [FromServices] WorkspaceDbContext db, [FromServices] ControlPlaneAuthorization authorization, CancellationToken cancellationToken)

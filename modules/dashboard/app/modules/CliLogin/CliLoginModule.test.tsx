@@ -22,17 +22,51 @@ it("preserves explicit human consent instead of automatically approving after lo
   vi.mocked(getCliLoginSession).mockResolvedValue(session);
   vi.mocked(approveCliLoginSession).mockResolvedValue({ ...session, status: "approved" });
   mount();
-  expect(await screen.findByText("Status: pending")).toBeInTheDocument();
+  expect(await screen.findByText("Requested access: api_keys:write.")).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("Pending approval");
+  expect(screen.getByText("Session details").closest("details")).not.toHaveAttribute("open");
   expect(approveCliLoginSession).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Approve CLI login" }));
   await waitFor(() => expect(approveCliLoginSession).toHaveBeenCalledWith("request-1", "org-1"));
-  expect(await screen.findByText("You can return to your terminal.")).toBeInTheDocument();
+  expect(await screen.findByRole("status")).toHaveTextContent("Approved. Return to your terminal.");
+  expect(screen.queryByRole("button", { name: "Approve CLI login" })).not.toBeInTheDocument();
 });
 it("does not approve when the membership cannot write API keys", async () => {
   vi.mocked(getCliLoginSession).mockResolvedValue(session);
   mount("developer");
-  await screen.findByText("Status: pending");
-  expect(screen.getByRole("button", { name: "Approve CLI login" })).toBeDisabled();
-  expect(screen.getByRole("alert")).toHaveTextContent("do not have permission");
+  await screen.findByText("Session details");
+  expect(screen.getByRole("status")).toHaveTextContent("An organization owner or admin must approve");
+  expect(screen.queryByRole("button", { name: "Approve CLI login" })).not.toBeInTheDocument();
   expect(approveCliLoginSession).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["approved", "Approved. Return to your terminal."],
+  ["exchanged", "Approved. Return to your terminal."],
+  ["expired", "Request expired. Run municode login again."]
+] as const)("preserves the %s request state without offering approval", async (status, message) => {
+  vi.mocked(getCliLoginSession).mockResolvedValue({ ...session, status });
+  mount();
+  await screen.findByText("Session details");
+  expect(screen.getByRole("status")).toHaveTextContent(message);
+  expect(screen.queryByRole("button", { name: "Approve CLI login" })).not.toBeInTheDocument();
+  expect(screen.getByText("Session details").closest("details")).not.toHaveAttribute("open");
+  expect(screen.queryByText("Requested access: api_keys:write.")).not.toBeInTheDocument();
+});
+
+it("offers one explicit approval retry and keeps diagnostics closed by default", async () => {
+  vi.mocked(getCliLoginSession).mockResolvedValue(session);
+  vi.mocked(approveCliLoginSession).mockRejectedValueOnce(new Error("synthetic private diagnostic"))
+    .mockResolvedValueOnce({ ...session, status: "approved" });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Approve CLI login" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not approve this CLI request");
+  expect(screen.queryByText("synthetic private diagnostic")).not.toBeVisible();
+  expect(screen.getByText("Request details").closest("details")).not.toHaveAttribute("open");
+  expect(approveCliLoginSession).toHaveBeenCalledOnce();
+
+  fireEvent.click(screen.getByRole("button", { name: "Retry approval" }));
+  expect(await screen.findByRole("status")).toHaveTextContent("Approved. Return to your terminal.");
+  expect(approveCliLoginSession).toHaveBeenCalledTimes(2);
 });

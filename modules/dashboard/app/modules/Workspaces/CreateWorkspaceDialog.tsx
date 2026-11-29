@@ -4,8 +4,10 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { createDevelopmentWorkspace, getWorkspaceSelections, type WorkspaceSelectionOption, type WorkspaceSelections } from "@/api/workspacesApi";
 import { ApiError, type DevelopmentWorkspace } from "@/models/controlPlane";
+import { Disclosure } from "@/core/components/Disclosure";
 import { formatPrice, WorkspaceCostEstimate } from "./WorkspaceCostEstimate";
 
 type Props = { organizationId: string; onCreated: (workspace: DevelopmentWorkspace) => void; canManage: boolean };
@@ -13,8 +15,6 @@ type Catalog = { state: "loading" } | { state: "error"; message: string } | { st
 
 const defaultStorageGb = "20";
 const staleCodes = ["workspace_image_invalid", "workspace_profile_invalid", "workspace_plan_invalid", "workspace_placement_invalid"];
-const selectClass = "h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
-
 const optionKey = (option: WorkspaceSelectionOption) => JSON.stringify([option.imageId, option.profile, option.planId]);
 
 function persistedCreateKey(storageKey: string) {
@@ -29,15 +29,12 @@ function persistedCreateKey(storageKey: string) {
   }
 }
 
-function sizeLabel(option: WorkspaceSelectionOption) {
-  const specs = [option.cpuCount ? `${option.cpuCount} vCPU` : null, option.memoryGiB ? `${option.memoryGiB} GB RAM` : null].filter(Boolean);
-  return specs.length ? `${option.profile} · ${specs.join(", ")}` : option.profile;
+function specsLabel(option: WorkspaceSelectionOption) {
+  return [option.cpuCount ? `${option.cpuCount} vCPU` : null, option.memoryGiB ? `${option.memoryGiB} GB RAM` : null].filter(Boolean).join(", ");
 }
 
-function optionLabel(option: WorkspaceSelectionOption, currency: string | null | undefined, showImage: boolean) {
-  const hourly = formatPrice(option.computeHourlyRate, currency);
-  return [sizeLabel(option), `${option.planName} (${option.region})`, hourly ? `${hourly}/hour VPS rate` : null,
-    showImage ? option.imageName : null].filter(Boolean).join(" · ");
+function optionLabel(option: WorkspaceSelectionOption) {
+  return [option.profile, option.planName, option.region].join(" · ");
 }
 
 export function CreateWorkspaceDialog({ organizationId, onCreated, canManage }: Props) {
@@ -53,7 +50,6 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
   const [volumeSize, setVolumeSize] = useState(defaultStorageGb);
   const [externalStorage, setExternalStorage] = useState(false);
   const [customizing, setCustomizing] = useState(false);
-  const [showDetails, setShowDetails] = useState(false);
   const [catalog, setCatalog] = useState<Catalog>({ state: "loading" });
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
@@ -100,17 +96,15 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
   const currency = ready?.currency;
   const externalStorageAvailable = typeof ready?.volumeMonthlyRatePerGb === "number"
     && Number.isFinite(ready.volumeMonthlyRatePerGb) && ready.volumeMonthlyRatePerGb > 0;
-  const showImage = new Set(options.map(option => option.imageId)).size > 1;
   const choiceRequired = !!ready?.available && options.length > 0 && !selected;
   const canSubmit = !busy && validName && validVolume && !!selected && (!externalStorage || externalStorageAvailable);
   const storageMonthly = !externalStorage ? 0 : validVolume && externalStorageAvailable
     ? ready!.volumeMonthlyRatePerGb! * volumeSizeGb : null;
-  const vmHourly = formatPrice(selected?.computeHourlyRate, currency);
   const storagePrice = formatPrice(storageMonthly, currency);
 
   const reset = () => {
     setName(""); setChoice(""); setVolumeSize(defaultStorageGb); setExternalStorage(false);
-    setCustomizing(false); setShowDetails(false); setNotice(null); setError(null);
+    setCustomizing(false); setNotice(null); setError(null);
     setCatalog({ state: "loading" });
   };
   const changeOpen = (next: boolean) => {
@@ -159,11 +153,14 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
 
   const choiceField = <div className="space-y-2">
     <Label htmlFor={`${id}-option`}>Size and location</Label>
-    <select id={`${id}-option`} className={selectClass} required disabled={busy} value={choice}
-      aria-describedby={choiceRequired ? `${id}-option-help` : undefined} onChange={event => { setChoice(event.target.value); setNotice(null); }}>
-      <option value="">Choose an option</option>
-      {options.map(option => <option key={optionKey(option)} value={optionKey(option)}>{optionLabel(option, currency, showImage)}</option>)}
-    </select>
+    <Select required disabled={busy} value={choice} onValueChange={value => { setChoice(value); setNotice(null); }}>
+      <SelectTrigger id={`${id}-option`} className="h-10 w-full" aria-describedby={choiceRequired ? `${id}-option-help` : undefined}>
+        <SelectValue placeholder="Choose an option" />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map(option => <SelectItem key={optionKey(option)} value={optionKey(option)}>{optionLabel(option)}</SelectItem>)}
+      </SelectContent>
+    </Select>
     {choiceRequired && <p id={`${id}-option-help`} className="text-xs text-muted-foreground">
       {notice ?? "There's no default for your organization. Choose the size and location to use; prices differ."}
     </p>}
@@ -199,31 +196,33 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setRevision(value => value + 1)}>Retry</Button>
           </div>}
           {choiceRequired && !customizing && choiceField}
-          {selected && <section aria-label="Summary" className="space-y-2 rounded-md border bg-muted/20 p-4 text-sm">
-            <p className="break-words font-medium">{selected.planName} · {selected.region}</p>
-            <p className="text-muted-foreground">
-              {vmHourly ? `${vmHourly}/hour ${externalStorage ? "while running" : "even while stopped"}` : "Hourly VM pricing unavailable"}
-              {" · "}
-              {!externalStorage ? "Local disk included" : storagePrice ? `${storagePrice}/month for external storage` : "Storage pricing unavailable"}
-            </p>
-            <Button type="button" variant="ghost" size="sm" className="-ml-2"
-              aria-expanded={showDetails} aria-controls={`${id}-details`} onClick={() => setShowDetails(value => !value)}>
-              {showDetails ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
-              Details
-            </Button>
-            <div id={`${id}-details`} hidden={!showDetails} className="space-y-3 border-t pt-3">
-              <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
-                <dt className="text-muted-foreground">Size</dt><dd className="break-words">{sizeLabel(selected)}</dd>
-                <dt className="text-muted-foreground">Storage</dt><dd>{!externalStorage ? "Local VM disk · included in VM price" : validVolume ? `${volumeSizeGb} GB external storage` : "Enter 10–10,000 GB"}</dd>
-                <dt className="text-muted-foreground">Image</dt><dd className="break-words">{selected.imageName}</dd>
-              </dl>
-              <WorkspaceCostEstimate computeHourlyRate={selected.computeHourlyRate} monthlyStorage={storageMonthly} currency={currency}
-                localOnly={!externalStorage} className="space-y-2 border-t pt-2" />
-              <p className="text-xs text-muted-foreground">{externalStorage
-                ? "External storage keeps files between starts and is billed until you delete the workspace."
-                : "Stop and reboot preserve local files. The VPS keeps billing while stopped, and provider deletion or replacement loses its disk."}</p>
-            </div>
-          </section>}
+          {selected && <>
+            <section aria-label="Summary" className="space-y-2 rounded-md border bg-muted/20 p-4 text-sm">
+              <p className="break-words font-medium">{selected.profile} · {selected.planName} · {selected.region}</p>
+              <p>{!externalStorage ? "Local VM disk included in the compute price." : `External storage · ${validVolume ? `${volumeSizeGb} GB` : "size required"} · ${storagePrice ?? "price unavailable"}/month.`}</p>
+              <p className="text-muted-foreground">{!externalStorage
+                ? "Compute stays billed while stopped; provider deletion or replacement loses local data."
+                : "Stopping releases compute billing; external storage stays billed and is not a backup."}</p>
+              <Disclosure label="Setup details" contentClassName="px-0">
+                <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
+                  <dt className="text-muted-foreground">Size</dt><dd className="break-words">{selected.profile}{specsLabel(selected) ? ` · ${specsLabel(selected)}` : ""}</dd>
+                  <dt className="text-muted-foreground">Image</dt><dd className="break-words">{selected.imageName}</dd>
+                  <dt className="text-muted-foreground">Catalog reference</dt><dd className="break-words">{selected.imageId} · {selected.planId}</dd>
+                  <dt className="text-muted-foreground">Provider</dt><dd className="break-words">{selected.providerAccountName}</dd>
+                  <dt className="text-muted-foreground">Server type</dt><dd>{selected.sku}</dd>
+                  {selected.agents?.length ? <><dt className="text-muted-foreground">Agents</dt>
+                    <dd className="break-words">{selected.agents.map(agent => `${agent.name} ${agent.version}`).join(", ")}</dd></> : null}
+                  <dt className="text-muted-foreground">Storage layout</dt><dd>{externalStorage
+                    ? "Retained provider volume"
+                    : "Local-only primary VM disk"}</dd>
+                  {externalStorage && <><dt className="text-muted-foreground">Storage size</dt>
+                    <dd>{validVolume ? `${volumeSizeGb} GB` : "Enter 10–10,000 GB"}</dd></>}
+                </dl>
+              </Disclosure>
+            </section>
+            <WorkspaceCostEstimate computeHourlyRate={selected.computeHourlyRate} monthlyStorage={storageMonthly} currency={currency}
+              localOnly={!externalStorage} className="space-y-2 rounded-md border p-4 text-sm" />
+          </>}
           {ready?.available && options.length > 0 && <div className="space-y-4">
             <Button type="button" variant="ghost" size="sm" className="-ml-2" aria-expanded={customizing}
               aria-controls={`${id}-customize`} onClick={() => setCustomizing(value => !value)}>
@@ -236,11 +235,11 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
                 <label className="flex items-center gap-2" htmlFor={`${id}-external`}>
                   <input id={`${id}-external`} type="checkbox" checked={externalStorage} disabled={busy || (!externalStorageAvailable && !externalStorage)}
                     onChange={event => setExternalStorage(event.target.checked)} />
-                  Use external storage (additional charge)
+                  Use external storage
                 </label>
-                <p className="text-xs text-muted-foreground">Optional retained volume: stopping releases compute; starting restores it. Storage charges continue while stopped.</p>
+                <p className="text-xs text-muted-foreground">Optional retained volume with a separate monthly charge.</p>
                 {!externalStorageAvailable && <p role="status" className="text-xs text-muted-foreground">
-                  External storage pricing is unavailable. Local-only creation is available; ask your operator to configure volume pricing to opt in.
+                  External storage is unavailable because volume pricing is missing or zero. Local-only creation remains available; ask your operator to configure volume pricing.
                 </p>}
               </div>
               {externalStorage && <div className="space-y-2">

@@ -97,24 +97,31 @@ export function WorkspaceEnvironmentActions({
       setStopError(null);
       setStopConfirmation(null);
     }}>
-      <DialogContent onCloseAutoFocus={event => { event.preventDefault(); trigger.current?.focus(); }}
+      <DialogContent className="flex max-h-[90dvh] max-w-2xl flex-col overflow-hidden p-0" onCloseAutoFocus={event => { event.preventDefault(); trigger.current?.focus(); }}
         onEscapeKeyDown={event => { if (stopping) event.preventDefault(); }}
         onInteractOutside={event => { if (stopping) event.preventDefault(); }}>
-        <DialogHeader>
+        <DialogHeader className="shrink-0 px-6 pt-6">
           <DialogTitle>Stop all VMs?</DialogTitle>
-          <DialogDescription>Each VM stops separately. {item.storageLayout === 3
-            ? "Stop pauses the primary guest and retains the same VPS and local disk; compute billing continues while stopped. Start resumes the same server and generation. Only separately confirmed Delete destroys the VPS and disk."
-            : "Files on the primary VM's storage are kept, and storage charges continue."} A temporary VM stops only after its tasks finish and its Git work is saved; a VM that can't stop keeps its server and may keep charging.</DialogDescription>
+          <DialogDescription>{item.storageLayout === 3
+            ? "Stop retains the VPS and local disk and compute billing continues while stopped. Only separately confirmed Delete destroys the VPS and disk."
+            : "Stopping keeps each VM's saved files."} Temporary VMs stop after Git work is saved.</DialogDescription>
         </DialogHeader>
-        <ul className="max-h-64 space-y-2 overflow-auto text-sm">
-          {vms.map(vm => <li key={vm.id} className="break-words rounded-md border p-3">
-            <strong>{vm.kind === "primary" ? "Primary VM" : vm.workBranch ?? "Temporary VM"}</strong> · {phaseLabel(vm)} · Git save: {vm.gitStatus.replaceAll("_", " ")}
-            <span className="block text-xs text-muted-foreground">{vm.id} · generation {vm.generation}</span>
-          </li>)}
-        </ul>
-        <p className="text-sm text-muted-foreground">Stopping doesn't discard unsaved work or affect other workspaces. A temporary VM's disk is deleted after it stops safely; files ignored by Git aren't saved.</p>
-        {stopError && <p role="alert" className="text-sm text-destructive">{stopError}</p>}
-        <DialogFooter className="gap-2">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-6 py-4">
+          <ul className="space-y-2 text-sm">
+            {vms.map(vm => <li key={vm.id} className="break-words rounded-md border p-3">
+              <strong>{vm.kind === "primary" ? "Primary VM" : vm.workBranch ?? "Temporary VM"}</strong> · {phaseLabel(vm)}
+            </li>)}
+          </ul>
+          <p className="text-sm text-muted-foreground">Stopping does not delete the workspace or affect other workspaces.</p>
+          <details className="rounded-md border p-3 text-xs">
+            <summary className="cursor-pointer font-medium">Technical Details</summary>
+            <div className="mt-2 space-y-2">
+              {vms.map(vm => <p key={vm.id}>{vm.id} · generation {vm.generation} · phase {vm.phase} · Git save {vm.gitStatus}</p>)}
+            </div>
+          </details>
+          {stopError && <p role="alert" className="text-sm text-destructive">{stopError}</p>}
+        </div>
+        <DialogFooter className="shrink-0 gap-2 border-t px-6 py-4">
           <Button variant="outline" disabled={stopping} onClick={() => setStopConfirmation(null)}>Cancel stop all</Button>
           <Button disabled={stopping || !canManage} onClick={() => void stopAll()}>{stopping ? "Stopping…" : "Confirm stop all"}</Button>
         </DialogFooter>

@@ -38,9 +38,12 @@ it("shows an empty repository consequence without claiming repository access", a
 it("offers private personal and organization registration only to administrators", async () => {
   render(<MemoryRouter><GitHubSettingsModule /></MemoryRouter>);
   expect(await screen.findByRole("button", { name: "Set up GitHub" })).toBeInTheDocument();
-  expect(screen.getByLabelText("App owner type")).toHaveValue("User");
-  fireEvent.change(screen.getByLabelText("App owner type"), { target: { value: "Organization" } });
-  expect(screen.getByLabelText("App owner type")).toHaveValue("Organization");
+  expect(screen.getByLabelText("App owner type")).toHaveTextContent("Personal account");
+  const ownerType = screen.getByLabelText("App owner type");
+  fireEvent.pointerDown(ownerType, { button: 0, ctrlKey: false });
+  fireEvent.click(ownerType);
+  fireEvent.click(await screen.findByRole("option", { name: "Organization" }));
+  expect(screen.getByLabelText("App owner type")).toHaveTextContent("Organization");
   fireEvent.click(screen.getByRole("button", { name: "Setup details" }));
   expect(screen.getByText(/Create an App, then install it/)).toBeInTheDocument();
   expect(screen.getByText(/choose which repositories Municode can access/)).toBeInTheDocument();
@@ -77,6 +80,16 @@ it("fetches repositories from the tenant connection and clears the previous tena
   await waitFor(() => expect(screen.queryByText("fixture/private (private)")).not.toBeInTheDocument());
 });
 
+it("does not display or mutate the previous organization while a requested selection is unavailable", async () => {
+  vi.mocked(apiRequest).mockResolvedValue({ organizationId: "org", status: "setup_pending", connectionId: "old" });
+  const view = render(<MemoryRouter><GitHubSettingsModule /></MemoryRouter>);
+  expect(await screen.findByRole("button", { name: "Discard pending attempt" })).toBeInTheDocument();
+  view.rerender(<MemoryRouter><GitHubSettingsModule requestedOrganizationId="foreign" /></MemoryRouter>);
+  expect(await screen.findByRole("alert")).toHaveTextContent("not available");
+  expect(screen.queryByRole("button", { name: "Discard pending attempt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Disconnect" })).not.toBeInTheDocument();
+});
+
 it("discards a cancelled pending attempt explicitly before submitting a fresh manifest", async () => {
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
   const submit = vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(() => {});
@@ -104,7 +117,7 @@ it("discards a cancelled pending attempt explicitly before submitting a fresh ma
   fireEvent.click(setup);
   await waitFor(() => expect(submit).toHaveBeenCalledOnce());
   expect(apiRequest).toHaveBeenCalledWith("/api/github-apps/setup", {
-    method: "POST", body: { organizationId: "org", ownerLogin: "fixture", ownerType: "User" },
+    method: "POST", body: { organizationId: "org", ownerLogin: "fixture", ownerType: "User", onboarding: false },
   });
   const form = document.querySelector<HTMLFormElement>('form[action^="https://github.com/"]')!;
   expect(form.action).toBe("https://github.com/settings/apps/new?state=fresh-state");

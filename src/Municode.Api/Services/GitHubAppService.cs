@@ -63,8 +63,10 @@ public sealed class GitHubAppService(WorkspaceDbContext db, ISecretStore secrets
             url = console,
             description = "Private GitHub connection for this Municode organization. The registering administrator owns this App.",
             @public = false,
-            redirect_url = console + "/settings/github/callback?connectionId=" + connection.Id,
-            setup_url = console + "/settings/github/installed?connectionId=" + connection.Id,
+            redirect_url = console + "/settings/github/callback?connectionId=" + connection.Id +
+                (request.Onboarding ? "&continuation=onboarding" : ""),
+            setup_url = console + "/settings/github/installed?connectionId=" + connection.Id +
+                (request.Onboarding ? "&continuation=onboarding" : ""),
             setup_on_update = true,
             hook_attributes = new { url = api + "/api/github-apps/" + connection.Id + "/webhook", active = true },
             default_permissions = new { contents = "write", pull_requests = "write", metadata = "read" },
