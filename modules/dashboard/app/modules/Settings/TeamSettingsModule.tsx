@@ -5,6 +5,8 @@ import {
   useCollectionQuery,
 } from "@/core/components/collectionQuery";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/core/components/EmptyState";
 import {
   Table,
   TableBody,
@@ -93,10 +95,22 @@ export function TeamSettingsModule() {
             ]}
             sorts={options(["name", "role"])}
           />
-          {profileError ? <p role="alert">{profileError}</p> : null}
-          {!memberships.length ? <p>No matching memberships.</p> : null}
         </CardHeader>
         <CardContent className="p-0">
+          {profileError ? (
+            <EmptyState role="alert" title="Team could not be loaded"
+              action={<Button variant="outline" onClick={() => void refreshProfile()}>Retry</Button>}>
+              {profileError}
+            </EmptyState>
+          ) : status === "initializing" ? (
+            <EmptyState role="status" title="Loading team">Fetching your memberships…</EmptyState>
+          ) : !memberships.length ? (
+            <EmptyState title={query.search || Object.values(query.filters).some(Boolean) ? "No matching memberships" : "No memberships"}>
+              {query.search || Object.values(query.filters).some(Boolean)
+                ? "Try a different search or clear the role filter."
+                : "No organization memberships are available."}
+            </EmptyState>
+          ) : (
           <Table>
             <TableHeader>
               <TableRow>
@@ -115,6 +129,7 @@ export function TeamSettingsModule() {
               ))}
             </TableBody>
           </Table>
+          )}
         </CardContent>
       </Card>
     </PageScaffold>
