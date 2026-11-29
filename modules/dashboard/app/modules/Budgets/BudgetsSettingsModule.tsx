@@ -5,6 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Disclosure } from "@/core/components/Disclosure";
 import { EmptyState } from "@/core/components/EmptyState";
@@ -29,8 +30,6 @@ export function budgetStatus(budget: Budget) {
 
 const periodLabels = { month: "Monthly", week: "Weekly", quarter: "Quarterly" } as const;
 const periodNouns = { month: "month", week: "week", quarter: "quarter" } as const;
-const selectClass = "h-10 w-full rounded-md border border-input bg-background px-3 text-sm";
-
 /** For example "2026-W49 (Nov 30 – Dec 6, UTC)"; the end is exclusive. */
 export function periodLabel(projection: BudgetProjection) {
   const day = (value: Date) => value.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
@@ -333,9 +332,13 @@ function BudgetForm({ organizationId, budget, providers, workspaces, onCancel, o
           <Input id="budget-name" value={name} maxLength={128} required onChange={event => setName(event.target.value)} /></div>
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="grid gap-2"><Label htmlFor="budget-period">Period</Label>
-            <select id="budget-period" className={selectClass} value={period} onChange={event => setPeriod(event.target.value as BudgetPeriod)}>
-              {(Object.keys(periodLabels) as BudgetPeriod[]).map(value => <option key={value} value={value}>{periodLabels[value]}</option>)}
-            </select>
+            <Select value={period} onValueChange={value => setPeriod(value as BudgetPeriod)}>
+              <SelectTrigger id="budget-period"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {(Object.keys(periodLabels) as BudgetPeriod[]).map(value =>
+                  <SelectItem key={value} value={value}>{periodLabels[value]}</SelectItem>)}
+              </SelectContent>
+            </Select>
             <p className="text-xs text-muted-foreground">UTC calendar months, ISO weeks (Monday to Sunday) or calendar quarters.</p></div>
           <div className="grid gap-2"><Label htmlFor="budget-amount">Amount per {periodNouns[period]}</Label>
             <Input id="budget-amount" type="number" min="0.01" step="0.01" required value={amount} onChange={event => setAmount(event.target.value)} /></div>

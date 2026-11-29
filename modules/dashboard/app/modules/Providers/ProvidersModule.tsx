@@ -28,6 +28,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   Table,
   TableBody,
   TableCell,
@@ -64,9 +71,6 @@ import { Disclosure } from "../../core/components/Disclosure";
 import { EmptyState } from "../../core/components/EmptyState";
 import { PageScaffold } from "../../core/components/PageScaffold";
 import { ApiError } from "../../models/controlPlane";
-
-const selectClass =
-  "h-10 w-full rounded-md border border-input bg-background px-3 text-sm disabled:cursor-not-allowed disabled:opacity-60";
 
 function getErrorMessage(error: unknown, fallback = "Unable to save changes.") {
   return error instanceof Error && error.message ? error.message : fallback;
@@ -2020,38 +2024,40 @@ function PlanDialogForm({
         <Label htmlFor="plan-account">Provider account</Label>
         {mode === "edit" && currentPlan ? (
           <>
-            <select
-              id="plan-account"
-              aria-describedby="plan-account-help"
-              className={selectClass}
-              disabled
-              value={currentPlan.providerAccountId}
-            >
-              <option value={currentPlan.providerAccountId}>
-                {resolveAccountName(currentPlan, accounts)} (
-                {formatProviderName(currentPlan.providerType, types)})
-              </option>
-            </select>
+            <Select disabled value={currentPlan.providerAccountId}>
+              <SelectTrigger id="plan-account" aria-describedby="plan-account-help">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={currentPlan.providerAccountId}>
+                  {resolveAccountName(currentPlan, accounts)} (
+                  {formatProviderName(currentPlan.providerType, types)})
+                </SelectItem>
+              </SelectContent>
+            </Select>
             <p id="plan-account-help" className="text-xs text-muted-foreground">
               Provider account cannot be changed for an existing plan. Duplicate this plan
               to use another account.
             </p>
           </>
         ) : (
-          <select
-            id="plan-account"
-            className={selectClass}
+          <Select
             required
             disabled={busy}
             value={accountId}
-            onChange={(event) => handleAccountChange(event.target.value)}
+            onValueChange={handleAccountChange}
           >
-            {enabledAccounts.map((acc) => (
-              <option key={acc.id} value={acc.id}>
-                {acc.name} ({formatProviderName(acc.providerType, types)})
-              </option>
-            ))}
-          </select>
+            <SelectTrigger id="plan-account">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {enabledAccounts.map((acc) => (
+                <SelectItem key={acc.id} value={acc.id}>
+                  {acc.name} ({formatProviderName(acc.providerType, types)})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         )}
       </div>
 
@@ -2145,17 +2151,22 @@ function PlanDialogForm({
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor="plan-platform">Linux platform</Label>
-              <select
-                id="plan-platform"
-                aria-describedby={locked ? "plan-locked-explanation" : undefined}
-                className={selectClass}
+              <Select
                 disabled={locked || busy}
                 value={platform}
-                onChange={(event) => setPlatform(event.target.value)}
+                onValueChange={setPlatform}
               >
-                <option value="linux/amd64">linux/amd64</option>
-                <option value="linux/arm64">linux/arm64</option>
-              </select>
+                <SelectTrigger
+                  id="plan-platform"
+                  aria-describedby={locked ? "plan-locked-explanation" : undefined}
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="linux/amd64">linux/amd64</SelectItem>
+                  <SelectItem value="linux/arm64">linux/arm64</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
           </div>
         ) : null}
@@ -2269,23 +2280,25 @@ function AccountDialogForm({
       {account ? (
         <div className="grid gap-1.5">
           <Label htmlFor="provider-type">Provider</Label>
-          <select id="provider-type" className={selectClass} disabled value={account.providerType}>
-            <option value={account.providerType}>
-              {formatProviderName(account.providerType, providerOptions)}
-            </option>
-          </select>
+          <Select disabled value={account.providerType}>
+            <SelectTrigger id="provider-type">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={account.providerType}>
+                {formatProviderName(account.providerType, providerOptions)}
+              </SelectItem>
+            </SelectContent>
+          </Select>
         </div>
       ) : (
         <>
           <div className="grid gap-1.5">
             <Label htmlFor="provider-type">Provider</Label>
-            <select
-              id="provider-type"
-              className={selectClass}
+            <Select
               disabled={busy}
               value={type}
-              onChange={(event) => {
-                const nextType = event.target.value;
+              onValueChange={(nextType) => {
                 setType(nextType);
                 setOsId(
                   String(
@@ -2295,12 +2308,17 @@ function AccountDialogForm({
                 );
               }}
             >
-              {providerOptions.map((item) => (
-                <option key={item.type} value={item.type}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
+              <SelectTrigger id="provider-type">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {providerOptions.map((item) => (
+                  <SelectItem key={item.type} value={item.type}>
+                    {item.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           <div className="grid gap-1.5">

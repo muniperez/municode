@@ -309,7 +309,8 @@ it("creates weekly budgets scoped to workspaces or single VMs and shows the peri
 
   fireEvent.click(screen.getByRole("button", { name: "Create budget" }));
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Sprint" } });
-  fireEvent.change(screen.getByLabelText("Period"), { target: { value: "week" } });
+  fireEvent.click(screen.getByLabelText("Period"));
+  fireEvent.click(await screen.findByRole("option", { name: "Weekly" }));
   fireEvent.change(screen.getByLabelText("Amount per week"), { target: { value: "10" } });
   fireEvent.click(await screen.findByRole("checkbox", { name: "VM API primary s-2vcpu" }));
   fireEvent.click(screen.getByRole("checkbox", { name: "Workspace API" }));
