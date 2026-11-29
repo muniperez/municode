@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 from datetime import datetime, timezone
 import json
+import hashlib
+import io
 import os
 from pathlib import Path
 import re
@@ -8,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -35,7 +38,10 @@ fi
 DOCKER = r"""#!/usr/bin/env python3
 import os
 from pathlib import Path
+import hashlib
+import json
 import sys
+import tarfile
 
 # deploy_host's runner passes only PATH and HOME; fall back to the fixture layout.
 state = Path(os.environ.get("FAKE_STATE_DIR") or Path(sys.argv[0]).resolve().parent.parent / "state")
@@ -63,10 +69,22 @@ def exists(name):
 if args == ["compose", "version"]:
     raise SystemExit(0)
 if args[:3] == ["image", "load", "--input"]:
-    print("Loaded image ID: " + Path(args[3]).read_text().strip())
+    image = Path(args[3])
+    with tarfile.open(image) as archive:
+        entry = json.load(archive.extractfile("manifest.json"))[0]
+        config = archive.extractfile(entry["Config"]).read()
+    image_id = "sha256:" + hashlib.sha256(config).hexdigest()
+    if exists("containerd"):
+        image_id = "sha256:" + hashlib.sha256(image.read_bytes()).hexdigest()
+        touch(image_id[7:] + ".archive", str(image))
+    print("Loaded image ID: " + image_id)
     raise SystemExit(0)
 if args[:2] == ["image", "inspect"]:
     print(args[-1])
+    raise SystemExit(0)
+if args[:2] == ["image", "save"]:
+    archive = Path((state / (args[-1][7:] + ".archive")).read_text())
+    sys.stdout.buffer.write(archive.read_bytes())
     raise SystemExit(0)
 if args[:2] == ["compose", "exec"] and any(
         command in " ".join(args) for command in
@@ -177,7 +195,9 @@ raise SystemExit(0)
 
 class SeedStartTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        artifacts = ROOT / ".local/artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=artifacts)
         self.root = Path(self.temporary.name)
         self.release = self.root / "release"
         shutil.copytree(SEED_START.parent, self.release)
@@ -337,9 +357,17 @@ class SeedStartTests(unittest.TestCase):
             if "=" in line and not line.startswith("#")) if key.endswith("_IMAGE")}
         images, lines = {}, ["MUNICODE_RUNTIME_PULL_POLICY=never"]
         (self.release / "images").mkdir()
-        for index, name in enumerate(("api", "worker", "gateway"), 1):
-            image_id = "sha256:" + str(index) * 64
-            (self.release / "images" / f"{name}.tar").write_text(image_id)
+        for name in ("api", "worker", "gateway"):
+            config = json.dumps({"architecture": "amd64", "config": {"Labels": {"component": name}},
+                                 "rootfs": {"type": "layers", "diff_ids": []}}).encode()
+            image_id = "sha256:" + hashlib.sha256(config).hexdigest()
+            with tarfile.open(self.release / "images" / f"{name}.tar", "w") as archive:
+                for path, data in (("manifest.json", json.dumps([{"Config": "config.json",
+                                                                 "Layers": [], "RepoTags": None}]).encode()),
+                                   ("config.json", config)):
+                    member = tarfile.TarInfo(path)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
             reference = f"municode-{name}:local-{image_id[7:]}"
             images[name] = {"path": f"images/{name}.tar", "sha256": "0" * 64,
                             "imageId": image_id, "reference": reference}
@@ -369,9 +397,37 @@ class SeedStartTests(unittest.TestCase):
         loads = [index for index, line in enumerate(log) if line.startswith("image load --input")]
         self.assertEqual([log[index].split()[3] for index in loads],
                          [str(self.release / "images" / f"{name}.tar") for name in ("api", "worker", "gateway")])
-        self.assertIn("image tag " + "sha256:" + "1" * 64 + " municode-api:local-" + "1" * 64, log)
+        image = json.loads((self.release / "release-manifest.json").read_text())["imageArchives"]["api"]
+        self.assertIn(f"image tag {image['imageId']} {image['reference']}", log)
         first_up = next(index for index, line in enumerate(log) if line.startswith("compose up"))
         self.assertLess(max(loads), first_up)
+
+    def test_containerd_local_build_verifies_config_before_starting_compose(self):
+        command, _ = self.make_local_build()
+        (self.state / "containerd").touch()
+        completed = subprocess.run(command, env=self.env, capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        log = (self.state / "docker.log").read_text().splitlines()
+        exports = [index for index, line in enumerate(log) if line.startswith("image save sha256:")]
+        self.assertEqual(len(exports), 3)
+        self.assertLess(max(exports), next(index for index, line in enumerate(log)
+                                          if line.startswith("compose up")))
+        image = json.loads((self.release / "release-manifest.json").read_text())["imageArchives"]["api"]
+        self.assertNotIn(f"image tag {image['imageId']} {image['reference']}", log)
+        self.assertTrue(any(line.endswith(" " + image["reference"]) for line in log if line.startswith("image tag")))
+
+    def test_containerd_mismatched_config_returns_safe_status_before_compose(self):
+        command, _ = self.make_local_build()
+        (self.state / "containerd").touch()
+        path = self.release / "release-manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["imageArchives"]["api"]["imageId"] = "sha256:" + "0" * 64
+        path.write_text(json.dumps(manifest))
+        completed = subprocess.run(command, env=self.env, capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 46, completed.stderr)
+        log = (self.state / "docker.log").read_text()
+        self.assertNotIn("image tag", log)
+        self.assertNotIn("compose up", log)
 
     def test_local_build_refuses_a_dirty_bundle_before_compose(self):
         command, _ = self.make_local_build(dirty=True)

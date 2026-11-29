@@ -95,7 +95,11 @@ try:
     manifest = json.loads((root / "release-manifest.json").read_text())
     deploy_host.require("municode-v" + manifest["version"] == sys.argv[2],
                         "The local build does not match the selected release tag.")
-    deploy_host.prime_images(deploy_host.Runner(), root, manifest)
+    try:
+        deploy_host.prime_images(deploy_host.Runner(), root, manifest)
+    except deploy_host.LocalImageError:
+        # Reserved status maps to a fixed CLI diagnostic; never forward remote output.
+        sys.exit(46)
 except (ImportError, OSError, ValueError, KeyError) as error:
     sys.exit(f"Loading the local build's images failed: {error}")
 PY

@@ -236,7 +236,12 @@ install -d -m 0700 __REMOTE__
             + " --release-root \"$bundle_root\""
             + " --bundle-sha256 " + Quote(state.Plan.Release.BundleSha256)
             + " --setup-token-output " + Quote(remote + "/setup-token");
-        await RequireSshAsync(state, directory, command, cancellationToken);
+        var installed = await SshAsync(state, directory, command, cancellationToken);
+        SeedGuard.Require(installed.ExitCode != 46,
+            "Bundled Docker image identity verification failed. Re-verify or rebuild the local bundle, "
+            + "then retry seed resume or deploy plan. Do not bypass image verification.");
+        SeedGuard.Require(installed.ExitCode == 0,
+            "A pinned SSH host operation failed. The journal and billable VPS are retained; diagnostics may contain secrets and were suppressed.");
         await DownloadAsync(state, directory, remote + "/setup-token", setupToken, cancellationToken);
     }
 

@@ -359,6 +359,38 @@ public sealed class SeedHostTests
         return release;
     }
 
+    [Theory]
+    [InlineData(46, "Bundled Docker image identity verification failed")]
+    [InlineData(1, "A pinned SSH host operation failed")]
+    public async Task InstallFailureShowsOnlySafeActionableDiagnostic(int exitCode, string expected)
+    {
+        using var fixture = new HostFixture();
+        var state = State();
+        state.HostFingerprint = "SHA256:" + new string('A', 43);
+        state.InstallationId = "municode-" + state.Id;
+        var process = new InstallFailureProcess(exitCode);
+
+        var error = await Assert.ThrowsAsync<CliCommandException>(() =>
+            new SeedHost(process).InstallAsync(state, fixture.Root, ReleaseFiles(fixture.Root), CancellationToken.None));
+
+        Assert.Contains(expected, error.Message);
+        Assert.DoesNotContain("synthetic-secret", error.Message);
+        if (exitCode == 46)
+        {
+            Assert.Contains("rebuild the local bundle", error.Message);
+            Assert.Contains("seed resume", error.Message);
+        }
+    }
+
+    private sealed class InstallFailureProcess(int exitCode) : ISeedProcess
+    {
+        public Task<SeedProcessResult> RunAsync(
+            string fileName, IReadOnlyList<string> arguments, byte[]? input, CancellationToken cancellationToken) =>
+            Task.FromResult(new SeedProcessResult(
+                fileName == "ssh" && arguments[^1].Contains("seed-start.sh", StringComparison.Ordinal) ? exitCode : 0,
+                "synthetic-secret\nuntrusted remote diagnostic"));
+    }
+
     private static string HostKey()
     {
         var key = new byte[51];
