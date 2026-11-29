@@ -61,6 +61,7 @@ class FakeDeployDocker:
         return {
             "services": {"postgres": {
                 "image": env["MUNICODE_POSTGRES_IMAGE"], "restart": "unless-stopped",
+                "command": None, "entrypoint": None,
                 "environment": {"POSTGRES_DB": "postgres", "POSTGRES_USER": "postgres",
                                 "POSTGRES_PASSWORD_FILE": "/run/secrets/postgres-admin-password"},
                 "volumes": [{"type": "volume", "source": "postgres", "target": "/var/lib/postgresql/data"}],
@@ -317,6 +318,7 @@ class RetainedPostgresTests(unittest.TestCase):
         cases = [
             {"Image": "sha256:" + "0" * 64},
             {"Mounts": [container["Mounts"][0] | {"Name": "foreign"}, container["Mounts"][1]]},
+            {"Config": container["Config"] | {"Cmd": []}},
             {"Config": container["Config"] | {"Env": container["Config"]["Env"] + ["PGDATA=/foreign"]}},
             {"HostConfig": {"RestartPolicy": {"Name": "no"}}},
             {"NetworkSettings": {"Networks": {"foreign": {}}}},
@@ -336,9 +338,16 @@ class RetainedPostgresTests(unittest.TestCase):
 
     def test_target_must_preserve_database_and_secret_mount_contract(self):
         config = self.fake.postgres_spec
+        postgres = config["services"]["postgres"]
+        normalized = config | {"services": {"postgres": postgres | {"secrets": [
+            {"source": "postgres-admin-password", "target": "/run/secrets/postgres-admin-password"},
+        ]}}}
+        self.assertEqual(self.host.secrets / "postgres-admin-password",
+                         deploy_host.postgres_mount_contract(self.host, normalized, self.installation))
         for field, value in (
             ("volumes", [{"type": "volume", "source": "foreign", "target": "/var/lib/postgresql/data"}]),
             ("secrets", [{"source": "foreign"}]),
+            ("secrets", [{"source": "postgres-admin-password", "target": "/foreign"}]),
         ):
             with self.subTest(field=field):
                 target = config | {"services": {"postgres": config["services"]["postgres"] | {field: value}}}
