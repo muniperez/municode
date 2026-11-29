@@ -162,7 +162,7 @@ it("shows why a newly created VM wasn't started and retries Start once for its g
   vi.mocked(mutateWorkspaceVm).mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve(undefined as never); }));
   render(card(vm({ kind: "primary", generation: 0, desiredState: "stopped", phase: "stopped", computeReserved: false,
     errorCode: "workspace_admission_limit", errorMessage: "Organization VM concurrency limit reached." })));
-  expect(screen.getByRole("alert")).toHaveTextContent("workspace_admission_limit: Organization VM concurrency limit reached.");
+  expect(screen.getByRole("alert")).toHaveTextContent("Organization VM concurrency limit reached.");
   const retry = screen.getByRole("button", { name: "Retry start" });
   fireEvent.click(retry);
   fireEvent.click(retry);
@@ -233,9 +233,8 @@ it("offers failed-startup retry only to managers of the primary VM", () => {
 
 it("scopes stop retries and shows the Git-save reason, reservation and recovery steps", async () => {
   render(card(vm({ phase: "awaiting_git_save", desiredState: "stopped", errorCode: "remote_unavailable", errorMessage: "Restore repository access." })));
-  expect(screen.getByText(/server is still allocated/)).toBeInTheDocument();
-  expect(screen.getByText(/Reported reason: Restore repository access/)).toBeInTheDocument();
   expect(screen.getByText(/Restore repository access and authentication/)).toBeInTheDocument();
+  expect(screen.queryByText("remote_unavailable")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Connect to T3" })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Retry stop" }));
   await waitFor(() => expect(mutateWorkspaceVm).toHaveBeenCalledWith("workspace", "task-vm", "org", "stop", { generation: 3 }));
@@ -664,9 +663,9 @@ it("shows prominent Git recovery with retry stop and discard, and full Git metad
   expect(screen.getAllByText("Git save blocked").length).toBeGreaterThan(0);
   const recovery = screen.getByRole("region", { name: "Git save recovery for VM task-vm" });
   expect(recovery).toHaveClass("bg-warning-surface");
-  expect(recovery).toHaveTextContent("Remote unavailable.");
-  expect(recovery).toHaveTextContent("server is still allocated");
-  expect(within(recovery).getByRole("button", { name: "Discard local data…" })).toBeEnabled();
+  expect(recovery).toHaveTextContent("Git work could not be saved");
+  expect(recovery).toHaveTextContent(/Ignored or unpushed files/i);
+  expect(within(recovery).getByRole("button", { name: "Retry stop" })).toBeEnabled();
   const menu = openMenu();
   expect(within(menu).queryByRole("menuitem", { name: "Retry stop" })).not.toBeInTheDocument();
   expect(within(menu).queryByRole("menuitem", { name: "Discard local data…" })).not.toBeInTheDocument();

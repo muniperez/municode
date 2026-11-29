@@ -41,12 +41,19 @@ function ScopedWorkspaceDetail({ item, organizationId, refresh, canManage: canMa
     catch (reason) { if (mounted.current) setRefreshError(`Operation accepted. Refresh failed: ${message(reason)}`); }
   };
   return <div className="min-w-0 space-y-6">
-    {item.errorCode && !(primary && (vmStartup(primary).failed || vmStartup(primary).reconciling || primary.errorCode === item.errorCode)) && <p role="alert" className="text-sm text-destructive">{item.errorCode}: {item.errorMessage}</p>}
+    {item.errorCode && !(primary && (vmStartup(primary).failed || vmStartup(primary).reconciling || primary.errorCode === item.errorCode)) &&
+      deletion !== "failed" && <p role="alert" className="text-sm text-destructive">{item.errorMessage ?? "This workspace needs attention."}</p>}
     {refreshError && <p role="alert" className="text-sm text-destructive">{refreshError}</p>}
     {deletion === "deleting" && <p role="status" className="rounded-md border border-warning bg-warning-surface p-3 text-sm text-warning">
       Deleting this workspace and its saved files. Refresh to check progress.</p>}
-    {deletion === "failed" && <p className="rounded-md border border-destructive p-3 text-sm text-destructive">
-      Deleting this workspace failed. Fix the reported problem, then retry from Delete workspace in the Settings tab.</p>}
+    {deletion === "failed" && <div className="space-y-2 rounded-md border border-destructive p-3 text-sm text-destructive">
+      <p role="alert">Deletion failed. The workspace was not deleted. Resolve the issue, then retry from Delete workspace in the Settings tab.</p>
+      {(item.errorCode || item.errorMessage) && <details className="text-xs text-muted-foreground">
+        <summary className="cursor-pointer font-medium">Technical Details</summary>
+        {item.errorCode && <p className="mt-2">Lifecycle code: {item.errorCode}</p>}
+        {item.errorMessage && <p>Reported message: {item.errorMessage}</p>}
+      </details>}
+    </div>}
     {deletion === "deleted" && <p role="status" className="rounded-md border p-3 text-sm">
       This workspace and its saved files were permanently deleted. <Link className="font-medium text-primary underline" to="/workspaces">Back to workspaces</Link></p>}
     {!canManageRole && <p className="text-sm text-muted-foreground">You can view this workspace but can't change it.</p>}
