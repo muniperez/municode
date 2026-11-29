@@ -312,7 +312,7 @@ const scenarios = [
     await page.getByRole("tab", { name: "Storage & costs" }).click();
     await page.getByRole("button", { name: "Storage details" }).click();
     await expect(page.getByText("3.20 EUR", { exact: true })).toBeVisible();
-    await expect(page.getByText(/Storage is charged even when all VMs are stopped/)).toBeVisible();
+    await expect(page.getByText(/retained volume stays billed/)).toBeVisible();
     await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "Workspaces" }).click();
     await expect(page).toHaveURL(`${origin}/workspaces`);
     await expect(table.getByRole("link")).toHaveText(["beta-docs"]);
