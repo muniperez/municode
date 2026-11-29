@@ -55,6 +55,13 @@ VOLUMES = ("openbao", "caddy-data")
 JOBS = ("database-initialize", "kratos-migrate", "api-migrate")
 BAO_OPTIONS = ("-address=https://openbao:8200", "-ca-cert=/run/secrets/openbao-ca.crt")
 DEPLOY_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, EOFError, tarfile.TarError)
+LOCAL_IMAGE_ERROR = ("Bundled Docker image identity verification failed. Re-verify or rebuild the local bundle, "
+                     "then retry seed resume or deploy plan. Do not bypass image verification.")
+
+
+class LocalImageError(ValueError):
+    def __init__(self):
+        super().__init__(LOCAL_IMAGE_ERROR)
 
 
 def require(condition, message):
@@ -388,16 +395,48 @@ def allowed_images(release, manifest):
     return refs, local
 
 
+def verify_local_image(run, image_id, expected, scratch):
+    """Image IDs are config digests in the classic store, manifest digests in containerd."""
+    try:
+        require(isinstance(image_id, str) and re.fullmatch("sha256:" + SHA256, image_id),
+                LOCAL_IMAGE_ERROR)
+        if image_id == expected:
+            return
+        # Ask the daemon for the exact inspected image, not its mutable tag. Hash the
+        # original config bytes: inspect's rendered Config cannot reproduce this digest.
+        with tempfile.TemporaryFile(dir=scratch) as exported:
+            run("export local image for verification", "docker", "image", "save", image_id,
+                output=exported, timeout=1800)
+            exported.seek(0)
+            with tarfile.open(fileobj=exported) as archive:
+                metadata = archive.getmember("manifest.json")
+                require(metadata.isfile() and metadata.size <= 1024 ** 2, LOCAL_IMAGE_ERROR)
+                inventory = json.load(archive.extractfile(metadata))
+                require(isinstance(inventory, list) and len(inventory) == 1, LOCAL_IMAGE_ERROR)
+                config = archive.getmember(inventory[0]["Config"])
+                require(config.isfile() and config.size <= 16 * 1024 ** 2, LOCAL_IMAGE_ERROR)
+                with archive.extractfile(config) as stream:
+                    actual = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+                require(actual == expected, LOCAL_IMAGE_ERROR)
+    except DEPLOY_ERRORS as error:
+        raise LocalImageError() from error
+
+
 def prime_images(run, release, manifest):
     refs, local = allowed_images(release, manifest)
     for image in manifest.get("imageArchives", {}).values():
         loaded = run("load local image", "docker", "image", "load", "--input",
                      str(release / image["path"]), "--quiet", timeout=1800)
         image_id = image["imageId"]
-        require(loaded == f"Loaded image ID: {image_id}" and
-                run("inspect loaded image", "docker", "image", "inspect", "--format", "{{.Id}}",
-                    image_id) == image_id, "Loaded local image does not match the bundle's image ID.")
-        run("tag local image", "docker", "image", "tag", image_id, image["reference"])
+        match = re.fullmatch(r"Loaded image ID: (sha256:" + SHA256 + ")", loaded)
+        if match is None:
+            raise LocalImageError()
+        loaded_id = match[1]
+        inspected = run("inspect loaded image", "docker", "image", "inspect", "--format", "{{.Id}}", loaded_id)
+        if inspected != loaded_id:
+            raise LocalImageError()
+        verify_local_image(run, inspected, image_id, release.parent)
+        run("tag local image", "docker", "image", "tag", loaded_id, image["reference"])
     for ref in sorted(refs - local):
         run("pull pinned image", "docker", "image", "pull", ref, timeout=1800)
 
@@ -546,8 +585,8 @@ def storage_status(host, run, containers, services, secrets, images, local_image
     image_info = json.loads(run("inspect staged images", "docker", "image", "inspect", *images))
     require(len(image_info) == len(images), "Staged image inventory is incomplete.")
     for ref, info in zip(images, image_info, strict=True):
-        require(ref not in local_images or info["Id"] == local_images[ref],
-                "Staged local image does not match the bundle's image ID.")
+        if ref in local_images:
+            verify_local_image(run, info["Id"], local_images[ref], host.state / "deploys")
     pg_image = image_info[images.index(services["postgres"]["image"])]
     majors = [value.split("=", 1)[1] for value in pg_image["Config"]["Env"] if value.startswith("PG_MAJOR=")]
     require(len(majors) == 1 and re.fullmatch(r"[0-9]+", majors[0]), "Invalid PostgreSQL image major version.")

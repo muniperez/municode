@@ -36,6 +36,10 @@ class FakeDeployDocker:
         self.wrong_working_dir = False
         self.wrong_installation = False
         self.wrong_loaded_id = False
+        self.containerd_store = False
+        self.corrupt_export = False
+        self.image_archives = {}
+        self.local_ids = {}
         self.postgres_major = 16
         self.fail_step = None
         self.kill_step = None
@@ -161,7 +165,10 @@ class FakeDeployDocker:
             return ""
         if args[0] == "systemctl":
             return "ActiveState=active\nSubState=running"
-        if args[:3] == ("docker", "image", "pull") or args[:3] == ("docker", "image", "tag"):
+        if args[:3] == ("docker", "image", "tag"):
+            self.local_ids[args[-1]] = args[-2]
+            return ""
+        if args[:3] == ("docker", "image", "pull"):
             return ""
         if args[:4] == ("docker", "image", "load", "--input"):
             image = Path(args[4])
@@ -171,14 +178,24 @@ class FakeDeployDocker:
                 with tarfile.open(image) as archive:
                     entry = json.load(archive.extractfile("manifest.json"))[0]
                     config = archive.extractfile(entry["Config"]).read()
-                return "Loaded image ID: sha256:" + hashlib.sha256(config).hexdigest()
+                image_id = "sha256:" + hashlib.sha256(
+                    image.read_bytes() if self.containerd_store else config).hexdigest()
+                self.image_archives[image_id] = image.read_bytes()
+                return "Loaded image ID: " + image_id
             return "Loaded image ID: " + image.read_text()
+        if args[:3] == ("docker", "image", "save"):
+            if self.corrupt_export or args[-1] not in self.image_archives:
+                options["output"].write(b"synthetic-secret-not-an-archive")
+            else:
+                options["output"].write(self.image_archives[args[-1]])
+            return ""
         if args[:5] == ("docker", "image", "inspect", "--format", "{{.Id}}"):
             return args[-1]
         if args[:3] == ("docker", "image", "inspect"):
             if step == "inspect PostgreSQL image":
                 return json.dumps([{"Id": self.image_id(args[-1]), "Config": self.postgres_image_config()}])
-            return json.dumps([{"Config": {"Env": [f"PG_MAJOR={self.postgres_major}"]}, "Size": 100}
+            return json.dumps([{"Id": self.local_ids.get(ref, self.image_id(ref)),
+                                "Config": {"Env": [f"PG_MAJOR={self.postgres_major}"]}, "Size": 100}
                                for ref in args[3:]])
         if args[:2] == ("docker", "compose"):
             assert args[2:4] == ("--project-name", "municode"), args
@@ -190,7 +207,9 @@ class FakeDeployDocker:
             if args[10:] in (("config", "--format", "json"), ("--profile", "*", "config", "--format", "json")):
                 mounts = [{"source": env["MUNICODE_POLICY_FILE"], "target": "/etc/municode/municode.json",
                            "read_only": True}]
-                services = {name: {"image": env["MUNICODE_DOTNET_IMAGE"], "volumes": mounts}
+                services = {name: {"image": env.get("MUNICODE_" + name.upper() + "_IMAGE",
+                                                   env.get("MUNICODE_API_IMAGE", env["MUNICODE_DOTNET_IMAGE"])),
+                                   "volumes": mounts}
                             for name in ("api", "api-migrate", "worker")}
                 services["api"]["environment"] = {"Bootstrap__InstallationId": env["MUNICODE_INSTALLATION_ID"],
                                                    "MUNICODE_RELEASE_TAG": env["MUNICODE_RELEASE_TAG"]}
@@ -491,6 +510,52 @@ class PackageTests(unittest.TestCase):
             "installationId": "replace-with-stable-installation-id",
         }))
         return deploy_command(host, fake, "preflight", "--json", "--plan", str(plan))
+
+    def test_local_image_stores_stage_and_recheck_identity_during_preflight(self):
+        import package
+
+        host, fake, _ = self.deploy_fixture()
+        images = self.root / "images"
+        images.mkdir()
+        ids = {}
+        for name in ("api", "worker", "gateway"):
+            config = json.dumps({"architecture": "amd64", "config": {"Labels": {"component": name}},
+                                 "rootfs": {"type": "layers", "diff_ids": []}}).encode()
+            ids[name] = "sha256:" + hashlib.sha256(config).hexdigest()
+            with tarfile.open(images / f"{name}.tar", "w") as archive:
+                for path, data in (("manifest.json", json.dumps([{"Config": "config.json",
+                                                                 "Layers": [], "RepoTags": None}]).encode()),
+                                   ("config.json", config)):
+                    member = tarfile.TarInfo(path)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+        args = package.parser().parse_args(self.command()[3:])
+        args.version, args.output = "0.0.0-local", self.root / "local"
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            archive = package.package(args, local=package.LocalBuild(False, "linux/amd64", images, ids))
+        stage = ("--bundle", str(archive), "--bundle-sha256", package.file_digest(archive),
+                 "--trust", "local-build")
+        for store in ("classic", "containerd"):
+            with self.subTest(store=store):
+                fake.containerd_store = store == "containerd"
+                fake.calls.clear()
+                code, staged = deploy_command(host, fake, "stage", "--operation", store, *stage)
+                self.assertEqual(code, 0, staged)
+                tags = [call for call in fake.calls if call[:3] == ("docker", "image", "tag")]
+                self.assertEqual(len(tags), 3)
+                self.assertEqual(all(call[-2] in ids.values() for call in tags), store == "classic")
+                code, result = self.preflight_command(host, fake, staged, store)
+                self.assertEqual(code, 0, result)
+                exports = [call for call in fake.calls if call[:3] == ("docker", "image", "save")]
+                self.assertEqual(bool(exports), store == "containerd")
+        fake.corrupt_export = True
+        fake.calls.clear()
+        code, result = deploy_command(host, fake, "stage", "--operation", "wrong-image", *stage)
+        self.assertEqual((code, result["blockers"]), (1, [deploy_host.LOCAL_IMAGE_ERROR]))
+        self.assertFalse(any(call[:3] == ("docker", "image", "tag") for call in fake.calls))
+        code, result = self.preflight_command(host, fake, staged, "containerd")
+        self.assertEqual((code, result["blockers"]), (1, [deploy_host.LOCAL_IMAGE_ERROR]))
+        self.assertNotIn("synthetic-secret", json.dumps(result))
 
     @contextmanager
     def apply_fixture(self, subcase=None):
@@ -1427,7 +1492,7 @@ class LocalBuildTests(unittest.TestCase):
         fake.calls.clear()
         fake.wrong_loaded_id = True
         code, result = deploy_command(host, fake, "stage", "--operation", "invalid-local", *stage)
-        self.assertEqual((code, result["blockers"]), (1, ["Loaded local image does not match the bundle's image ID."]))
+        self.assertEqual((code, result["blockers"]), (1, [deploy_host.LOCAL_IMAGE_ERROR]))
         self.assertFalse(any(call[:3] == ("docker", "image", "tag") for call in fake.calls))
 
         (release / "images" / "api.tar").write_text("corrupted")
