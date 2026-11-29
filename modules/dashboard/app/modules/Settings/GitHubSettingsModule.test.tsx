@@ -17,15 +17,34 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
+it("shows loading while the GitHub connection is unresolved", () => {
+  vi.mocked(apiRequest).mockImplementation(() => new Promise(() => {}));
+  render(<MemoryRouter><GitHubSettingsModule /></MemoryRouter>);
+  expect(screen.getByRole("status")).toHaveTextContent("Loading GitHub connection");
+});
+
+it("shows an empty repository consequence without claiming repository access", async () => {
+  vi.mocked(apiRequest).mockImplementation(async path => path.endsWith("/repositories")
+    ? []
+    : { organizationId: "org", status: "connected", connectionId: "connection" });
+  render(<MemoryRouter><GitHubSettingsModule /></MemoryRouter>);
+  expect(await screen.findByText((_content, element) =>
+    element?.tagName === "P" &&
+    element.textContent?.replace(/\s+/g, " ").includes("0 repositories accessible"),
+  )).toBeInTheDocument();
+  expect(screen.getByText(/No repositories are currently accessible/)).toBeInTheDocument();
+});
+
 it("offers private personal and organization registration only to administrators", async () => {
   render(<MemoryRouter><GitHubSettingsModule /></MemoryRouter>);
   expect(await screen.findByRole("button", { name: "Set up GitHub" })).toBeInTheDocument();
   expect(screen.getByLabelText("App owner type")).toHaveValue("User");
   fireEvent.change(screen.getByLabelText("App owner type"), { target: { value: "Organization" } });
   expect(screen.getByLabelText("App owner type")).toHaveValue("Organization");
-  expect(screen.getByText(/Creating an App does not install it/)).toBeInTheDocument();
-  expect(screen.getByText("Only select repositories")).toBeInTheDocument();
-  expect(screen.getByText(/Contents and Pull requests read\/write and mandatory Metadata read/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Setup details" }));
+  expect(screen.getByText(/Create an App, then install it/)).toBeInTheDocument();
+  expect(screen.getByText(/choose which repositories Municode can access/)).toBeInTheDocument();
+  expect(screen.getByText(/read\/write access to repository contents and pull requests/)).toBeInTheDocument();
   expect(screen.getByText(/Workspace Git credentials/)).toBeInTheDocument();
 });
 
@@ -65,7 +84,7 @@ it("discards a cancelled pending attempt explicitly before submitting a fresh ma
   vi.mocked(apiRequest).mockResolvedValue(pending);
   render(<MemoryRouter><GitHubSettingsModule /></MemoryRouter>);
   const discard = await screen.findByRole("button", { name: "Discard pending attempt" });
-  expect(screen.getByText(/registration pending/i)).toBeInTheDocument();
+  expect(screen.getByText(/Setup is pending/i)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Set up GitHub" })).not.toBeInTheDocument();
   vi.mocked(apiRequest).mockImplementation(async (path, options) => {
     if (path === "/api/github-apps/setup") return {
