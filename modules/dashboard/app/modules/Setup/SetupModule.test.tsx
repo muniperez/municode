@@ -44,8 +44,7 @@ async function fill() {
   fireEvent.change(await screen.findByLabelText("Setup token"), { target: { value: "synthetic-token" } });
   for (const [label, value] of [
     ["Email", "operator@example.test"], ["Display name", "Operator"],
-    ["Workspace name", "Workspace"], ["Workspace slug", "workspace"],
-    ["Operator password", "synthetic-password"]
+    ["Workspace name", "Workspace"], ["Operator password", "synthetic-password"]
   ]) fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
@@ -61,7 +60,7 @@ describe("first operator screen", () => {
     expect(completeSetup).toHaveBeenCalledOnce();
     expect(completeSetup).toHaveBeenCalledWith({
       setupToken: "synthetic-token", email: "operator@example.test", password: "synthetic-password",
-      displayName: "Operator", organizationName: "Workspace", organizationSlug: "workspace"
+      displayName: "Operator", organizationName: "Workspace", organizationSlug: ""
     });
     expect(auth.refreshSession).not.toHaveBeenCalled();
     expect(storage).not.toHaveBeenCalled();
@@ -136,8 +135,7 @@ describe("first operator screen", () => {
     expect(await screen.findByLabelText("Setup token")).toHaveValue("linked/token");
     for (const [label, value] of [
       ["Email", "operator@example.test"], ["Display name", "Operator"],
-      ["Workspace name", "Workspace"], ["Workspace slug", "workspace"],
-      ["Operator password", "synthetic-password"]
+      ["Workspace name", "Workspace"], ["Operator password", "synthetic-password"]
     ]) fireEvent.change(screen.getByLabelText(label), { target: { value } });
     fireEvent.click(screen.getByRole("button", { name: "Complete setup" }));
     await screen.findByText(/Setup is complete/);

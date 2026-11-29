@@ -33,6 +33,20 @@ public sealed class BootstrapServiceTests
         new(token, "operator@example.test", "Synthetic-password-123!", "Test Operator", "Workspace", "workspace");
 
     [Fact]
+    public async Task BrowserSetupDerivesSlugWhenOnlyNameIsSupplied()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var output = new TokenOutput();
+        await fixture.Service.PrepareAsync(Installation, Operation, output);
+        var request = new CompleteSetupRequest(output.Token!, "operator@example.test",
+            "Synthetic-password-123!", "Test Operator", "  New Team!!!  ", null);
+
+        await fixture.Service.CompleteBrowserAsync(Installation, request);
+
+        Assert.Equal("new-team", (await fixture.Db.Organizations.SingleAsync()).Slug);
+    }
+
+    [Fact]
     public async Task TokenIsVerifierOnlyBoundExpiringAndRotatable()
     {
         await using var fixture = await Fixture.CreateAsync();

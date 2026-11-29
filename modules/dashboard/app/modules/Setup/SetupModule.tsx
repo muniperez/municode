@@ -10,8 +10,7 @@ import { ApiError } from "../../models/controlPlane";
 const draftFields = [
   ["email", "Email", "email", 254],
   ["displayName", "Display name", "text", 200],
-  ["organizationName", "Workspace name", "text", 200],
-  ["organizationSlug", "Workspace slug", "text", 63]
+  ["organizationName", "Workspace name", "text", 200]
 ] as const;
 
 function linkedSetupToken(hash: string) {
@@ -30,7 +29,7 @@ function diagnosticMessage(error: unknown, secrets: readonly string[] = []) {
 export function SetupModule() {
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [phase, setPhase] = useState<"initializing" | "loaded" | "unavailable">("initializing");
-  const [draft, setDraft] = useState({ email: "", displayName: "", organizationName: "", organizationSlug: "" });
+  const [draft, setDraft] = useState({ email: "", displayName: "", organizationName: "" });
   const [setupToken, setSetupToken] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -81,7 +80,7 @@ export function SetupModule() {
     setBusy(true);
     setError(null);
     setDiagnostic(null);
-    const request = { ...draft, setupToken, password };
+    const request = { ...draft, organizationSlug: "", setupToken, password };
     setSetupToken("");
     setPassword("");
     try {
@@ -151,7 +150,6 @@ export function SetupModule() {
           {draftFields.map(([key, label, type, maxLength]) => <div key={key}>
             <Label htmlFor={`setup-${key}`}>{label}</Label>
             <Input id={`setup-${key}`} type={type} maxLength={maxLength} required disabled={busy}
-              pattern={key === "organizationSlug" ? "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?" : undefined}
               value={draft[key]} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value }))} />
           </div>)}
           <div>
