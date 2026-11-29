@@ -310,6 +310,7 @@ const scenarios = [
     await expect(page.getByRole("heading", { level: 1, name: "beta-docs" })).toBeVisible();
     await expect(vmCard(page, "vm-beta").getByRole("button", { name: "Start VM", exact: true })).toBeEnabled();
     await page.getByRole("tab", { name: "Storage & costs" }).click();
+    await page.getByRole("button", { name: "Storage details" }).click();
     await expect(page.getByText("3.20 EUR", { exact: true })).toBeVisible();
     await expect(page.getByText(/Storage is charged even when all VMs are stopped/)).toBeVisible();
     await page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "Workspaces" }).click();
