@@ -577,7 +577,8 @@ const scenarios = [
     await expect(card.getByText("Still starting…", { exact: true })).toHaveCount(0);
     await card.getByRole("button", { name: "Details" }).click();
     await expect(card.getByRole("list", { name: "VM startup stages" })).toContainText("Last reported: Setting up VM");
-    await expect(alertWith(card, "bootstrap_failed: Cloud-init reported a failed unit.")).toBeVisible();
+    await expect(card.getByText("bootstrap_failed", { exact: true })).toBeVisible();
+    await expect(card.getByText("Cloud-init reported a failed unit.", { exact: true })).toBeVisible();
     await page.waitForTimeout(3_500);
     assert.deepEqual(api.mutations(), []);
     await card.getByRole("button", { name: "Retry start" }).click();
