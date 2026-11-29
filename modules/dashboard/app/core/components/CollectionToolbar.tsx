@@ -366,11 +366,6 @@ export function CollectionToolbar({
         ) : null}
       </div>
       <CollectionActions primary={primary} secondary={secondary} more={more} />
-      {count === 0 && (query.search || active > 0) ? (
-        <p className="w-full text-sm text-muted-foreground" role="status">
-          No matching {label}.
-        </p>
-      ) : null}
     </div>
   );
 }

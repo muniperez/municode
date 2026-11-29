@@ -213,12 +213,18 @@ export function ApiKeysModule() {
           </CardContent>
         </Card>
       ) : null}
-      {error ? <p className="text-sm text-destructive">{error}</p> : null}
-      {loading ? <p role="status">Loading API keys…</p> : null}
-      {keys.length > 0 && filtered.length === 0 ? (
-        <p>No matching API keys.</p>
-      ) : null}
-      {!loading && !error && keys.length === 0 ? (
+      {error ? (
+        <EmptyState role="alert" title="API keys could not be loaded"
+          action={<Button variant="outline" onClick={() => void refresh()}>Retry</Button>}>
+          {error}
+        </EmptyState>
+      ) : loading ? (
+        <EmptyState role="status" title="Loading API keys">Fetching key state…</EmptyState>
+      ) : keys.length > 0 && filtered.length === 0 ? (
+        <EmptyState title="No matching API keys">
+          Try a different search or clear the state and scope filters.
+        </EmptyState>
+      ) : keys.length === 0 ? (
         <EmptyState
           action={
             canManage ? (
@@ -239,38 +245,43 @@ export function ApiKeysModule() {
               <TableHeader>
                 <TableRow>
                   <TableHead>Name</TableHead>
-                  <TableHead>Prefix</TableHead>
-                  <TableHead>Scopes</TableHead>
-                  <TableHead>Created</TableHead>
-                  <TableHead>Last used</TableHead>
                   <TableHead>Status</TableHead>
+                  <TableHead>Details</TableHead>
                   <TableHead />
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {filtered.map((key) => (
                   <TableRow key={key.id}>
-                    <TableCell data-label="Name">{key.name}</TableCell>
-                    <TableCell data-label="Prefix" className="font-mono text-xs">
-                      {key.prefix}••••
+                    <TableCell data-label="Name">
+                      <div className="font-medium">{key.name}</div>
+                      <div className="mt-1 font-mono text-xs text-muted-foreground">
+                        {key.prefix}••••
+                      </div>
+                      {key.lastUsedAt === null ? (
+                        <div className="mt-1 text-xs text-muted-foreground">Never used</div>
+                      ) : key.lastUsedAt === undefined ? (
+                        <div className="mt-1 text-xs text-muted-foreground">Unavailable</div>
+                      ) : null}
                     </TableCell>
-                    <TableCell data-label="Scopes" className="max-w-sm text-xs">
-                      <Disclosure label={`${key.scopes.length} permissions`}>
-                        {key.scopes.join(", ")}
-                      </Disclosure>
+                    <TableCell data-label="Status" className="font-medium">
+                      {state(key)}
                     </TableCell>
-                    <TableCell data-label="Created">{formatDate(key.createdAt)}</TableCell>
-                    <TableCell data-label="Last used">
-                      {key.lastUsedAt
-                        ? formatDate(key.lastUsedAt)
-                        : key.lastUsedAt === null
-                          ? "Never used"
-                          : "Unavailable"}
-                    </TableCell>
-                    <TableCell data-label="Status">
-                      <Disclosure label={state(key)}>
-                        {key.expiresAt ? `Expires ${formatDate(key.expiresAt)}` : "No expiry"}
-                        {key.revokedAt ? ` · Revoked ${formatDate(key.revokedAt)}` : ""}
+                    <TableCell data-label="Details" className="max-w-sm">
+                      <Disclosure label="Key details">
+                        {key.scopes.length ? (
+                          <p><span className="font-medium">Scopes:</span> {key.scopes.join(", ")}</p>
+                        ) : <p><span className="font-medium">Scopes:</span> None</p>}
+                        {key.expiresAt
+                          ? <p><span className="font-medium">Expires:</span> {formatDate(key.expiresAt)}</p>
+                          : <p><span className="font-medium">Expires:</span> Never</p>}
+                        {key.revokedAt
+                          ? <p><span className="font-medium">Revoked:</span> {formatDate(key.revokedAt)}</p>
+                          : null}
+                        <p><span className="font-medium">Created:</span> {formatDate(key.createdAt)}</p>
+                        <p><span className="font-medium">Last used:</span>{" "}
+                          {key.lastUsedAt ? formatDate(key.lastUsedAt) : key.lastUsedAt === null ? "Never" : "Unavailable"}
+                        </p>
                       </Disclosure>
                     </TableCell>
                     <TableCell data-label="Actions" className="text-right">

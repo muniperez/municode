@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -103,4 +104,26 @@ it("hides write actions for unauthorized roles", async () => {
   expect(
     screen.queryByRole("button", { name: "Revoke" }),
   ).not.toBeInTheDocument();
+});
+
+it("uses one retryable error state and one empty state", async () => {
+  vi.mocked(listApiKeys).mockRejectedValueOnce(new Error("Synthetic API key failure"));
+  const { unmount } = render(
+    <MemoryRouter>
+      <ApiKeysModule />
+    </MemoryRouter>,
+  );
+  const error = await screen.findByRole("alert");
+  expect(error).toHaveTextContent("API keys could not be loaded");
+  expect(error).toHaveTextContent("Synthetic API key failure");
+  expect(within(error).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  unmount();
+
+  vi.mocked(listApiKeys).mockResolvedValue([]);
+  render(
+    <MemoryRouter>
+      <ApiKeysModule />
+    </MemoryRouter>,
+  );
+  expect(await screen.findByRole("heading", { name: "No API keys" })).toBeInTheDocument();
 });

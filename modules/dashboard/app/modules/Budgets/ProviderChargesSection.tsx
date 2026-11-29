@@ -1,6 +1,7 @@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Budget, BudgetProviderChargeStatus } from "@/api/budgetsApi";
 import { formatPrice } from "@/modules/Workspaces/WorkspaceCostEstimate";
+import { Disclosure } from "@/core/components/Disclosure";
 
 const statusLabel: Record<BudgetProviderChargeStatus, string> = {
   available: "Current", stale: "Stale", failed: "Refresh failed", unsupported: "Not available", not_retrieved: "Not available yet",
@@ -15,8 +16,8 @@ function amount(value: number | null, currency: string | null) {
 export function ProviderChargesSection({ budget }: { budget: Budget }) {
   const charges = budget.providerCharges;
   if (!charges) return null;
-  return <section aria-label={`${budget.name} provider-reported charges`} className="space-y-2">
-    <h4 className="font-medium">Provider-reported charges</h4>
+  return <Disclosure label="Provider-reported charges">
+    <section aria-label={`${budget.name} provider-reported charges`} className="space-y-2">
     {charges.totals.length > 0
       ? <p>Reported for {charges.period} so far: {charges.totals.map(total =>
         `${amount(total.amount, total.currency)} (${total.accountCount} ${total.accountCount === 1 ? "account" : "accounts"})`).join(" · ")}</p>
@@ -35,5 +36,6 @@ export function ProviderChargesSection({ budget }: { budget: Budget }) {
     {charges.notes.length > 0 && <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
       {charges.notes.map(note => <li key={note}>{note}</li>)}
     </ul>}
-  </section>;
+    </section>
+  </Disclosure>;
 }
