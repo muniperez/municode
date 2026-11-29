@@ -375,6 +375,7 @@ const scenarios = [
       idempotencyKey: undefined });
     assert.equal(api.state.workspaces.filter(item => item.name === "delta-web").length, 1);
     const card = vmCard(page, "vm-delta-web");
+    await card.getByRole("button", { name: "Details" }).click();
     await expect(card.getByRole("list", { name: "VM startup stages" })).toBeVisible();
     await page.screenshot({ path: join(artifacts, "create-starting.png") });
     await expect(card.getByRole("button", { name: "Open instance T3" })).toBeEnabled({ timeout: 30_000 });
@@ -574,6 +575,7 @@ const scenarios = [
     await expect(card.getByText("VM startup failed").first()).toBeVisible({ timeout: 15_000 });
     assert.ok(api.state.requests.filter(entry => entry.path === "/api/development-workspaces/ws-gamma").length > reads);
     await expect(card.getByText("Still starting…", { exact: true })).toHaveCount(0);
+    await card.getByRole("button", { name: "Details" }).click();
     await expect(card.getByRole("list", { name: "VM startup stages" })).toContainText("Last reported: Setting up VM");
     await expect(alertWith(card, "bootstrap_failed: Cloud-init reported a failed unit.")).toBeVisible();
     await page.waitForTimeout(3_500);
@@ -595,8 +597,10 @@ const scenarios = [
     assert.equal(api.find("ws-beta").vms[0].desiredState, "stopped");
     await page.getByRole("button", { name: "Workspace actions" }).click();
     await page.getByRole("menuitem", { name: "Refresh status" }).click();
-    await vmCard(page, "vm-beta").getByRole("button", { name: "Start VM", exact: true }).click();
-    await expect(vmCard(page, "vm-beta").getByRole("list", { name: "VM startup stages" })).toBeVisible();
+    const betaVm = vmCard(page, "vm-beta");
+    await betaVm.getByRole("button", { name: "Start VM", exact: true }).click();
+    await betaVm.getByRole("button", { name: "Details" }).click();
+    await expect(betaVm.getByRole("list", { name: "VM startup stages" })).toBeVisible();
     assert.deepEqual(api.mutations().slice(2), [
       "POST /api/development-workspaces/ws-beta/vms/vm-beta/start#2",
       "POST /api/development-workspaces/ws-beta/vms/vm-beta/start#3",
