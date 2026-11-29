@@ -1,7 +1,9 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Municode.Api.Auth;
 using Municode.Common.Data;
 using Municode.Common.Contracts;
@@ -88,9 +90,11 @@ public sealed class OrganizationsController : ControllerBase
                 await db.SaveChangesAsync(cancellationToken);
                 return Results.Created($"/api/organizations/{organization.Id}", organization.ToResponse());
             }
-            catch (DbUpdateException) when (string.IsNullOrWhiteSpace(request.Slug) && attempt < 99)
+            catch (DbUpdateException exception) when (IsSlugUniqueViolation(exception))
             {
                 db.ChangeTracker.Clear();
+                if (!string.IsNullOrWhiteSpace(request.Slug) || attempt == 99)
+                    return EndpointResults.Conflict("organization_slug_taken", "Organization slug is already taken.");
                 try
                 {
                     slug = await OrganizationSlug.ResolveAsync(db, request.Name, null, cancellationToken);
@@ -100,14 +104,19 @@ public sealed class OrganizationsController : ControllerBase
                     return EndpointResults.Conflict("organization_slug_taken", "An organization slug could not be allocated.");
                 }
             }
-            catch (DbUpdateException)
-            {
-                db.ChangeTracker.Clear();
-                return EndpointResults.Conflict("organization_slug_taken", "Organization slug is already taken.");
-            }
         }
         return EndpointResults.Conflict("organization_slug_taken", "An organization slug could not be allocated.");
     }
+
+    internal static bool IsSlugUniqueViolation(DbUpdateException exception) =>
+        exception.InnerException switch
+        {
+            SqliteException sqlite => sqlite.SqliteExtendedErrorCode == 2067 &&
+                sqlite.Message.Contains("'UNIQUE constraint failed: organizations.slug'", StringComparison.Ordinal),
+            PostgresException postgres => postgres.SqlState == PostgresErrorCodes.UniqueViolation &&
+                postgres.TableName == "organizations" && postgres.ConstraintName == "IX_organizations_slug",
+            _ => false
+        };
 
     [HttpGet("{organizationId}")]
     public async Task<IResult> GetOrganization([FromRoute] string organizationId, [FromServices] WorkspaceDbContext db, [FromServices] ControlPlaneAuthorization authorization, CancellationToken cancellationToken)

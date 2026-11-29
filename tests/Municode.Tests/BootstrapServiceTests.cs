@@ -99,12 +99,13 @@ public sealed class BootstrapServiceTests
         await using var otherDb = fixture.CreateDb();
         var other = fixture.CreateService(otherDb);
         var results = await Task.WhenAll(
-            fixture.Service.CompleteHostAsync(Installation, Operation, Request(token.Token!)),
-            other.CompleteHostAsync(Installation, Operation, Request(token.Token!)));
+            fixture.Service.CompleteHostAsync(Installation, Operation, Request(token.Token!) with { OrganizationSlug = null }),
+            other.CompleteHostAsync(Installation, Operation, Request(token.Token!) with { OrganizationSlug = null }));
         Assert.Equal(results[0], results[1]);
         Assert.Equal(1, fixture.Identities.Creates);
         Assert.Equal(1, await fixture.Db.Users.CountAsync());
         Assert.Equal(1, await fixture.Db.Organizations.CountAsync());
+        Assert.Equal("workspace", (await fixture.Db.Organizations.SingleAsync()).Slug);
         Assert.Equal(1, await fixture.Db.OrganizationMembers.CountAsync());
     }
 
