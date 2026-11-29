@@ -275,7 +275,8 @@ it("distinguishes empty organizations, no matches and refresh failure while reta
   load();
   await screen.findByRole("link", { name: "Coding" });
   fireEvent.change(screen.getByRole("textbox", { name: "Search workspaces" }), { target: { value: "missing" } });
-  expect(screen.getByText("No matching workspaces.")).toBeInTheDocument();
+  expect(screen.getByText(/0 of 1 workspaces/)).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Coding" })).not.toBeInTheDocument();
   fireEvent.change(screen.getByRole("textbox", { name: "Search workspaces" }), { target: { value: "" } });
   vi.mocked(listDevelopmentWorkspaces).mockRejectedValueOnce(new Error("Refresh unavailable"));
   fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }));
