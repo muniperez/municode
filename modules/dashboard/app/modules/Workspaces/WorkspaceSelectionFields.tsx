@@ -1,7 +1,9 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import { Disclosure } from "@/core/components/Disclosure";
 import { getWorkspaceSelections, type WorkspaceSelectionOption } from "@/api/workspacesApi";
+import { formatPrice } from "./WorkspaceCostEstimate";
 
 export type WorkspaceSelection = { imageId: string; profile: string; planId: string };
 
@@ -18,6 +20,7 @@ type Catalog = {
   available: boolean;
   unavailableReason?: string | null;
   missingConfiguration?: string | null;
+  currency?: string | null;
   options: WorkspaceSelectionOption[];
 };
 const selectClass = "h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
@@ -77,7 +80,8 @@ export function WorkspaceSelectionFields({ organizationId, workspaceId, value, o
   const plans = [...new Map(options.filter(option => option.imageId === value.imageId && option.profile === value.profile)
     .map(option => [option.planId, option])).values()];
   const unavailable = !pending && !error && current && !current.available;
-  const selectedAgents = options.find(option => option.imageId === value.imageId && option.agents?.length)?.agents;
+  const selected = options.find(option => option.imageId === value.imageId && option.profile === value.profile && option.planId === value.planId);
+  const selectedRate = selected ? formatPrice(selected.computeHourlyRate, current?.currency) : null;
   return <div className="space-y-4">
     <div className="space-y-2">
       <Label htmlFor={`${id}-image`}>Image</Label>
@@ -86,9 +90,6 @@ export function WorkspaceSelectionFields({ organizationId, workspaceId, value, o
         <option value="">Select image</option>
         {images.map(option => <option key={option.imageId} value={option.imageId}>{option.imageName}</option>)}
       </select>
-      {!!selectedAgents?.length && <p className="text-xs text-muted-foreground">
-        {`Agents: ${selectedAgents.map(agent => `${agent.name} ${agent.version}`).join(", ")}`}
-      </p>}
     </div>
     <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
       <div className="space-y-2">
@@ -105,7 +106,7 @@ export function WorkspaceSelectionFields({ organizationId, workspaceId, value, o
           value={value.planId} onChange={event => onChange({ ...value, planId: event.target.value })}>
           <option value="">Select plan</option>
           {plans.map(option => <option key={option.planId} value={option.planId}>
-            {option.planName} · {option.providerAccountName} · {option.region} · {option.sku}
+            {option.planName} · {option.region}
           </option>)}
         </select>
       </div>
@@ -118,6 +119,19 @@ export function WorkspaceSelectionFields({ organizationId, workspaceId, value, o
     {!pending && !error && current?.available && !options.length && <p role="status" className="text-sm text-muted-foreground">
       {current.missingConfiguration || "No matching options. Ask an administrator to approve an image and a matching plan, then reload."}
     </p>}
+    {selected && <Disclosure label="Details">
+      <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
+        <dt className="text-muted-foreground">Image</dt><dd className="break-words">{selected.imageName}</dd>
+        <dt className="text-muted-foreground">Catalog reference</dt><dd className="break-words">{selected.imageId} · {selected.planId}</dd>
+        <dt className="text-muted-foreground">Provider</dt><dd className="break-words">{selected.providerAccountName}</dd>
+        <dt className="text-muted-foreground">Server type</dt><dd>{selected.sku}</dd>
+        <dt className="text-muted-foreground">Compute rate</dt><dd>{selectedRate ? `${selectedRate}/hour` : "Unavailable"}</dd>
+        {selected.cpuCount != null && <><dt className="text-muted-foreground">CPU</dt><dd>{selected.cpuCount} vCPU</dd></>}
+        {selected.memoryGiB != null && <><dt className="text-muted-foreground">Memory</dt><dd>{selected.memoryGiB} GB RAM</dd></>}
+        {!!selected.agents?.length && <><dt className="text-muted-foreground">Agents</dt>
+          <dd className="break-words">{selected.agents.map(agent => `${agent.name} ${agent.version}`).join(", ")}</dd></>}
+      </dl>
+    </Disclosure>}
     <Button type="button" size="sm" variant="outline" disabled={disabled || pending} onClick={() => {
       setLoading(true);
       callbacks.current.onReadyChange?.(false);

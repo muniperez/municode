@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Disclosure } from "@/core/components/Disclosure";
 import type { DevelopmentWorkspace } from "@/models/controlPlane";
 
 const minMinutes = 1;
@@ -75,15 +76,14 @@ export function WorkspaceIdleTimeoutSettings({ item, organizationId, canManage, 
     <CardHeader><CardTitle>Idle timeout</CardTitle></CardHeader>
     <CardContent className="space-y-4 text-sm">
       {keepRunning
-        ? <p>Automatic idle stop: <strong>Off (Keep running)</strong>. Machines in this workspace run until you
-          stop them; compute is billed the whole time.{keepRunningCost(current)}</p>
-        : <p>Effective timeout: <strong>{effective == null ? "Unavailable" : duration(effective)}</strong>
-          {effective != null && <> ({explicit == null ? "server default" : "workspace setting"})</>}.</p>}
-      <p className="text-muted-foreground">Each primary and ephemeral VM uses this timeout independently. It is the time
-        without activity before automatic shutdown can begin, not a maximum VM lifetime. The shutdown countdown and gateway drain are separate.</p>
-      <p className="text-muted-foreground">{current.storageLayout === 3
-        ? "Idle stop pauses the local-only primary guest and keeps the same billed VPS and disk. Compute charges continue while stopped until separately confirmed workspace Delete destroys the VPS and disk. Temporary VMs still release compute after a safe stop."
-        : "Idle shutdown deletes VM compute and retains primary storage. Compute charges continue until deletion is confirmed, and a longer timeout may increase cost."}</p>
+        ? <p>Automatic idle stop: <strong>Off (Keep running)</strong>. Compute is billed while machines run until you stop them.{keepRunningCost(current)}</p>
+        : <p>Idle stop after: <strong>{effective == null ? "Unavailable" : duration(effective)}</strong>
+          {effective != null && <> ({explicit == null ? "server default" : "workspace setting"})</>}. {current.storageLayout === 3
+            ? "The primary keeps its VPS and disk, so compute remains billed; provider deletion or replacement loses local data."
+            : "Compute stops billing after shutdown; retained storage stays billed and is not a backup."}</p>}
+      <Disclosure label="Timeout details">
+        <p>Each primary and ephemeral VM uses this timeout independently. It is the idle period before shutdown starts, not a maximum VM lifetime; the shutdown countdown and gateway drain are separate.</p>
+      </Disclosure>
       {canEdit && <form onSubmit={submit} className="space-y-3">
         <Label htmlFor={inputId}>Idle timeout (minutes)</Label>
         <Input id={inputId} inputMode="numeric" value={value} placeholder={effective?.toString() ?? ""}
@@ -114,9 +114,8 @@ export function WorkspaceIdleTimeoutSettings({ item, organizationId, canManage, 
               <AlertDialogHeader>
                 <AlertDialogTitle>Keep this workspace running?</AlertDialogTitle>
                 <AlertDialogDescription>
-                  Machines in this workspace will not stop when idle. Compute is billed for every running machine{" "}
-                  {current.storageLayout === 3 ? "even while stopped until the VPS is permanently deleted." : "until you stop it."}
-                  {keepRunningCost(current)} {current.storageLayout === 3 ? "Local disk is included in the VM price." : "Retained storage is billed separately."}
+                  Automatic idle stop will be disabled. Compute is billed for every running machine until you stop it.
+                  {keepRunningCost(current)}
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>

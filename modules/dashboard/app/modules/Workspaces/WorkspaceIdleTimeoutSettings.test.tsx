@@ -24,9 +24,21 @@ afterEach(cleanup);
 it("shows the effective duration and cost disclosure without editing controls for readers", () => {
   render(<WorkspaceIdleTimeoutSettings item={workspace} organizationId="org-a" canManage={false} refresh={refresh} />);
   expect(screen.getByText("6 hours")).toBeInTheDocument();
+  expect(screen.getByText(/Compute stops billing after shutdown; retained storage stays billed and is not a backup/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Timeout details" }));
   expect(screen.getByText(/not a maximum VM lifetime/)).toBeInTheDocument();
-  expect(screen.getByText(/retains primary storage/)).toHaveTextContent("charges continue until deletion is confirmed");
   expect(screen.queryByLabelText("Idle timeout (minutes)")).not.toBeInTheDocument();
+});
+
+it("keeps local-only idle billing and data-loss consequences in one concise state", () => {
+  render(<WorkspaceIdleTimeoutSettings item={{ ...workspace, storageLayout: 3 }}
+    organizationId="org-a" canManage refresh={refresh} />);
+  const state = screen.getByText(/Idle stop after:/);
+  expect(state).toHaveTextContent("6 hours");
+  expect(state).toHaveTextContent("compute remains billed");
+  expect(state).toHaveTextContent("provider deletion or replacement loses local data");
+  expect(screen.getAllByText(/provider deletion or replacement loses local data/)).toHaveLength(1);
+  expect(saveButton()).toBeVisible();
 });
 
 it("saves an explicit duration, displays the server response, and can restore inheritance", async () => {
@@ -34,6 +46,7 @@ it("saves an explicit duration, displays the server response, and can restore in
   vi.mocked(updateWorkspaceIdleTimeout).mockResolvedValueOnce(saved)
     .mockResolvedValueOnce({ ...workspace, effectiveIdleTimeoutMinutes: 30, revision: 3 });
   const view = render(<WorkspaceIdleTimeoutSettings item={workspace} organizationId="org-a" canManage refresh={refresh} />);
+  expect(saveButton()).toBeVisible();
   fireEvent.change(timeoutInput(), { target: { value: "90" } });
   fireEvent.click(saveButton());
   expect(await screen.findByText("1 hour 30 minutes")).toBeInTheDocument();
@@ -92,7 +105,7 @@ it("turns on Keep running only after a cost confirmation and keeps the saved tim
 it("shows Keep running to readers and lets managers turn it off to restore idle stop", async () => {
   const kept = { ...workspace, idleTimeoutMinutes: 90, effectiveIdleTimeoutMinutes: null, keepRunning: true, vms: [primaryVm] };
   const view = render(<WorkspaceIdleTimeoutSettings item={kept} organizationId="org-a" canManage={false} refresh={refresh} />);
-  expect(screen.getByText("Off (Keep running)").parentElement).toHaveTextContent("compute is billed the whole time");
+  expect(screen.getByText("Off (Keep running)").parentElement).toHaveTextContent("Compute is billed while machines run until you stop them.");
   expect(screen.queryByRole("button", { name: "Turn off Keep running" })).not.toBeInTheDocument();
 
   vi.mocked(updateWorkspaceIdleTimeout).mockResolvedValueOnce({ ...kept, keepRunning: false, effectiveIdleTimeoutMinutes: 90, revision: 2 });
