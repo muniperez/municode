@@ -85,7 +85,7 @@ it("opens the organization that owns the connection after a saved installation c
   await mount("/settings/github/installed?connectionId=connection&installation_id=900&setup_action=update");
   expect(await screen.findByRole("link", { name: "View or manage connection" }))
     .toHaveAttribute("href", "/workspaces?settings=github&organizationId=other");
-  expect(auth.selectOrganization).toHaveBeenCalledWith("other");
+  await waitFor(() => expect(auth.selectOrganization).toHaveBeenCalledWith("other"));
   expect(apiRequest).not.toHaveBeenCalledWith("/api/github-apps/installation", expect.anything());
 });
 
