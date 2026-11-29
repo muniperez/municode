@@ -319,7 +319,8 @@ const scenarios = [
     await expect(page.getByRole("heading", { level: 1, name: "beta-docs" })).toBeVisible();
     await page.goBack();
     await page.getByRole("textbox", { name: "Search workspaces" }).fill("no-such-workspace");
-    await expect(page.getByText("Adjust search or Filter & sort to find a workspace.")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "No matching workspaces", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Clear search and filters", exact: true })).toBeVisible();
     await page.getByRole("textbox", { name: "Search workspaces" }).fill("");
     // Direct links, reloads and manual refreshes only read state.
     for (const id of ["ws-alpha", "ws-beta", "ws-gamma"]) {
@@ -334,7 +335,8 @@ const scenarios = [
       await expect(page.getByRole("menu")).toHaveCount(0);
     }
     await page.goto(`${origin}/workspaces/ws-missing`);
-    await expect(page.getByText("Workspace not found.")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 2, name: "Workspace not found", exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Back to workspaces", exact: true })).toBeVisible();
     assert.deepEqual(api.mutations(), []);
     await page.screenshot({ path: join(artifacts, "list-detail-desktop.png"), fullPage: true });
     await context.close();
@@ -626,7 +628,8 @@ const scenarios = [
     await context.close();
     const empty = await open({ role: "viewer", workspaces: [] });
     await empty.page.goto(`${origin}/workspaces`);
-    await expect(empty.page.getByText("No workspaces yet. Ask an organization administrator to create one.")).toBeVisible();
+    await expect(empty.page.getByRole("heading", { name: "No workspaces yet", exact: true })).toBeVisible();
+    await expect(empty.page.getByText("This organization does not have a workspace.", { exact: true })).toBeVisible();
     await empty.context.close();
   },
 
@@ -637,9 +640,9 @@ const scenarios = [
       respond: () => apiError(503, "unavailable", "Control plane unavailable.") });
     await page.goto(`${origin}/workspaces`);
     await expect(alertWith(page, "Control plane unavailable.")).toBeVisible();
-    await expect(page.getByText("No workspaces yet.")).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: "No workspaces yet", exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "Retry", exact: true }).click();
-    await expect(page.getByText("No workspaces yet.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "No workspaces yet", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Create workspace" }).click();
     const dialog = page.getByRole("dialog", { name: "Create workspace" });
     await expect(dialog.getByText("You can't create workspaces right now. Workspaces are paused for maintenance.")).toBeVisible();
@@ -659,9 +662,11 @@ const scenarios = [
       respond: () => apiError(503, "unavailable", "Status service unavailable.") });
     await page.getByRole("button", { name: "Workspace actions" }).click();
     await page.getByRole("menuitem", { name: "Refresh status" }).click();
-    await expect(alertWith(page, "Status refresh failed. Updates are delayed; showing the last reported status.")).toBeVisible();
+    const delayed = page.getByRole("alert");
+    await expect(delayed.getByText("Status refresh delayed.", { exact: true })).toBeVisible();
+    await expect(delayed.getByText("Showing the last reported status.", { exact: true })).toBeVisible();
     await expect(vmCard(page, "vm-beta").getByRole("button", { name: "Start VM", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Retry status check" }).click();
+    await delayed.getByRole("button", { name: "Retry", exact: true }).click();
     await expect(page.getByRole("alert")).toHaveCount(0);
     assert.deepEqual(api.mutations(), []);
     await context.close();
