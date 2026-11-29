@@ -72,6 +72,23 @@ function getErrorMessage(error: unknown, fallback = "Unable to save changes.") {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+function getErrorDetails(error: unknown) {
+  if (error instanceof ApiError) {
+    return `Code: ${error.code ?? "none"} | Status: ${error.status ?? "unknown"} | ${error.message}`;
+  }
+  return error instanceof Error ? error.message : "No additional diagnostic details.";
+}
+
+function getActionableProviderError(error: unknown, kind: "plan" | "account" | "credential" | "delete") {
+  if (error instanceof ApiError) {
+    if (error.code === "revision_conflict") return "This item changed. Reload current data before saving.";
+    if (error.code === "plan_mapping_locked") return "Placement is locked. Duplicate the plan to choose a different placement.";
+  }
+  if (kind === "credential") return "Credential could not be validated. Check the credential and try again.";
+  if (kind === "delete") return "This item cannot be deleted now. Disable it or remove its references, then try again.";
+  return kind === "plan" ? "Unable to save plan. Review the plan values and try again." : "Unable to save provider account. Review the account values and try again.";
+}
+
 function isConflictOrLockError(error: unknown) {
   if (error instanceof ApiError) {
     if (
@@ -293,6 +310,7 @@ export function ProvidersModule({ view, onViewChange }: {
   const [readError, setReadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [formErrorDetails, setFormErrorDetails] = useState<string | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [hiddenPlanNotice, setHiddenPlanNotice] = useState<string | null>(null);
   const [editor, setEditor] = useState<EditorState | null>(null);
@@ -361,6 +379,7 @@ export function ProvidersModule({ view, onViewChange }: {
     setReadError(null);
     setActionError(null);
     setFormError(null);
+    setFormErrorDetails(null);
     setConflictError(null);
     setHiddenPlanNotice(null);
     setEditor(null);
@@ -381,6 +400,7 @@ export function ProvidersModule({ view, onViewChange }: {
       trigger ??
       (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setFormError(null);
+    setFormErrorDetails(null);
     setConflictError(null);
     setEditor(next);
   }, []);
@@ -389,6 +409,7 @@ export function ProvidersModule({ view, onViewChange }: {
     if (dialogBusy) return;
     setEditor(null);
     setFormError(null);
+    setFormErrorDetails(null);
     setConflictError(null);
   }, [dialogBusy]);
 
@@ -639,13 +660,12 @@ export function ProvidersModule({ view, onViewChange }: {
       if (currentOrgRef.current !== reqOrg) return;
       if (mode === "edit" && isConflictOrLockError(err)) {
         setConflictError(
-          getErrorMessage(
-            err,
-            "This plan changed while you were editing it. Reload current data before saving.",
-          ),
+          getErrorMessage(err, "This plan changed or placement is locked. Reload current data before saving."),
         );
+        setFormErrorDetails(getErrorDetails(err));
       } else {
-        setFormError(getErrorMessage(err, "Unable to save plan."));
+        setFormError(getActionableProviderError(err, "plan"));
+        setFormErrorDetails(getErrorDetails(err));
       }
     } finally {
       if (currentOrgRef.current === reqOrg) {
@@ -749,13 +769,12 @@ export function ProvidersModule({ view, onViewChange }: {
       if (currentOrgRef.current !== reqOrg) return;
       if (existing && isConflictOrLockError(err)) {
         setConflictError(
-          getErrorMessage(
-            err,
-            "This provider account changed. Reload current data before saving.",
-          ),
+          getErrorMessage(err, "This provider account changed. Reload current data before saving."),
         );
+        setFormErrorDetails(getErrorDetails(err));
       } else {
-        setFormError(getErrorMessage(err, "Unable to save provider account."));
+        setFormError(getActionableProviderError(err, "account"));
+        setFormErrorDetails(getErrorDetails(err));
       }
     } finally {
       if (currentOrgRef.current === reqOrg) {
@@ -776,7 +795,8 @@ export function ProvidersModule({ view, onViewChange }: {
       await refresh();
     } catch (err) {
       if (currentOrgRef.current !== reqOrg) return;
-      setFormError(getErrorMessage(err, "Unable to replace credential."));
+      setFormError(getActionableProviderError(err, "credential"));
+      setFormErrorDetails(getErrorDetails(err));
     } finally {
       if (currentOrgRef.current === reqOrg) {
         setDialogBusy(false);
@@ -796,7 +816,8 @@ export function ProvidersModule({ view, onViewChange }: {
       await refresh();
     } catch (err) {
       if (currentOrgRef.current !== reqOrg) return;
-      setFormError(getErrorMessage(err, "Unable to delete plan."));
+      setFormError(getErrorMessage(err, "This item cannot be deleted now. Remove its references, then try again."));
+      setFormErrorDetails(getErrorDetails(err));
     } finally {
       if (currentOrgRef.current === reqOrg) {
         setDialogBusy(false);
@@ -816,7 +837,8 @@ export function ProvidersModule({ view, onViewChange }: {
       await refresh();
     } catch (err) {
       if (currentOrgRef.current !== reqOrg) return;
-      setFormError(getErrorMessage(err, "Unable to delete provider account."));
+      setFormError(getErrorMessage(err, "This item cannot be deleted now. Remove its references, then try again."));
+      setFormErrorDetails(getErrorDetails(err));
     } finally {
       if (currentOrgRef.current === reqOrg) {
         setDialogBusy(false);
@@ -1542,9 +1564,10 @@ export function ProvidersModule({ view, onViewChange }: {
                 </DialogDescription>
               </DialogHeader>
               {formError ? (
-                <p role="alert" className="text-sm text-destructive">
-                  {formError}
-                </p>
+                <div className="space-y-2">
+                  <p role="alert" className="text-sm text-destructive">{formError}</p>
+                  {formErrorDetails ? <Disclosure label="Details" contentClassName="font-mono text-xs whitespace-pre-wrap break-words">{formErrorDetails}</Disclosure> : null}
+                </div>
               ) : null}
               <PlanDialogForm
                 key={
@@ -1616,6 +1639,7 @@ export function ProvidersModule({ view, onViewChange }: {
                   <p role="alert" className="text-sm text-destructive">
                     {formError}
                   </p>
+                  {formErrorDetails ? <Disclosure label="Details" contentClassName="font-mono text-xs whitespace-pre-wrap break-words">{formErrorDetails}</Disclosure> : null}
                   {editor.plan.enabled ? (
                     <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                       <span>
@@ -1670,9 +1694,10 @@ export function ProvidersModule({ view, onViewChange }: {
                 </DialogDescription>
               </DialogHeader>
               {formError ? (
-                <p role="alert" className="text-sm text-destructive">
-                  {formError}
-                </p>
+                <div className="space-y-2">
+                  <p role="alert" className="text-sm text-destructive">{formError}</p>
+                  {formErrorDetails ? <Disclosure label="Details" contentClassName="font-mono text-xs whitespace-pre-wrap break-words">{formErrorDetails}</Disclosure> : null}
+                </div>
               ) : null}
               <AccountDialogForm
                 key={
@@ -1712,9 +1737,10 @@ export function ProvidersModule({ view, onViewChange }: {
                 </DialogDescription>
               </DialogHeader>
               {formError ? (
-                <p role="alert" className="text-sm text-destructive">
-                  {formError}
-                </p>
+                <div className="space-y-2">
+                  <p role="alert" className="text-sm text-destructive">{formError}</p>
+                  {formErrorDetails ? <Disclosure label="Details" contentClassName="font-mono text-xs whitespace-pre-wrap break-words">{formErrorDetails}</Disclosure> : null}
+                </div>
               ) : null}
               <CredentialDialogForm
                 accountName={editor.account.name}
@@ -1745,6 +1771,7 @@ export function ProvidersModule({ view, onViewChange }: {
                   <p role="alert" className="text-sm text-destructive">
                     {formError}
                   </p>
+                  {formErrorDetails ? <Disclosure label="Details" contentClassName="font-mono text-xs whitespace-pre-wrap break-words">{formErrorDetails}</Disclosure> : null}
                   {editor.account.enabled ? (
                     <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                       <span>
@@ -2058,9 +2085,6 @@ function PlanDialogForm({
             value={region}
             onChange={(event) => setRegion(event.target.value)}
           />
-          <p id="plan-region-help" className="text-xs text-muted-foreground">
-            Example: {regionExample(selectedProviderType)}
-          </p>
         </div>
         <div className="grid gap-1.5">
           <Label htmlFor="plan-sku">Server type</Label>
@@ -2073,11 +2097,18 @@ function PlanDialogForm({
             value={sku}
             onChange={(event) => setSku(event.target.value)}
           />
-          <p id="plan-sku-help" className="text-xs text-muted-foreground">
-            Example: {skuExample(selectedProviderType)}
-          </p>
         </div>
       </div>
+
+      <Disclosure label="Details" contentClassName="space-y-2 text-xs text-muted-foreground">
+        <p>Location example: {regionExample(selectedProviderType)}. Server type example: {skuExample(selectedProviderType)}.</p>
+        {locked ? (
+          <p>Placement is locked after provisioning begins. The locked region and server type cannot change in place; rename or duplicate the plan to choose a different placement.</p>
+        ) : (
+          <p>Changing location or server type creates a different plan mapping. Existing workspaces remain on their current resolved configuration.</p>
+        )}
+        <p>Provider account and plan IDs, revisions, and error codes are diagnostics for administrators.</p>
+      </Disclosure>
 
       <div className="space-y-3">
         <button
@@ -2313,6 +2344,18 @@ function AccountDialogForm({
         </>
       )}
 
+      <Disclosure label="Details" contentClassName="space-y-2 text-xs text-muted-foreground">
+        <p>The credential is stored in the secret store and is not readable again from this dashboard.</p>
+        {account ? (
+          <p>Editing this account changes only its display name and account configuration. Replace the credential separately.</p>
+        ) : (
+          <>
+            {type === "digital-ocean" && <p>Project ID is optional and can be used to scope DigitalOcean operations. If omitted, the provider default is used.</p>}
+            {type === "vultr" && <p>Default OS ID is provider-specific; 2284 is the standard Ubuntu example used by fixtures and documentation.</p>}
+          </>
+        )}
+      </Disclosure>
+
       <DialogFooter className="gap-2 sm:justify-end">
         <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>
           Cancel
@@ -2364,6 +2407,10 @@ function CredentialDialogForm({
           onChange={(event) => setCredential(event.target.value)}
         />
       </div>
+      <Disclosure label="Credential details" contentClassName="space-y-2 text-xs text-muted-foreground">
+        <p>The old credential is replaced atomically after validation. Use a credential for the same cloud account and project.</p>
+        <p>Credential text and provider validation failures are not shown outside this dialog. Add a different provider account instead of changing an account to another cloud owner.</p>
+      </Disclosure>
       <DialogFooter className="gap-2 sm:justify-end">
         <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>
           Cancel
