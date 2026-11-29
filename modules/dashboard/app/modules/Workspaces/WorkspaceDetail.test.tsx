@@ -82,6 +82,7 @@ function showCosts() {
   const tab = screen.getByRole("tab", { name: "Storage & costs" });
   fireEvent.mouseDown(tab, { button: 0, ctrlKey: false });
   fireEvent.click(tab);
+  fireEvent.click(screen.getByRole("button", { name: "Storage details" }));
 }
 
 beforeEach(() => {
