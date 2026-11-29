@@ -44,6 +44,8 @@ afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 it("shows retained storage and per-VM rates, primary first and temporary VMs by work branch, without billing promises", () => {
   render(tab());
+  fireEvent.click(screen.getByRole("button", { name: "Storage details" }));
+  fireEvent.click(screen.getByRole("button", { name: "VM cost details" }));
   expect(screen.getByText("20 GB")).toBeInTheDocument();
   expect(screen.getByText("retained")).toBeInTheDocument();
   expect(screen.getByText("1.25 EUR")).toBeInTheDocument();
@@ -53,13 +55,14 @@ it("shows retained storage and per-VM rates, primary first and temporary VMs by 
   expect(rows[2]).toHaveTextContent(/^work\/sibling-onesibling-one/);
   expect(rows[3]).toHaveTextContent(/^work\/sibling-two.*Not allocated/);
   expect(within(screen.getByRole("region", { name: "VM costs" })).getAllByText("0.1250 EUR")).toHaveLength(3);
-  expect(screen.getByText(/Storage is charged even when all VMs are stopped/)).toBeInTheDocument();
+  expect(screen.getByText(/retained volume stays billed/)).toBeInTheDocument();
   expect(screen.getByText(/may round up to whole hours/)).toBeInTheDocument();
   expect(screen.getByText(/not invoices or a billing guarantee/)).toBeInTheDocument();
 });
 
 it("shows when local checkouts were last saved to storage and the last verified off-host backup", () => {
   const view = render(tab());
+  fireEvent.click(screen.getByRole("button", { name: "Storage details" }));
   expect(screen.queryByText("Checkouts last saved to storage")).not.toBeInTheDocument();
   expect(screen.getByText("None · Status unavailable")).toBeInTheDocument();
   view.rerender(tab(workspace({ storageLayout: 2, lastCheckpointAt: "2026-11-21T20:05:00Z", checkpointStatus: "Stale",
@@ -74,9 +77,11 @@ it("shows when local checkouts were last saved to storage and the last verified 
 it("shows the primary VM's hourly rate, storage and projected monthly total with the 720-hour assumption", () => {
   const view = render(tab(workspace({ currency: "USD" })));
   const estimate = within(screen.getByRole("region", { name: "Projected cost" })).getByRole("group", { name: "Projected monthly cost" });
-  expect(estimate).toHaveTextContent("VM rate$0.125/hour while running");
-  expect(estimate).toHaveTextContent("Storage$1.25/month, even while the VM is stopped");
-  expect(estimate).toHaveTextContent("Projected monthly total$91.25 if the VM runs 720 hours this month");
+  expect(estimate).toHaveTextContent("Estimated monthly total: $91.25 if the VM runs for a full month");
+  fireEvent.click(within(estimate).getByRole("button", { name: "Cost details" }));
+  expect(estimate).toHaveTextContent("VM rate$0.125/hour");
+  expect(estimate).toHaveTextContent("Storage$1.25/month");
+  expect(estimate).toHaveTextContent("Monthly projection$91.25 for 720 hours");
   expect(estimate).toHaveTextContent("never blocks creating or starting a VM");
   view.rerender(tab(workspace({ vms: [vm("sibling-one")] })));
   expect(screen.queryByRole("region", { name: "Projected cost" })).not.toBeInTheDocument();
@@ -85,13 +90,15 @@ it("shows the primary VM's hourly rate, storage and projected monthly total with
 it("shows persistent stopped compute billing and no separate storage charge for local-only workspaces", () => {
   render(tab(workspace({ storageLayout: 3, volumeSizeGb: 0, estimatedMonthlyStorage: 0, currency: "USD",
     vms: [vm("primary", { kind: "primary", desiredState: "stopped", phase: "stopped", computeReserved: true })] })));
-  expect(screen.getByText("Local VM disk · included in VM price")).toBeInTheDocument();
+  expect(screen.getByText("Local VM disk · included in compute price")).toBeInTheDocument();
   expect(screen.queryByText("0 GB")).not.toBeInTheDocument();
   expect(screen.queryByText("Checkouts last saved to storage")).not.toBeInTheDocument();
-  expect(screen.getByText(/Provider deletion or replacement loses all local data/)).toBeInTheDocument();
+  expect(screen.getByText(/Provider deletion or replacement loses the only local copy/)).toBeInTheDocument();
   const estimate = screen.getByRole("group", { name: "Projected monthly cost" });
+  fireEvent.click(within(estimate).getByRole("button", { name: "Cost details" }));
   expect(estimate).toHaveTextContent("no separate storage charge");
-  expect(estimate).toHaveTextContent("$90.00 if the VM is allocated 720 hours");
+  expect(estimate).toHaveTextContent("$90.00 for 720 hours");
+  fireEvent.click(screen.getByRole("button", { name: "VM cost details" }));
   const row = within(screen.getByRole("region", { name: "VM costs" })).getAllByRole("row")[1];
   expect(row).toHaveTextContent("Stopped");
   expect(row).toHaveTextContent("Allocated · billed even while stopped");
@@ -126,6 +133,6 @@ it("never offers disk tools to viewers", () => {
   render(tab(workspace({ vms: [vm("primary", { kind: "primary", resources: resources() })] }), false));
   expect(screen.queryByRole("heading", { name: "Disk usage" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Fetch disk usage" })).not.toBeInTheDocument();
-  expect(screen.getByRole("region", { name: "VM costs" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "VM cost details" })).toBeVisible();
   expect(startDiskUsageScan).not.toHaveBeenCalled();
 });

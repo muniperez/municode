@@ -27,11 +27,17 @@ describe("WorkspaceSelectionFields", () => {
   });
   afterEach(cleanup);
 
-  it("uses named qualified choices and clears incompatible dependent selections", async () => {
+  it("keeps plan choices concise, puts catalog specifics in Details, and clears incompatible selections", async () => {
     render(<Fields />);
     expect(await screen.findByRole("option", { name: "Ubuntu · Coding tools" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: /Dev small · Team Hetzner · fsn1 · cx23/ })).toBeInTheDocument();
-    expect(screen.getByText("Agents: Claude Code 2.1.328")).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Dev small · fsn1" })).toBeInTheDocument();
+    expect(screen.queryByText("Agents: Claude Code 2.1.328")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText("Team Hetzner")).toBeInTheDocument();
+    expect(screen.getByText("image-one · plan-one")).toBeInTheDocument();
+    expect(screen.getByText("Unavailable")).toBeInTheDocument();
+    expect(screen.getByText("cx23")).toBeInTheDocument();
+    expect(screen.getByText("Claude Code 2.1.328")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Size"), { target: { value: "Heavy" } });
     expect(screen.getByLabelText("Plan")).toHaveValue("");
     fireEvent.change(screen.getByLabelText("Plan"), { target: { value: "plan-two" } });

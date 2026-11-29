@@ -1,7 +1,8 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Disclosure } from "@/core/components/Disclosure";
 import type { DevelopmentWorkspace, DevelopmentWorkspaceVm } from "@/models/controlPlane";
-import { hoursPerMonth, WorkspaceCostEstimate } from "./WorkspaceCostEstimate";
+import { formatPrice, hoursPerMonth, WorkspaceCostEstimate } from "./WorkspaceCostEstimate";
 import { WorkspaceDiskUsage } from "./WorkspaceDiskUsage";
 import { vmStartup } from "./WorkspaceVmStartup";
 import { phaseLabel, type WorkspaceRefresh } from "./workspaceVmLabels";
@@ -23,24 +24,35 @@ export function WorkspaceStorageCostsTab({ item, organizationId, refresh, canMan
   const diskVms = canManage ? ordered.filter(vm => vm.resources && vm.resources.state !== "unsupported") : [];
   const localCheckouts = item.storageLayout === 2;
   const localOnly = item.storageLayout === 3;
+  const storagePrice = formatPrice(item.estimatedMonthlyStorage, item.currency);
   return <>
     <Card>
       <CardHeader><CardTitle>Storage</CardTitle></CardHeader>
       <CardContent className="space-y-4">
-        <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
-          <Metric label="Size" value={localOnly ? "Local VM disk · included in VM price" : `${item.volumeSizeGb} GB`} />
-          <Metric label="Status" value={localOnly ? "Local-only · no external volume" : item.volumeStatus ?? "Status unavailable"} />
-          <Metric label="Estimated cost per month" value={`${(localOnly ? 0 : item.estimatedMonthlyStorage).toFixed(2)} ${item.currency}`} />
-          <Metric label="Prices last updated" value={item.pricingUpdatedAt ?? "Unavailable"} />
-          {localCheckouts && <Metric label="Checkouts last saved to storage"
-            value={`${item.lastCheckpointAt ?? "Never"} · ${item.checkpointStatus ?? "Status unavailable"}`} />}
-          <Metric label="Last verified off-host backup"
-            value={`${item.lastBackupAt ?? "None"} · ${item.backupStatus ?? "Status unavailable"}`} />
-        </dl>
-        {localCheckouts && <p className="text-sm text-muted-foreground">Checkouts in /workspace/repos run on the primary VM's own disk and are saved to this storage every few minutes and when the VM stops. If the VM fails, edits since the last save can be lost.</p>}
+        <p className="text-sm font-medium">{localOnly
+          ? "Local VM disk · included in compute price"
+          : `${item.volumeSizeGb} GB external storage · ${storagePrice ?? "price unavailable"}/month`}</p>
         <p className="text-sm text-muted-foreground">{localOnly
-          ? "The local VM disk holds the only copy of repositories, home, T3 state and build outputs. Stop pauses the guest, keeps the same VPS and disk, and compute billing continues while stopped. Start resumes the same server and generation; reboot preserves data. Provider deletion or replacement loses all local data. Only separately confirmed Delete destroys the VPS and disk; automatic replacement and next-start resizing are not supported."
-          : "Storage is charged even when all VMs are stopped. Only files on this storage are kept when the primary VM is replaced; other disks, including every temporary VM's disk, are deleted."} Storage isn't a backup.</p>
+          ? "Stop keeps the same VPS and disk, so compute remains billed. Provider deletion or replacement loses the only local copy."
+          : "Stopping releases compute billing, but the retained volume stays billed. Storage is not a backup."}</p>
+        <Disclosure label="Storage details">
+          <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+            <Metric label="Size" value={localOnly ? "Local VM disk · included in VM price" : `${item.volumeSizeGb} GB`} />
+            <Metric label="Status" value={localOnly ? "Local-only · no external volume" : item.volumeStatus ?? "Status unavailable"} />
+            <Metric label="Estimated cost per month" value={`${(localOnly ? 0 : item.estimatedMonthlyStorage).toFixed(2)} ${item.currency}`} />
+            <Metric label="Storage layout" value={String(item.storageLayout ?? "Unavailable")} />
+            <Metric label="Prices last updated" value={item.pricingUpdatedAt ?? "Unavailable"} />
+            {localCheckouts && <Metric label="Checkouts last saved to storage"
+              value={`${item.lastCheckpointAt ?? "Never"} · ${item.checkpointStatus ?? "Status unavailable"}`} />}
+            <Metric label="Last verified off-host backup"
+              value={`${item.lastBackupAt ?? "None"} · ${item.backupStatus ?? "Status unavailable"}`} />
+          </dl>
+          {localCheckouts && <p className="mt-3 text-sm text-muted-foreground">Checkouts in /workspace/repos run on the primary VM's own disk and are saved to this storage every few minutes and when the VM stops. If the VM fails, edits since the last save can be lost.</p>}
+          <p className="mt-3 text-sm text-muted-foreground">{localOnly
+            ? "The local-only layout keeps repositories, home, T3 state and build outputs on the VPS system disk. It has no retained provider volume; automatic replacement and next-start resizing are not supported."
+            : "Only files on this retained storage are kept when the primary VM is replaced; other disks, including temporary VM disks, are deleted."}</p>
+          <p className="mt-2 text-sm text-muted-foreground">Storage isn't a backup.</p>
+        </Disclosure>
       </CardContent>
     </Card>
     {primary && <section aria-labelledby="cost-estimate-heading" className="space-y-2">
@@ -48,30 +60,32 @@ export function WorkspaceStorageCostsTab({ item, organizationId, refresh, canMan
       <WorkspaceCostEstimate computeHourlyRate={primary.computeHourlyRate} monthlyStorage={item.estimatedMonthlyStorage}
         currency={item.currency} localOnly={localOnly} className="space-y-2 rounded-md border p-4 text-sm" />
     </section>}
-    <section aria-label="VM costs" className="space-y-3">
-      <h2 className="text-lg font-semibold">VM costs</h2>
-      <div className="overflow-hidden rounded-lg border">
-        <Table>
-          <TableHeader><TableRow>
-            <TableHead scope="col">VM</TableHead><TableHead scope="col">Status</TableHead>
-            <TableHead scope="col">Server</TableHead><TableHead scope="col">Per hour</TableHead>
-            <TableHead scope="col">Per month if running {hoursPerMonth} hours</TableHead>
-          </TableRow></TableHeader>
-          <TableBody>
-            {ordered.map(vm => <TableRow key={vm.id}>
-              <TableCell className="break-words font-medium">{vmLabel(vm)}<span className="block text-xs text-muted-foreground">{vm.id}</span></TableCell>
-              <TableCell>{phaseLabel(vm)}</TableCell>
-              <TableCell>{vm.computeReserved ? localOnly && vm.kind === "primary" ? "Allocated · billed even while stopped" : "Allocated · charges may continue" : "Not allocated"}</TableCell>
-              <TableCell className="whitespace-nowrap">{vm.computeHourlyRate.toFixed(4)} {item.currency}</TableCell>
-              <TableCell className="whitespace-nowrap">{vm.estimatedMonthlyCompute.toFixed(2)} {item.currency}</TableCell>
-            </TableRow>)}
-            {!vms.length && <TableRow><TableCell colSpan={5} className="py-6 text-center text-muted-foreground">No VMs reported.</TableCell></TableRow>}
-          </TableBody>
-        </Table>
-      </div>
-      <p className="text-sm text-muted-foreground">These are estimates based on your operator's prices, not invoices or a billing guarantee. Currency: {item.currency}. Prices last updated: {item.pricingUpdatedAt ?? "unavailable"}.</p>
-      <p className="text-sm text-muted-foreground">Cloud providers charge for a VM's server until it's deleted, not just powered off, and may round up to whole hours. Repeated short sessions may each cost an hour. Backups, snapshots, IPs, traffic and the control plane may cost extra.</p>
-    </section>
+    <Disclosure label="VM cost details">
+      <section aria-label="VM costs" className="space-y-3">
+        <h2 className="text-lg font-semibold">VM costs</h2>
+        <div className="overflow-hidden rounded-lg border">
+          <Table>
+            <TableHeader><TableRow>
+              <TableHead scope="col">VM</TableHead><TableHead scope="col">Status</TableHead>
+              <TableHead scope="col">Server</TableHead><TableHead scope="col">Per hour</TableHead>
+              <TableHead scope="col">Per month if running {hoursPerMonth} hours</TableHead>
+            </TableRow></TableHeader>
+            <TableBody>
+              {ordered.map(vm => <TableRow key={vm.id}>
+                <TableCell className="break-words font-medium">{vmLabel(vm)}<span className="block text-xs text-muted-foreground">{vm.id}</span></TableCell>
+                <TableCell>{phaseLabel(vm)}</TableCell>
+                <TableCell>{vm.computeReserved ? localOnly && vm.kind === "primary" ? "Allocated · billed even while stopped" : "Allocated · charges may continue" : "Not allocated"}</TableCell>
+                <TableCell className="whitespace-nowrap">{vm.computeHourlyRate.toFixed(4)} {item.currency}</TableCell>
+                <TableCell className="whitespace-nowrap">{vm.estimatedMonthlyCompute.toFixed(2)} {item.currency}</TableCell>
+              </TableRow>)}
+              {!vms.length && <TableRow><TableCell colSpan={5} className="py-6 text-center text-muted-foreground">No VMs reported.</TableCell></TableRow>}
+            </TableBody>
+          </Table>
+        </div>
+        <p className="text-sm text-muted-foreground">These are estimates based on your operator's prices, not invoices or a billing guarantee. Currency: {item.currency}. Prices last updated: {item.pricingUpdatedAt ?? "unavailable"}.</p>
+        <p className="text-sm text-muted-foreground">Cloud providers charge for a VM's server until it's deleted, not just powered off, and may round up to whole hours. Repeated short sessions may each cost an hour. Backups, snapshots, IPs, traffic and the control plane may cost extra.</p>
+      </section>
+    </Disclosure>
     {diskVms.length > 0 && <section aria-labelledby="disk-usage-heading" className="space-y-3">
       <div>
         <h2 id="disk-usage-heading" className="text-lg font-semibold">Disk usage</h2>
