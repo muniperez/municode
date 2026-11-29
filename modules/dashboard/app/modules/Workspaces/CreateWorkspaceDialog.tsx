@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { createDevelopmentWorkspace, getWorkspaceSelections, type WorkspaceSelectionOption, type WorkspaceSelections } from "@/api/workspacesApi";
 import { ApiError, type DevelopmentWorkspace } from "@/models/controlPlane";
 import { Disclosure } from "@/core/components/Disclosure";
@@ -14,8 +15,6 @@ type Catalog = { state: "loading" } | { state: "error"; message: string } | { st
 
 const defaultStorageGb = "20";
 const staleCodes = ["workspace_image_invalid", "workspace_profile_invalid", "workspace_plan_invalid", "workspace_placement_invalid"];
-const selectClass = "h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
-
 const optionKey = (option: WorkspaceSelectionOption) => JSON.stringify([option.imageId, option.profile, option.planId]);
 
 function persistedCreateKey(storageKey: string) {
@@ -154,11 +153,14 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
 
   const choiceField = <div className="space-y-2">
     <Label htmlFor={`${id}-option`}>Size and location</Label>
-    <select id={`${id}-option`} className={selectClass} required disabled={busy} value={choice}
-      aria-describedby={choiceRequired ? `${id}-option-help` : undefined} onChange={event => { setChoice(event.target.value); setNotice(null); }}>
-      <option value="">Choose an option</option>
-      {options.map(option => <option key={optionKey(option)} value={optionKey(option)}>{optionLabel(option)}</option>)}
-    </select>
+    <Select required disabled={busy} value={choice} onValueChange={value => { setChoice(value); setNotice(null); }}>
+      <SelectTrigger id={`${id}-option`} className="h-10 w-full" aria-describedby={choiceRequired ? `${id}-option-help` : undefined}>
+        <SelectValue placeholder="Choose an option" />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map(option => <SelectItem key={optionKey(option)} value={optionKey(option)}>{optionLabel(option)}</SelectItem>)}
+      </SelectContent>
+    </Select>
     {choiceRequired && <p id={`${id}-option-help`} className="text-xs text-muted-foreground">
       {notice ?? "There's no default for your organization. Choose the size and location to use; prices differ."}
     </p>}

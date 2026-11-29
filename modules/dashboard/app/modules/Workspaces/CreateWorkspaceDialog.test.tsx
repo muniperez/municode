@@ -26,6 +26,11 @@ const large: WorkspaceSelectionOption = { ...standard, profile: "large", planId:
 const catalog = (options: WorkspaceSelectionOption[]) => ({ available: true, options, currency: "USD", volumeMonthlyRatePerGb: 0.05 });
 const submitButton = () => screen.getByRole("button", { name: "Create workspace" });
 
+async function chooseOption(optionName: string | RegExp) {
+  fireEvent.click(screen.getByRole("combobox", { name: "Size and location" }));
+  fireEvent.click(await screen.findByRole("option", { name: optionName }));
+}
+
 async function open() {
   fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
   await waitFor(() => expect(screen.queryByText("Loading options…")).not.toBeInTheDocument());
@@ -122,8 +127,7 @@ describe("CreateWorkspaceDialog", () => {
     expect(screen.getByText(/There's no default/)).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Summary" })).not.toBeInTheDocument();
     expect(submitButton()).toBeDisabled();
-    const option = within(screen.getByLabelText("Size and location")).getByRole("option", { name: /large/ }) as HTMLOptionElement;
-    fireEvent.change(screen.getByLabelText("Size and location"), { target: { value: option.value } });
+    await chooseOption(/large/);
     fireEvent.click(screen.getByRole("button", { name: "Customize" }));
     expect(screen.getByRole("button", { name: "Customize" })).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(screen.getByRole("checkbox", { name: "Use external storage" }));

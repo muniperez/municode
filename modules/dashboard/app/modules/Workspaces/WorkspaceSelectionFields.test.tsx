@@ -20,6 +20,11 @@ function Fields({ organizationId = "org-one", workspaceId, initial = selected, d
   return <WorkspaceSelectionFields {...{ organizationId, workspaceId, value, onChange, disabled, onReadyChange }} />;
 }
 
+async function choose(label: string, optionName: string | RegExp) {
+  fireEvent.click(screen.getByRole("combobox", { name: label }));
+  fireEvent.click(await screen.findByRole("option", { name: optionName }));
+}
+
 describe("WorkspaceSelectionFields", () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -29,8 +34,8 @@ describe("WorkspaceSelectionFields", () => {
 
   it("keeps plan choices concise, puts catalog specifics in Details, and clears incompatible selections", async () => {
     render(<Fields />);
-    expect(await screen.findByRole("option", { name: "Ubuntu · Coding tools" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "Dev small · fsn1" })).toBeInTheDocument();
+    expect(await screen.findByRole("combobox", { name: "Image" })).toHaveTextContent("Ubuntu · Coding tools");
+    expect(screen.getByRole("combobox", { name: "Plan" })).toHaveTextContent("Dev small · fsn1");
     expect(screen.queryByText("Agents: Claude Code 2.1.328")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(screen.getByText("Team Hetzner")).toBeInTheDocument();
@@ -38,38 +43,34 @@ describe("WorkspaceSelectionFields", () => {
     expect(screen.getByText("Unavailable")).toBeInTheDocument();
     expect(screen.getByText("cx23")).toBeInTheDocument();
     expect(screen.getByText("Claude Code 2.1.328")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Size"), { target: { value: "Heavy" } });
-    expect(screen.getByLabelText("Plan")).toHaveValue("");
-    fireEvent.change(screen.getByLabelText("Plan"), { target: { value: "plan-two" } });
-    fireEvent.change(screen.getByLabelText("Image"), { target: { value: "image-two" } });
-    expect(screen.getByLabelText("Size")).toHaveValue("Heavy");
-    expect(screen.getByLabelText("Plan")).toHaveValue("plan-two");
-    fireEvent.change(screen.getByLabelText("Image"), { target: { value: "image-one" } });
-    fireEvent.change(screen.getByLabelText("Size"), { target: { value: "Standard" } });
-    fireEvent.change(screen.getByLabelText("Plan"), { target: { value: "plan-one" } });
-    fireEvent.change(screen.getByLabelText("Image"), { target: { value: "image-two" } });
-    expect(screen.getByLabelText("Size")).toHaveValue("");
-    expect(screen.getByLabelText("Plan")).toHaveValue("");
+    await choose("Size", "Heavy");
+    expect(screen.getByRole("combobox", { name: "Plan" })).toHaveTextContent("Select plan");
+    await choose("Plan", "Dev large · fsn1");
+    await choose("Image", "Debian · Tools");
+    expect(screen.getByRole("combobox", { name: "Size" })).toHaveTextContent("Heavy");
+    expect(screen.getByRole("combobox", { name: "Plan" })).toHaveTextContent("Dev large · fsn1");
+    await choose("Image", "Ubuntu · Coding tools");
+    await choose("Size", "Standard");
+    await choose("Plan", "Dev small · fsn1");
+    await choose("Image", "Debian · Tools");
+    expect(screen.getByRole("combobox", { name: "Size" })).toHaveTextContent("Select size");
+    expect(screen.getByRole("combobox", { name: "Plan" })).toHaveTextContent("Select plan");
   });
 
-  it("preserves an image selected as soon as the catalog appears", async () => {
+  it("keeps selection controls labeled, required, and keyboard-operable", async () => {
     let resolveCatalog!: (result: WorkspaceSelections) => void;
     vi.mocked(getWorkspaceSelections).mockImplementationOnce(() => new Promise(resolve => { resolveCatalog = resolve; }));
-    const view = render(<Fields initial={{ imageId: "", profile: "Standard", planId: "" }} />);
-    const image = screen.getByLabelText("Image") as HTMLSelectElement;
-    // Interact at the catalog DOM commit, before passive effects get a chance to run.
-    const observer = new MutationObserver(() => {
-      if (!image.disabled && image.querySelector('option[value="image-one"]')) {
-        observer.disconnect();
-        image.value = "image-one";
-        image.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-    });
-    observer.observe(view.container, { childList: true, subtree: true, attributes: true });
+    render(<Fields initial={{ imageId: "", profile: "Standard", planId: "" }} />);
+    const image = screen.getByRole("combobox", { name: "Image" });
+    expect(image).toHaveAttribute("aria-required", "true");
+    expect(image).toBeDisabled();
     resolveCatalog({ available: true, options: choices });
-    await waitFor(() => expect(image).toHaveValue("image-one"));
-    expect(screen.getByLabelText("Size")).toBeEnabled();
-    observer.disconnect();
+    await waitFor(() => expect(image).toBeEnabled());
+    image.focus();
+    fireEvent.keyDown(image, { key: "ArrowDown" });
+    const choice = await screen.findByRole("option", { name: "Ubuntu · Coding tools" });
+    fireEvent.keyDown(choice, { key: "Enter" });
+    await waitFor(() => expect(image).toHaveTextContent("Ubuntu · Coding tools"));
   });
 
   it("reports loading, retries failures, and clears stale eligibility after a refresh", async () => {
@@ -83,9 +84,8 @@ describe("WorkspaceSelectionFields", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Service unavailable");
     vi.mocked(getWorkspaceSelections).mockResolvedValueOnce({ available: true, options: [choices[1]] });
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await screen.findByRole("option", { name: "Ubuntu · Coding tools" });
-    await waitFor(() => expect(screen.getByLabelText("Size")).toHaveValue(""));
-    expect(screen.getByLabelText("Plan")).toHaveValue("");
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Size" })).toHaveTextContent("Select size"));
+    expect(screen.getByRole("combobox", { name: "Plan" })).toHaveTextContent("Select plan");
     expect(onReadyChange).toHaveBeenLastCalledWith(false);
   });
 
@@ -107,16 +107,16 @@ describe("WorkspaceSelectionFields", () => {
     vi.mocked(getWorkspaceSelections).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
     const view = render(<Fields organizationId="old-org" workspaceId="workspace-one" />);
     view.rerender(<Fields organizationId="new-org" workspaceId="workspace-two" />);
-    await screen.findByRole("option", { name: "Ubuntu · Coding tools" });
+    await screen.findByRole("combobox", { name: "Image" });
     expect(getWorkspaceSelections).toHaveBeenLastCalledWith("new-org", "workspace-two", expect.any(AbortSignal));
     resolveOld({ available: false, unavailableReason: "Old disabled state", options: [] });
     await waitFor(() => expect(screen.queryByText("Old disabled state")).not.toBeInTheDocument());
-    expect(screen.getByLabelText("Image")).toHaveValue("image-one");
+    expect(screen.getByRole("combobox", { name: "Image" })).toHaveTextContent("Ubuntu · Coding tools");
   });
 
   it("locks all controls while an operation is pending", async () => {
     render(<Fields disabled />);
-    await screen.findByRole("option", { name: "Ubuntu · Coding tools" });
+    await screen.findByRole("combobox", { name: "Image" });
     for (const control of screen.getAllByRole("combobox")) expect(control).toBeDisabled();
     expect(screen.getByRole("button", { name: "Reload options" })).toBeDisabled();
   });

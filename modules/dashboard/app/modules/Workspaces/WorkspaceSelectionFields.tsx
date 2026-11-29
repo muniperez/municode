@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Disclosure } from "@/core/components/Disclosure";
 import { getWorkspaceSelections, type WorkspaceSelectionOption } from "@/api/workspacesApi";
 import { formatPrice } from "./WorkspaceCostEstimate";
@@ -23,8 +24,6 @@ type Catalog = {
   currency?: string | null;
   options: WorkspaceSelectionOption[];
 };
-const selectClass = "h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
-
 function compatible(value: WorkspaceSelection, options: WorkspaceSelectionOption[]): WorkspaceSelection {
   const images = options.filter(option => option.imageId === value.imageId);
   if (!images.length) return { imageId: "", profile: "", planId: "" };
@@ -85,30 +84,36 @@ export function WorkspaceSelectionFields({ organizationId, workspaceId, value, o
   return <div className="space-y-4">
     <div className="space-y-2">
       <Label htmlFor={`${id}-image`}>Image</Label>
-      <select id={`${id}-image`} className={selectClass} required disabled={disabled || pending || !images.length}
-        value={value.imageId} onChange={event => onChange(compatible({ ...value, imageId: event.target.value }, options))}>
-        <option value="">Select image</option>
-        {images.map(option => <option key={option.imageId} value={option.imageId}>{option.imageName}</option>)}
-      </select>
+      <Select required disabled={disabled || pending || !images.length} value={value.imageId} onValueChange={imageId =>
+        onChange(compatible({ ...value, imageId }, options))}>
+        <SelectTrigger id={`${id}-image`} className="h-10 w-full"><SelectValue placeholder="Select image" /></SelectTrigger>
+        <SelectContent>
+          {images.map(option => <SelectItem key={option.imageId} value={option.imageId}>{option.imageName}</SelectItem>)}
+        </SelectContent>
+      </Select>
     </div>
     <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
       <div className="space-y-2">
         <Label htmlFor={`${id}-profile`}>Size</Label>
-        <select id={`${id}-profile`} className={selectClass} required disabled={disabled || pending || !profiles.length}
-          value={value.profile} onChange={event => onChange(compatible({ ...value, profile: event.target.value }, options))}>
-          <option value="">Select size</option>
-          {profiles.map(profile => <option key={profile}>{profile}</option>)}
-        </select>
+        <Select required disabled={disabled || pending || !profiles.length} value={value.profile} onValueChange={profile =>
+          onChange(compatible({ ...value, profile }, options))}>
+          <SelectTrigger id={`${id}-profile`} className="h-10 w-full"><SelectValue placeholder="Select size" /></SelectTrigger>
+          <SelectContent>
+            {profiles.map(profile => <SelectItem key={profile} value={profile}>{profile}</SelectItem>)}
+          </SelectContent>
+        </Select>
       </div>
       <div className="space-y-2">
         <Label htmlFor={`${id}-plan`}>Plan</Label>
-        <select id={`${id}-plan`} className={selectClass} required disabled={disabled || pending || !plans.length}
-          value={value.planId} onChange={event => onChange({ ...value, planId: event.target.value })}>
-          <option value="">Select plan</option>
-          {plans.map(option => <option key={option.planId} value={option.planId}>
-            {option.planName} · {option.region}
-          </option>)}
-        </select>
+        <Select required disabled={disabled || pending || !plans.length} value={value.planId} onValueChange={planId =>
+          onChange({ ...value, planId })}>
+          <SelectTrigger id={`${id}-plan`} className="h-10 w-full"><SelectValue placeholder="Select plan" /></SelectTrigger>
+          <SelectContent>
+            {plans.map(option => <SelectItem key={option.planId} value={option.planId}>
+              {option.planName} · {option.region}
+            </SelectItem>)}
+          </SelectContent>
+        </Select>
       </div>
     </div>
     {pending && <p role="status" className="text-sm text-muted-foreground">Loading options…</p>}
