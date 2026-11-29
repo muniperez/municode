@@ -25,21 +25,29 @@ export function WorkspaceDeleteDialog({ item, organizationId, available, open, o
   const [typedName, setTypedName] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const mounted = useRef(true);
   const nameId = useId();
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { if (!open) { setTypedName(""); setError(null); } }, [open]);
+  useEffect(() => { if (!open) { setTypedName(""); setError(null); setErrorCode(null); } }, [open]);
   const confirmed = typedName.trim() === item.name;
   const remove = async () => {
     if (!available || !confirmed || pending) return;
     setPending(true);
     setError(null);
+    setErrorCode(null);
     try {
       await deleteWorkspace(item.id, organizationId);
       if (!mounted.current) return;
       onOpenChange(false);
       try { await refresh(); } catch { /* The page keeps its last state; the user can refresh manually. */ }
-    } catch (reason) { if (mounted.current) setError(message(reason)); }
+    } catch (reason) {
+      if (mounted.current) {
+        setError(message(reason));
+        const code = (reason as { code?: unknown })?.code;
+        setErrorCode(typeof code === "string" ? code : null);
+      }
+    }
     finally { if (mounted.current) setPending(false); }
   };
   return <Dialog open={open} onOpenChange={next => {
@@ -48,21 +56,25 @@ export function WorkspaceDeleteDialog({ item, organizationId, available, open, o
     onOpenChange(next && available);
   }}>
     {trigger && <DialogTrigger asChild>{trigger}</DialogTrigger>}
-    <DialogContent onCloseAutoFocus={onCloseAutoFocus}
+    <DialogContent className="flex max-h-[90dvh] max-w-lg flex-col overflow-hidden p-0" onCloseAutoFocus={onCloseAutoFocus}
       onEscapeKeyDown={event => { if (pending) event.preventDefault(); }}
       onInteractOutside={event => { if (pending) event.preventDefault(); }}>
-      <DialogHeader>
+      <DialogHeader className="shrink-0 px-6 pt-6">
         <DialogTitle>Delete {item.name} permanently?</DialogTitle>
         <DialogDescription>{item.storageLayout === 3
-          ? "This destroys the retained VPS and its local disk, the only copy of your workspace data, and ends its compute billing. Stop and reboot keep data; Delete does not."
-          : "This deletes the workspace and its primary volume."} Files that are not pushed to Git are lost for good. This cannot be undone.</DialogDescription>
+          ? "This destroys the retained VPS and its local disk, the only copy of your workspace data, and ends its compute billing."
+          : "This permanently deletes the workspace and its saved data."} Stopping VMs keeps your files; deleting the workspace does not. This cannot be undone.</DialogDescription>
       </DialogHeader>
-      <div className="space-y-2 text-sm">
-        <label htmlFor={nameId} className="block">Type <strong className="break-all">{item.name}</strong> to confirm</label>
-        <Input id={nameId} autoComplete="off" value={typedName} disabled={pending} onChange={event => setTypedName(event.target.value)} />
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4">
+        <p className="text-sm font-medium text-destructive">Data loss warning: any files not backed up or pushed to Git are lost permanently.</p>
+        <div className="space-y-2 text-sm">
+          <label htmlFor={nameId} className="block">Type <strong className="break-all">{item.name}</strong> to confirm permanent deletion</label>
+          <Input id={nameId} autoComplete="off" value={typedName} disabled={pending} onChange={event => setTypedName(event.target.value)} />
+        </div>
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        {errorCode && <details className="rounded-md border p-3 text-xs"><summary className="cursor-pointer font-medium">Technical Details</summary><p className="mt-2 break-words text-muted-foreground">Lifecycle code: {errorCode}</p></details>}
       </div>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <DialogFooter className="gap-2">
+      <DialogFooter className="shrink-0 gap-2 border-t px-6 py-4">
         <Button variant="outline" disabled={pending} onClick={() => onOpenChange(false)}>Cancel</Button>
         <Button variant="destructive" disabled={!confirmed || pending} onClick={() => void remove()}>
           {pending ? "Deleting…" : "Delete permanently"}</Button>
@@ -82,8 +94,8 @@ export function WorkspaceDeleteEnvironment({ item, organizationId, vms, failed, 
       <div className="min-w-0 max-w-prose space-y-1">
         <h2 id="delete-environment-heading" className="text-lg font-semibold">Delete workspace</h2>
         <p className="text-sm text-muted-foreground">{item.storageLayout === 3
-          ? "Permanently destroy the VPS and its local disk (the only copy) to end compute billing. Stopped local-only VMs are still billed. Deletion requires separate confirmation."
-          : "Permanently delete this workspace and the files saved on its primary volume."} Stopping VMs keeps your files; deleting the workspace does not.</p>
+          ? "Permanently destroy the VPS and local disk, end compute billing, and lose its only copy of workspace data."
+          : "Permanently delete this workspace and its saved data. Stopping VMs keeps your files; deleting the workspace does not."} Separate confirmation is required.</p>
         {!available && !deleting && <p className="text-sm text-muted-foreground">Stop all VMs and wait until they finish stopping before deleting.</p>}
       </div>
       <WorkspaceDeleteDialog item={item} organizationId={organizationId} available={available} open={open} onOpenChange={setOpen}

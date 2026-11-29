@@ -73,7 +73,7 @@ it("requires typing the environment name, then deletes and refreshes", async () 
   expect(deleteSection()).toHaveTextContent(/Stopping VMs keeps your files; deleting the workspace does not./);
   fireEvent.click(within(deleteSection()).getByRole("button", { name: "Delete workspace" }));
   const dialog = screen.getByRole("dialog", { name: "Delete Coding permanently?" });
-  expect(dialog).toHaveTextContent(/Files that are not pushed to Git are lost for good. This cannot be undone./);
+  expect(dialog).toHaveTextContent(/Data loss warning: any files not backed up or pushed to Git are lost permanently/);
   const confirm = within(dialog).getByRole("button", { name: "Delete permanently" });
   expect(confirm).toBeDisabled();
   fireEvent.change(within(dialog).getByLabelText(/Type Coding to confirm/), { target: { value: "Cod" } });
