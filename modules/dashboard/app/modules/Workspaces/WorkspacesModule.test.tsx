@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
-import type { DevelopmentWorkspace, DevelopmentWorkspaceVm } from "@/models/controlPlane";
+import { ApiError, type DevelopmentWorkspace, type DevelopmentWorkspaceVm } from "@/models/controlPlane";
 import { WorkspacesModule } from "./WorkspacesModule";
 import { getWorkspace, listDevelopmentWorkspaces, workspaceOperation } from "@/api/workspacesApi";
 import { ephemeralSummary, lastActivity, permanentDeletion, primaryState, primaryVm, workspacePhase } from "./workspaceCollection";
@@ -147,7 +147,7 @@ it("keeps an accepted start and costs visible after a failed read; checks status
   loadDetail();
   await act(async () => {});
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Observe accepted start" })));
-  expect(screen.getByRole("alert")).toHaveTextContent(/Status refresh failed.*showing the last reported status/);
+  expect(screen.getByRole("alert")).toHaveTextContent(/Status refresh delayed.*Showing the last reported status/i);
   expect(screen.getByText("primary: provisioning")).toBeInTheDocument();
   expect(screen.getByText("1 EUR storage")).toBeInTheDocument();
   await act(async () => vi.advanceTimersByTimeAsync(3_000));
@@ -193,8 +193,8 @@ it("times out one status read at a time and aborts a pending read when leaving d
   const timedOut = vi.mocked(getWorkspace).mock.calls[1][2];
   await act(async () => vi.advanceTimersByTimeAsync(1_000));
   expect(timedOut?.aborted).toBe(true);
-  expect(screen.getByRole("alert")).toHaveTextContent(/status request timed out/i);
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry status check" })));
+  expect(screen.getByRole("alert")).toHaveTextContent(/taking longer than expected|request timed out/i);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Retry" })));
   const retry = vi.mocked(getWorkspace).mock.calls[2][2];
   expect(retry?.aborted).toBe(false);
   await act(async () => fireEvent.click(screen.getByRole("link", { name: "All workspaces" })));
@@ -271,11 +271,49 @@ it("shows creation time for a new environment and sorts it with recorded activit
     .toEqual({ at: Date.parse("2026-11-15T10:00:00Z"), source: "created" });
 });
 
+it("shows initial loading and a collection timeout as distinct states", async () => {
+  vi.useFakeTimers();
+  vi.mocked(listDevelopmentWorkspaces).mockImplementation((_org, signal) => new Promise((_resolve, reject) => {
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }));
+  load();
+  expect(screen.getByRole("status")).toHaveTextContent("Loading workspaces");
+  await act(async () => vi.advanceTimersByTimeAsync(16_000));
+  expect(screen.getByText("Loading timed out")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByRole("alert")).toHaveTextContent("Transport: request timed out");
+});
+
+it("shows a missing workspace separately from an unavailable workspace", async () => {
+  vi.mocked(getWorkspace).mockRejectedValueOnce(new ApiError(404, {
+    code: "workspace_not_found",
+    message: "Development workspace was not found.",
+    details: [],
+  }));
+  loadDetail();
+  expect(await screen.findByText("Workspace not found")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Back to workspaces" })).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByRole("alert")).toHaveTextContent("API code: workspace_not_found");
+});
+
+it("keeps initial load failure separate from empty", async () => {
+  vi.mocked(listDevelopmentWorkspaces).mockRejectedValueOnce(new Error("Network unavailable"));
+  load();
+  expect(await screen.findByText("Workspaces unavailable")).toBeInTheDocument();
+  expect(screen.queryByText("No workspaces yet")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByRole("alert")).toHaveTextContent("Network unavailable");
+});
+
 it("distinguishes empty organizations, no matches and refresh failure while retaining rows", async () => {
   load();
   await screen.findByRole("link", { name: "Coding" });
   fireEvent.change(screen.getByRole("textbox", { name: "Search workspaces" }), { target: { value: "missing" } });
-  expect(screen.getByText("No matching workspaces.")).toBeInTheDocument();
+  expect(screen.getByText("No matching workspaces")).toBeInTheDocument();
   fireEvent.change(screen.getByRole("textbox", { name: "Search workspaces" }), { target: { value: "" } });
   vi.mocked(listDevelopmentWorkspaces).mockRejectedValueOnce(new Error("Refresh unavailable"));
   fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }));
@@ -283,7 +321,7 @@ it("distinguishes empty organizations, no matches and refresh failure while reta
   expect(screen.getByRole("link", { name: "Coding" })).toBeInTheDocument();
   vi.mocked(listDevelopmentWorkspaces).mockResolvedValueOnce([]);
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-  await screen.findByText("No workspaces yet.");
+  await screen.findByText("No workspaces yet");
 });
 
 it("hides creation for a read-only role", async () => {
