@@ -6,7 +6,7 @@ import { apiRequest } from "@/api/apiClient";
 vi.mock("@/api/apiClient", () => ({ apiRequest: vi.fn() }));
 const auth = vi.hoisted(() => ({
   status: "authenticated",
-  profile: null as { organizations: { id: string }[] } | null,
+  profile: null as { organizations: { id: string; role: string }[] } | null,
   selectedOrganization: { id: "org", role: "owner" },
   selectOrganization: vi.fn(),
 }));
@@ -22,7 +22,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   auth.status = "authenticated";
   auth.selectedOrganization = { id: "org", role: "owner" };
-  auth.profile = null;
+  auth.profile = { organizations: [{ id: "org", role: "owner" }] };
   vi.mocked(apiRequest).mockImplementation(async path =>
     path.endsWith("/repositories") ? [{ id: 1, fullName: "fixture-owner/private", private: true }] : connected);
 });
@@ -86,7 +86,7 @@ it.each([
 );
 
 it("opens the organization that owns the connection after a saved installation change", async () => {
-  auth.profile = { organizations: [{ id: "org" }, { id: "other" }] };
+  auth.profile = { organizations: [{ id: "org", role: "owner" }, { id: "other", role: "admin" }] };
   vi.mocked(apiRequest).mockImplementation(async path => path.endsWith("organizationId=other")
     ? { ...connected, organizationId: "other" } : { organizationId: "org", status: "not_configured" });
   await mount("/settings/github/installed?connectionId=connection&installation_id=900&setup_action=update");
@@ -94,6 +94,54 @@ it("opens the organization that owns the connection after a saved installation c
     .toHaveAttribute("href", "/workspaces?settings=github&organizationId=other");
   await waitFor(() => expect(auth.selectOrganization).toHaveBeenCalledWith("other"));
   expect(apiRequest).not.toHaveBeenCalledWith("/api/github-apps/installation", expect.anything());
+});
+
+it.each([
+  ["callback?connectionId=connection&state=expired&code=oneusecode", true],
+  ["callback?connectionId=connection&state=secret", false],
+  ["installed?connectionId=connection", false],
+])("recovers an onboarding callback for its authorized organization: %s", async (path, posts) => {
+  auth.profile = { organizations: [{ id: "org", role: "owner" }, { id: "other", role: "admin" }] };
+  vi.mocked(apiRequest).mockImplementation(async (url, options) => {
+    if (options?.method === "POST") throw new Error("The callback state is invalid or expired.");
+    if (url.endsWith("organizationId=other")) return { ...connected, organizationId: "other", status: "setup_pending" };
+    return { organizationId: "org", status: "not_configured" };
+  });
+  await mount(`/settings/github/${path}&continuation=onboarding`);
+  expect(await screen.findByRole("link", { name: "Continue onboarding" }))
+    .toHaveAttribute("href", "/onboarding?github=callback&organizationId=other");
+  expect(auth.selectOrganization).toHaveBeenCalledWith("other");
+  expect(vi.mocked(apiRequest).mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(posts ? 1 : 0);
+  expect(apiRequest).not.toHaveBeenCalledWith("/api/github-apps/setup", expect.anything());
+});
+
+it("falls back to settings if no authorized organization owns the callback", async () => {
+  auth.profile = { organizations: [{ id: "org", role: "owner" }, { id: "other", role: "member" }] };
+  vi.mocked(apiRequest).mockImplementation(async (_url, options) => {
+    if (options?.method === "POST") throw new Error("Expired callback.");
+    return { organizationId: "org", status: "not_configured" };
+  });
+  await mount("/settings/github/callback?connectionId=foreign&state=expired&code=x&continuation=onboarding&returnUrl=https://evil.example");
+  expect(await screen.findByRole("link", { name: "Open GitHub settings" }))
+    .toHaveAttribute("href", "/workspaces?settings=github");
+  expect(screen.queryByRole("link", { name: "Continue onboarding" })).not.toBeInTheDocument();
+  expect(apiRequest).not.toHaveBeenCalledWith("/api/github-apps?organizationId=other");
+  expect(apiRequest).not.toHaveBeenCalledWith("/api/github-apps/setup", expect.anything());
+});
+
+it("offers settings recovery when connection lookups fail", async () => {
+  vi.mocked(apiRequest).mockRejectedValue(new Error("Service unavailable"));
+  await mount("/settings/github/callback?connectionId=connection&state=expired&code=x&continuation=onboarding");
+  expect(await screen.findByRole("link", { name: "Open GitHub settings" }))
+    .toHaveAttribute("href", "/workspaces?settings=github");
+  expect(screen.getByText(/Some organization connections could not be checked/)).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Continue onboarding" })).not.toBeInTheDocument();
+});
+
+it("ignores arbitrary return destinations even on a successful callback", async () => {
+  await mount("/settings/github/callback?connectionId=connection&state=secret&code=oneusecode&continuation=onboarding&returnUrl=https://evil.example");
+  expect(await screen.findByRole("link", { name: "Continue onboarding" }))
+    .toHaveAttribute("href", "/onboarding?github=callback&organizationId=org");
 });
 
 it("does not claim repository verification when an installation is suspended", async () => {

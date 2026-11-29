@@ -80,6 +80,16 @@ it("fetches repositories from the tenant connection and clears the previous tena
   await waitFor(() => expect(screen.queryByText("fixture/private (private)")).not.toBeInTheDocument());
 });
 
+it("does not display or mutate the previous organization while a requested selection is unavailable", async () => {
+  vi.mocked(apiRequest).mockResolvedValue({ organizationId: "org", status: "setup_pending", connectionId: "old" });
+  const view = render(<MemoryRouter><GitHubSettingsModule /></MemoryRouter>);
+  expect(await screen.findByRole("button", { name: "Discard pending attempt" })).toBeInTheDocument();
+  view.rerender(<MemoryRouter><GitHubSettingsModule requestedOrganizationId="foreign" /></MemoryRouter>);
+  expect(await screen.findByRole("alert")).toHaveTextContent("not available");
+  expect(screen.queryByRole("button", { name: "Discard pending attempt" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Disconnect" })).not.toBeInTheDocument();
+});
+
 it("discards a cancelled pending attempt explicitly before submitting a fresh manifest", async () => {
   const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
   const submit = vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(() => {});
