@@ -150,6 +150,7 @@ export function CollectionActions({
 type Props = {
   label: string;
   searchSupported?: boolean;
+  showNoMatchesStatus?: boolean;
   query: CollectionQuery;
   onChange: (query: CollectionQuery) => void;
   onRefresh: () => void | Promise<unknown>;
@@ -166,6 +167,7 @@ type Props = {
 export function CollectionToolbar({
   label,
   searchSupported = true,
+  showNoMatchesStatus = true,
   countLabel,
   query,
   onChange,
@@ -366,7 +368,7 @@ export function CollectionToolbar({
         ) : null}
       </div>
       <CollectionActions primary={primary} secondary={secondary} more={more} />
-      {count === 0 && (query.search || active > 0) ? (
+      {showNoMatchesStatus && count === 0 && (query.search || active > 0) ? (
         <p className="w-full text-sm text-muted-foreground" role="status">
           No matching {label}.
         </p>

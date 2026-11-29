@@ -7,6 +7,7 @@ import { useSettings } from "@/modules/Settings/SettingsProvider";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { PageScaffold } from "@/core/components/PageScaffold";
 import { CollectionToolbar } from "@/core/components/CollectionToolbar";
+import { EmptyState } from "@/core/components/EmptyState";
 import { compareRecords, useCollectionQuery } from "@/core/components/collectionQuery";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { getWorkspace, listDevelopmentWorkspaces } from "@/api/workspacesApi";
@@ -24,6 +25,72 @@ const slowPollAfterMs = 45_000;
 const autoRefreshLimitMs = 180_000;
 const statusRequestTimeoutMs = 15_000;
 
+type LoadError = {
+  kind: "timeout" | "missing" | "unavailable";
+  summary: string;
+  status?: number;
+  code?: string;
+  rawMessage?: string;
+  details?: string[];
+};
+
+function createLoadError(reason: unknown, workspaceDetail: boolean): LoadError {
+  if (reason instanceof ApiError) {
+    if (reason.status === 404) return {
+      kind: "missing",
+      summary: "This workspace could not be found.",
+      status: reason.status,
+      code: reason.code,
+      rawMessage: reason.message,
+      details: reason.details.map(detail => `${detail.field}: ${detail.message}`),
+    };
+    if (reason.status === 401) return {
+      kind: "unavailable",
+      summary: "Sign in is required before workspaces can be loaded.",
+      status: reason.status,
+      code: reason.code,
+      rawMessage: reason.message,
+      details: reason.details.map(detail => `${detail.field}: ${detail.message}`),
+    };
+    if (reason.status === 403) return {
+      kind: "unavailable",
+      summary: "You do not have permission to view this workspace collection.",
+      status: reason.status,
+      code: reason.code,
+      rawMessage: reason.message,
+      details: reason.details.map(detail => `${detail.field}: ${detail.message}`),
+    };
+    return {
+      kind: "unavailable",
+      summary: workspaceDetail ? "Workspace status is unavailable." : "Workspaces are unavailable.",
+      status: reason.status,
+      code: reason.code,
+      rawMessage: reason.message,
+      details: reason.details.map(detail => `${detail.field}: ${detail.message}`),
+    };
+  }
+  return {
+    kind: "unavailable",
+    summary: workspaceDetail ? "Workspace status is unavailable." : "Workspaces are unavailable.",
+    rawMessage: reason instanceof Error ? reason.message : "The request could not be completed.",
+  };
+}
+
+function RequestDetails({ error, timeout }: { error: LoadError; timeout?: boolean }) {
+  const technical = [
+    timeout ? "Transport: request timed out" : error.status ? `Transport: HTTP ${error.status}` : "Transport: network or browser request",
+    error.code ? `API code: ${error.code}` : null,
+    error.rawMessage ? `API message: ${error.rawMessage}` : null,
+    ...(error.details ?? []).map(detail => `API detail: ${detail}`),
+  ].filter((value): value is string => Boolean(value));
+  return <details className="max-w-xl text-left">
+    <summary className="cursor-pointer text-sm font-medium">Details</summary>
+    <ul className="mt-2 list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+      {technical.map((value, index) => <li key={index}>{value}</li>)}
+    </ul>
+  </details>;
+}
+
 export function WorkspacesModule() {
   const { selectedOrganization } = useAuth();
   const { workspaceId } = useParams();
@@ -37,7 +104,8 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
   organizationId: string; workspaceId?: string; canManage: boolean;
 }) {
   const [items, setItems] = useState<DevelopmentWorkspace[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<LoadError | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
   const [loading, setLoading] = useState(true);
   const [paused, setPaused] = useState(false);
   const [pollCycle, setPollCycle] = useState(0);
@@ -57,8 +125,10 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
     } else if (request.current) return request.current.done;
     const controller = new AbortController();
     const { signal } = controller;
-    const timeout = workspaceId ? window.setTimeout(() => controller.abort("status timeout"), statusRequestTimeoutMs) : undefined;
+    const timeout = window.setTimeout(() => controller.abort("status timeout"), statusRequestTimeoutMs);
     setLoading(true);
+    setTimedOut(false);
+    setLoadError(null);
     const done = Promise.resolve().then(async () => {
       try {
         if (signal.aborted) return;
@@ -66,17 +136,24 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
           : await listDevelopmentWorkspaces(organizationId, signal);
         if (active.current && request.current?.controller === controller && !signal.aborted) {
           setItems(result);
-          setError(null);
+          setLoadError(null);
+          setTimedOut(false);
         }
       } catch (reason) {
         if (active.current && request.current?.controller === controller && !signal.aborted) {
           if (workspaceId && reason instanceof ApiError && [401, 403, 404].includes(reason.status)) setItems([]);
-          setError(reason instanceof Error ? reason.message : "Couldn't load workspaces.");
+          setLoadError(createLoadError(reason, Boolean(workspaceId)));
         }
       } finally {
         window.clearTimeout(timeout);
         if (active.current && request.current?.controller === controller) {
-          if (signal.reason === "status timeout") setError("The status request timed out.");
+          if (signal.reason === "status timeout") {
+            setTimedOut(true);
+            setLoadError({
+              kind: "timeout",
+              summary: workspaceId ? "Workspace status is taking longer than expected." : "Loading workspaces is taking longer than expected.",
+            });
+          }
           request.current = null;
           setLoading(false);
         }
@@ -140,6 +217,7 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 flex-1 basis-64"><CollectionToolbar label="workspaces" query={query}
           onChange={next => setQuery({ ...next, view: "table" })} onRefresh={() => refresh()} loading={loading}
+          showNoMatchesStatus={false}
           count={filtered.length} filters={[
             { id: "primary", label: "Primary VM state", options: [
               { value: "ready", label: "Running" }, { value: "stopped", label: "Stopped" },
@@ -172,20 +250,64 @@ function OrganizationWorkspaces({ organizationId, workspaceId, canManage }: {
       </div>
       <p className="text-sm text-muted-foreground">{filtered.length} of {items.length} workspaces</p>
     </>}
-    {error && <div role="alert" className="space-y-2 text-sm text-destructive">
-      <p>{workspaceId && item ? `Status refresh failed. Updates are delayed; showing the last reported status. ${error}` : error}</p>
-      <Button variant="outline" onClick={checkStatus} disabled={loading}>{workspaceId && item ? "Retry status check" : "Retry"}</Button>
+    {loadError && <div role="alert" className="space-y-3">
+      {items.length > 0 ? <div className="space-y-2 text-sm">
+        <p className="font-medium">{workspaceId ? "Status refresh delayed." : "Refresh delayed."}</p>
+        <p className="text-muted-foreground">{workspaceId
+          ? "Showing the last reported status."
+          : "Showing previously loaded workspaces."}</p>
+        <Button variant="outline" size="sm" onClick={checkStatus} disabled={loading}>Retry</Button>
+        <RequestDetails error={loadError} timeout={timedOut} />
+      </div> : <EmptyState
+        title={loadError.kind === "timeout" ? "Loading timed out"
+          : loadError.kind === "missing" ? "Workspace not found"
+            : workspaceId ? "Workspace unavailable" : "Workspaces unavailable"}
+        action={<div className="flex flex-col items-center gap-3">
+          {workspaceId && loadError.kind === "missing"
+            ? <Link className="text-sm font-medium text-primary hover:underline" to="/workspaces">Back to workspaces</Link>
+            : <Button variant="outline" onClick={checkStatus} disabled={loading}>Retry</Button>}
+          <RequestDetails error={loadError} timeout={timedOut} />
+        </div>}
+      >
+        {loadError.kind === "missing"
+          ? "It may have been deleted or moved, or you may not have access."
+          : loadError.summary}
+      </EmptyState>}
     </div>}
     {actionError && <p role="alert" className="text-sm text-destructive">{actionError}</p>}
     {workspaceId && startingGenerations && paused && <p role="status" className="text-sm text-muted-foreground">
       Automatic status checks paused. Select Refresh status to check again.
     </p>}
-    {loading && !items.length && <p role="status">Loading {workspaceId ? "workspace" : "workspaces"}…</p>}
-    {!loading && !error && !items.length && <p>{workspaceId ? "Workspace not found." : "No workspaces yet."}
-      {!workspaceId && !canManage ? " Ask an organization administrator to create one." : ""}</p>}
+    {loading && !items.length && !loadError && <p role="status" className="text-sm text-muted-foreground">
+      {workspaceId ? "Loading workspace…" : "Loading workspaces…"}
+    </p>}
+    {loading && items.length > 0 && <p role="status" className="text-sm text-muted-foreground">
+      {workspaceId ? "Refreshing status…" : "Refreshing workspaces…"}
+    </p>}
+    {!loading && !loadError && !items.length && !workspaceId && <EmptyState
+      title="No workspaces yet"
+      action={canManage
+        ? <span className="text-sm">Use Create workspace above to start one.</span>
+        : <span className="text-sm">Ask an organization administrator to create one.</span>}
+    >
+      This organization does not have a workspace.
+    </EmptyState>}
+    {!loading && !loadError && !items.length && workspaceId && <EmptyState
+      title="Workspace not found"
+      action={<Link className="text-sm font-medium text-primary hover:underline" to="/workspaces">Back to workspaces</Link>}
+    >
+      It may have been deleted or moved, or you may not have access.
+    </EmptyState>}
     {workspaceId && item && <WorkspaceDetail item={item} organizationId={organizationId} refresh={refresh} canManage={canManage} />}
     {!workspaceId && items.length > 0 && <>
-      {!filtered.length && <p className="text-sm text-muted-foreground">Adjust search or Filter &amp; sort to find a workspace.</p>}
+      {!filtered.length && <EmptyState
+        title="No matching workspaces"
+        action={<Button variant="outline" size="sm" onClick={() => setQuery({ ...query, search: "", filters: {} })}>
+          Clear search and filters
+        </Button>}
+      >
+        Adjust search or filter settings to find a workspace.
+      </EmptyState>}
       {filtered.length > 0 && <div className="rounded-lg border">
         <Table aria-label="Workspaces">
           <TableHeader><TableRow><TableHead>Workspace</TableHead><TableHead>Primary VM</TableHead>
