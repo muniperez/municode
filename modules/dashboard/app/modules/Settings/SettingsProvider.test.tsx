@@ -18,7 +18,7 @@ function mount(path = "/workspaces") {
   </MemoryRouter></AuthContext.Provider>);
 }
 async function openSettings() {
-  await screen.findByText(/No workspaces yet\./);
+  await screen.findByText("No workspaces yet", { exact: true });
   const opener = screen.getByRole("button", { name: "Settings" });
   opener.focus();
   fireEvent.click(opener);
@@ -36,6 +36,7 @@ beforeEach(() => {
     if (init?.method && init.method !== "GET") throw new Error(`Unexpected mutation: ${input}`);
     if (url.pathname.startsWith("/api/account/flows/settings")) return jsonResponse({ flow: browserFlow("settings"), session: null });
     if (url.pathname === "/api/github-apps") return jsonResponse({ organizationId: "org-1", status: "not_configured" });
+    if (url.pathname === "/api/development-workspaces/maintenance") return jsonResponse({ enabled: false });
     if (["/api/development-workspaces", "/api/providers", "/api/provider-types", "/api/plans", "/api/api-keys", "/api/budgets"].includes(url.pathname)) return jsonResponse([]);
     throw new Error(`Unexpected request: ${input}`);
   });
@@ -45,7 +46,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 it("switches all grouped items without navigating or resetting the underlying view, and restores focus on Escape", async () => {
   mount();
-  await screen.findByText("No workspaces yet.");
+  await screen.findByText("No workspaces yet", { exact: true });
   const search = screen.getByRole("textbox", { name: "Search workspaces" });
   fireEvent.change(search, { target: { value: "keep my search" } });
   const { opener, dialog } = await openSettings();
@@ -79,7 +80,7 @@ it("supports arrow-key item selection and close-button focus restoration", async
 
 it("opens Plans directly from the Workspaces More menu and keeps provider-account navigation inside Settings", async () => {
   mount();
-  await screen.findByText("No workspaces yet.");
+  await screen.findByText("No workspaces yet", { exact: true });
   const more = screen.getByRole("button", { name: "More" });
   more.focus();
   fireEvent.pointerDown(more, { button: 0, ctrlKey: false });

@@ -84,7 +84,8 @@ const clone = value => structuredClone(value);
 function createApi({ role = "owner", workspaces = seed(), selections } = {}) {
   const state = {
     workspaces, creates: new Map(), requests: [], mutations: [], failures: [], once: [], gitRepaired: false,
-    launches: [], selections: selections ?? { available: true, options: [option], currency: "EUR", volumeMonthlyRatePerGb: 0.08 },
+    launches: [], maintenance: false,
+    selections: selections ?? { available: true, options: [option], currency: "EUR", volumeMonthlyRatePerGb: 0.08 },
   };
   const find = id => state.workspaces.find(item => item.id === id);
   const bump = (item, target) => { item.revision += 1; if (target) target.revision += 1; };
@@ -164,6 +165,8 @@ function createApi({ role = "owner", workspaces = seed(), selections } = {}) {
       state.failures.push(`Viewer sent a mutation: ${method} ${path}`);
       return apiError(403, "forbidden", "You do not have permission to perform this action.");
     }
+    if (path === "/api/development-workspaces/maintenance" && method === "GET")
+      return { json: { enabled: state.maintenance } };
     if (path === "/api/development-workspaces/selections" && method === "GET") return { json: clone(state.selections) };
     if (path === "/api/development-workspaces") {
       if (method === "GET") { state.workspaces.forEach(advance); return { json: clone(state.workspaces) }; }
@@ -287,6 +290,35 @@ async function assertNoHorizontalOverflow(page) {
 const workspaceActions = { manager: ["Refresh status", "Stop all VMs", "Delete workspace"], viewer: ["Refresh status"] };
 
 const scenarios = [
+  async function maintenanceVisibilityAndReadFailures() {
+    {
+      const { api, context, page } = await open();
+      api.state.maintenance = true;
+      await page.clock.install();
+      await page.goto(`${origin}/workspaces`);
+      const banner = alertWith(page, "Workspace maintenance is in progress.");
+      await expect(banner).toBeVisible();
+      await expect(page.getByRole("link", { name: "alpha-api", exact: true })).toBeVisible();
+      api.state.maintenance = false;
+      await page.clock.fastForward(15_000);
+      await expect(banner).toHaveCount(0);
+      assert.deepEqual(api.mutations(), []);
+      await context.close();
+    }
+    {
+      const { api, context, page } = await open();
+      api.state.once.push({ method: "GET", path: /\/maintenance$/,
+        respond: () => apiError(503, "service_unavailable", "Synthetic read failure.") });
+      await page.goto(`${origin}/workspaces`);
+      await expect(page.getByRole("status").filter({ hasText: "Maintenance status could not be refreshed." })).toBeVisible();
+      await expect(alertWith(page, "Workspace maintenance is in progress.")).toHaveCount(0);
+      await page.getByRole("button", { name: "Retry maintenance status", exact: true }).click();
+      await expect(page.getByText("Maintenance status could not be refreshed.", { exact: true })).toHaveCount(0);
+      assert.deepEqual(api.mutations(), []);
+      await context.close();
+    }
+  },
+
   async function listFilterDetailsAndDirectLinks() {
     const { api, context, page } = await open();
     await page.goto(`${origin}/workspaces`);

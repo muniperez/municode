@@ -62,8 +62,9 @@ try {
   const failures = [];
   const mutations = [];
   const githubSubmissions = [];
-  async function fixture(role = "owner", viewport = { width: 1280, height: 900 }, github = {}) {
+  async function fixture(role = "owner", viewport = { width: 1280, height: 900 }, github = {}, firstRun = false) {
     const context = await browser.newContext({ viewport });
+    const memberships = firstRun ? [] : organizations.map(organization => ({ ...organization }));
     const connection = organizationId => {
       const status = github[organizationId] ?? "not_configured";
       return { organizationId, status, ...(status === "not_configured" ? {} : {
@@ -89,9 +90,18 @@ try {
       if (request.method() !== "GET") {
         mutations.push({ path: url.pathname, body: request.postDataJSON() });
         const connectionAction = url.pathname.match(/^\/api\/github-apps\/(org-[a-z]+)-connection(?:\/(disconnect))?$/);
-        if (url.pathname === "/api/github-apps/complete" || url.pathname === "/api/github-apps/installation") {
-          github["org-callback"] = url.pathname.endsWith("/complete") ? "app_created" : "connected";
-          body = connection("org-callback");
+        if (url.pathname === "/api/organizations") {
+          assert.equal(memberships.length, 0, "Onboarding must not create an organization twice.");
+          const organization = { id: "org-onboarding", name: request.postDataJSON().name, slug: "new-team", role };
+          memberships.push(organization);
+          body = { ...organization, createdAt: "2026-11-29T00:00:00Z" };
+        } else if (url.pathname === "/api/github-apps/complete" || url.pathname === "/api/github-apps/installation") {
+          const connectionId = request.postDataJSON().connectionId;
+          const organizationId = connectionId === "fixture-connection" ? "org-callback"
+            : memberships.find(organization => `${organization.id}-connection` === connectionId)?.id;
+          assert.ok(organizationId, "A callback must refer to an authorized organization.");
+          github[organizationId] = url.pathname.endsWith("/complete") ? "app_created" : "connected";
+          body = connection(organizationId);
         } else if (url.pathname === "/api/github-apps/setup") {
           const { organizationId } = request.postDataJSON();
           github[organizationId] = "setup_pending";
@@ -116,11 +126,14 @@ try {
           idleExpiresAt: "2099-01-01T00:00:00Z", renewAfter: "2099-01-01T00:00:00Z" };
       } else if (url.pathname === "/api/me") {
         body = { id: "user-fixture", email: "fixture@example.test", displayName: "Fixture User",
-          organizations: organizations.map(organization => ({ ...organization, role })) };
+          organizations: memberships.map(organization => ({ ...organization, role })) };
       } else if (url.pathname.startsWith("/api/account/flows/settings")) {
         body = { flow: settingsFlow, session: null };
       } else if (url.pathname === "/api/github-apps") {
         body = connection(url.searchParams.get("organizationId"));
+      } else if (url.pathname === "/api/development-workspaces/maintenance") {
+        assert.ok(memberships.some(organization => organization.id === url.searchParams.get("organizationId")));
+        body = { enabled: false };
       } else if (/^\/api\/github-apps\/org-[a-z]+-connection\/repositories$/.test(url.pathname)) {
         body = [{ id: 1, fullName: "fixture-owner/test-repo", private: true }];
       } else if (["/api/development-workspaces", "/api/providers", "/api/provider-types", "/api/plans", "/api/api-keys", "/api/budgets"].includes(url.pathname)) {
@@ -138,7 +151,7 @@ try {
   }
   const { context, page } = await fixture();
   await page.goto(`${origin}/workspaces`);
-  await expect(page.getByText("No workspaces yet.", { exact: true })).toBeVisible();
+  await expect(page.getByText("No workspaces yet", { exact: true })).toBeVisible();
   const sidebar = page.locator("aside");
   const settings = sidebar.getByRole("button", { name: "Settings", exact: true });
   assert.equal(await settings.evaluate(button => button.nextElementSibling.textContent.includes("Fixture User")), true);
@@ -285,8 +298,55 @@ try {
     await expect(navigation).toHaveCount(0);
     await context.close();
   }
+  for (const skip of [true, false]) {
+    const start = mutations.length;
+    const { context, page } = await fixture("owner", undefined, {}, true);
+    await page.goto(`${origin}/onboarding`);
+    await page.getByRole("textbox", { name: "Name", exact: true }).fill("New team");
+    await page.getByRole("button", { name: "Create organization", exact: true }).click();
+    await expect(page.getByText("Connect GitHub", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Skip for now", exact: true })).toBeVisible();
+    if (skip) {
+      await page.getByRole("button", { name: "Skip for now", exact: true }).click();
+    } else {
+      await page.getByRole("textbox", { name: "GitHub owner login", exact: true }).fill("fixture-owner");
+      await page.getByRole("combobox", { name: "App owner type", exact: true }).focus();
+      await page.keyboard.press("ArrowDown");
+      await expect(page.getByRole("option", { name: "Organization", exact: true })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await page.getByRole("button", { name: "Set up GitHub", exact: true }).click();
+      await expect(page).toHaveTitle("Fixture GitHub");
+      assert.equal(mutations.at(-1).body.onboarding, true);
+      for (const callback of ["callback", "installed"]) {
+        const query = callback === "callback" ? "code=synthetic-code" : "installation_id=123";
+        await page.goto(`${origin}/settings/github/${callback}?connectionId=org-onboarding-connection&state=synthetic-state&continuation=onboarding&${query}`);
+        const continuation = page.getByRole("link", { name: "Continue onboarding", exact: true });
+        await expect(continuation).toHaveAttribute("href", "/onboarding?github=callback&organizationId=org-onboarding");
+        await continuation.click();
+        await expect(page.getByText("Connect GitHub", { exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Set up GitHub", exact: true })).toHaveCount(0);
+        if (callback === "callback")
+          await expect(page.getByRole("button", { name: "Install App / select repositories", exact: true })).toBeVisible();
+      }
+      await expect(page.getByText("GitHub connected", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Continue to workspaces", exact: true }).click();
+    }
+    await expect(page).toHaveURL(`${origin}/workspaces`);
+    const writes = mutations.slice(start);
+    assert.equal(writes.filter(mutation => mutation.path === "/api/organizations").length, 1);
+    assert.equal(writes.filter(mutation => mutation.path === "/api/github-apps/setup").length, skip ? 0 : 1);
+    await context.close();
+  }
+  {
+    const start = mutations.length;
+    const { context, page } = await fixture();
+    await page.goto(`${origin}/onboarding`);
+    await expect(page).toHaveURL(`${origin}/workspaces`);
+    assert.equal(mutations.length, start, "Existing users must not repeat onboarding mutations.");
+    await context.close();
+  }
   assert.deepEqual(failures, []);
-  console.log("Settings browser acceptance passed: desktop/narrow entry points, keyboard/focus, preserved view, GitHub callbacks in the dashboard layout, pending-attempt retry and permissions; only fixture APIs contacted.");
+  console.log("Settings browser acceptance passed: desktop/narrow entry points, keyboard/focus, preserved view, GitHub callbacks, pending-attempt retry, permissions, first-run skip, onboarding connection and existing-user routing; only fixture APIs contacted.");
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

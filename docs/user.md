@@ -39,6 +39,8 @@ When an operator enables workspace maintenance during a deploy, the dashboard
 shows an accessible maintenance banner on workspace pages. Workspace changes
 are paused while the banner is active, but workspace reads and existing T3 or
 preview connections continue. The banner clears when maintenance is disabled.
+If the maintenance check fails, **Retry maintenance status** checks again without
+treating a connection error as confirmation that maintenance is active.
 
 ## CLI
 
