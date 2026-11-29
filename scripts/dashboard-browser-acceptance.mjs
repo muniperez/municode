@@ -459,6 +459,7 @@ const scenarios = [
     await vms.getByRole("button", { name: /^municode\/task-2, .*Git save blocked$/ }).click();
     const blocked = vmCard(page, "vm-task-2");
     const recovery = blocked.getByRole("region", { name: "Git save recovery for VM vm-task-2" });
+    await recovery.getByText("Technical Details").click();
     await expect(recovery).toContainText("The remote rejected the work branch push.");
     await recovery.getByRole("button", { name: "Retry stop" }).click();
     await expect(alertWith(blocked, "still rejects")).toBeVisible();
