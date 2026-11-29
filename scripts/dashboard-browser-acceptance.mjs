@@ -455,12 +455,12 @@ const scenarios = [
     const vms = page.getByRole("region", { name: "Virtual machines" });
     await expect(vms.getByRole("button", { name: /^Work branch pending, https:\/\/github\.com\/example\/alpha\.git, / })).toBeVisible();
 
-    // Git save blocked: retry is rejected, discard confirmation can be cancelled, then repair and retry succeeds.
+    // Git save blocked: inspect details, confirm discard is unavailable, then repair and retry succeeds.
     await vms.getByRole("button", { name: /^municode\/task-2, .*Git save blocked$/ }).click();
     const blocked = vmCard(page, "vm-task-2");
     const recovery = blocked.getByRole("region", { name: "Git save recovery for VM vm-task-2" });
     await blocked.getByRole("button", { name: /More actions/ }).click();
-    await blocked.getByRole("menuitem", { name: "VM details…" }).click();
+    await page.getByRole("menuitem", { name: "VM details…" }).click();
     const vmDetails = page.getByRole("dialog", { name: /VM details for/ });
     await vmDetails.getByText("Technical Details").click();
     await expect(vmDetails).toContainText("The remote rejected the work branch push.");
@@ -468,13 +468,9 @@ const scenarios = [
     await expect(vmDetails).toHaveCount(0);
     await recovery.getByRole("button", { name: "Retry stop" }).click();
     await expect(alertWith(blocked, "still rejects")).toBeVisible();
-    await recovery.getByRole("button", { name: "Discard local data…" }).click();
-    const discard = page.getByRole("dialog", { name: "Discard VM vm-task-2 generation 3" });
-    await discard.getByRole("textbox").fill("discard vm-task-2 2");
-    await discard.getByRole("checkbox").check();
-    await expect(discard.getByRole("button", { name: "Confirm irreversible discard" })).toBeDisabled();
-    await discard.getByRole("button", { name: "Cancel discard" }).click();
-    await expect(discard).toHaveCount(0);
+    await blocked.getByRole("button", { name: /More actions/ }).click();
+    await expect(page.getByRole("menuitem", { name: "Discard local data…" })).toHaveCount(0);
+    await page.keyboard.press("Escape");
     api.state.gitRepaired = true;
     await recovery.getByRole("button", { name: "Retry stop" }).click();
     await expect(vms.getByRole("button", { name: /^municode\/task-2, .*Stopped$/ })).toBeVisible();
