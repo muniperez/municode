@@ -354,10 +354,12 @@ const scenarios = [
     await trigger.click();
     await dialog.getByRole("textbox", { name: "Name" }).fill("delta-web");
     await expect(dialog.getByText("EU standard · eu-central")).toBeVisible();
-    await expect(dialog.getByRole("region", { name: "Summary" })).toContainText("even while stopped");
-    await expect(dialog.getByRole("group", { name: "Projected monthly cost" })).toBeHidden();
-    await dialog.getByRole("button", { name: "Details" }).click();
-    await expect(dialog.getByRole("group", { name: "Projected monthly cost" })).toContainText("no separate storage charge");
+    await expect(dialog.getByRole("region", { name: "Summary" })).toContainText("Local VM disk included in the compute price.");
+    const estimate = dialog.getByRole("group", { name: "Projected monthly cost" });
+    await expect(estimate).toContainText("Estimated monthly total:");
+    await expect(estimate).toContainText("if the VM is allocated for a full month");
+    await estimate.getByRole("button", { name: "Cost details" }).click();
+    await expect(estimate).toContainText("no separate storage charge");
     // The first response is lost after the server created the workspace; the retry must reuse the same key.
     api.state.once.push({ method: "POST", path: /^\/api\/development-workspaces$/, respond: (_, created) => {
       created();
@@ -414,8 +416,11 @@ const scenarios = [
     await page.getByRole("link", { name: "delta-web" }).click();
     await expect(vmCard(page, "vm-delta-web").getByRole("button", { name: "Start VM", exact: true })).toBeEnabled();
     await page.getByRole("tab", { name: "Storage & costs" }).click();
-    await expect(page.getByText("0.00 EUR", { exact: true })).toBeVisible();
-    await expect(page.getByRole("cell", { name: "Allocated · billed even while stopped" })).toBeVisible();
+    const costTab = page.getByRole("tabpanel", { name: "Storage & costs" });
+    await expect(costTab.getByRole("region", { name: "Projected cost" })).toContainText("Estimated monthly total:");
+    await expect(costTab).toContainText("Stop keeps the same VPS and disk, so compute remains billed.");
+    await costTab.getByRole("button", { name: "VM cost details" }).click();
+    await expect(costTab.getByRole("cell", { name: "Allocated · billed even while stopped" })).toBeVisible();
     assert.equal(api.mutations().length, stopped);
     assert.deepEqual(api.mutations().slice(2), [
       "POST /api/development-workspaces/ws-delta-web/vms/vm-delta-web/launch#1",
