@@ -359,8 +359,9 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
         var scanned = await owner.GetAsync($"{prefix}/filesystem-jobs/{job.Id}?organizationId=org");
         var raw = await scanned.Content.ReadAsStringAsync();
         Assert.True(scanned.Headers.CacheControl?.NoStore);
-        Assert.DoesNotContain("731002", raw);
-        Assert.DoesNotContain("64769", raw);
+        Assert.DoesNotContain("\"dev\":", raw);
+        Assert.DoesNotContain("\"ino\":", raw);
+        Assert.DoesNotContain("\"uid\":", raw);
         var entries = JsonSerializer.Deserialize<DevelopmentWorkspaceFilesystemJobResponse>(raw,
             new JsonSerializerOptions(JsonSerializerDefaults.Web))!.DiskUsage!.Entries;
         var entry = entries[0];
