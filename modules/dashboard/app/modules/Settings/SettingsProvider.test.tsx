@@ -18,7 +18,7 @@ function mount(path = "/workspaces") {
   </MemoryRouter></AuthContext.Provider>);
 }
 async function openSettings() {
-  await screen.findByText(/No workspaces yet\./);
+  await screen.findByRole("textbox", { name: "Search workspaces" });
   const opener = screen.getByRole("button", { name: "Settings" });
   opener.focus();
   fireEvent.click(opener);
@@ -45,7 +45,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 it("switches all grouped items without navigating or resetting the underlying view, and restores focus on Escape", async () => {
   mount();
-  await screen.findByText("No workspaces yet.");
+  await screen.findByRole("textbox", { name: "Search workspaces" });
   const search = screen.getByRole("textbox", { name: "Search workspaces" });
   fireEvent.change(search, { target: { value: "keep my search" } });
   const { opener, dialog } = await openSettings();
@@ -79,7 +79,7 @@ it("supports arrow-key item selection and close-button focus restoration", async
 
 it("opens Plans directly from the Workspaces More menu and keeps provider-account navigation inside Settings", async () => {
   mount();
-  await screen.findByText("No workspaces yet.");
+  await screen.findByRole("textbox", { name: "Search workspaces" });
   const more = screen.getByRole("button", { name: "More" });
   more.focus();
   fireEvent.pointerDown(more, { button: 0, ctrlKey: false });
