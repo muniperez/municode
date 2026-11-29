@@ -263,6 +263,17 @@ public sealed class GitHubAppTests : IAsyncLifetime
         Assert.Empty(factory.Secrets.Values);
     }
 
+    [Fact]
+    public async Task OnboardingSetupUsesFixedCallbackContinuation()
+    {
+        var request = new GitHubAppSetupRequest(Org, "fixture-owner", "User", true);
+        var setup = await Success<Setup>(await owner.PostAsJsonAsync("/api/github-apps/setup", request));
+        var manifest = setup.Manifest;
+        Assert.StartsWith("https://console.example.test/settings/github/callback?connectionId=", manifest.GetProperty("redirect_url").GetString());
+        Assert.EndsWith("&continuation=onboarding", manifest.GetProperty("redirect_url").GetString());
+        Assert.EndsWith("&continuation=onboarding", manifest.GetProperty("setup_url").GetString());
+    }
+
     private static GitHubAppSetupRequest Request() => new(Org, "fixture-owner", "User");
     private async Task<GitHubAppStatus> Status() => (await owner.GetFromJsonAsync<GitHubAppStatus>("/api/github-apps?organizationId=" + Org))!;
     private Task<Setup> Begin() => BeginCore();

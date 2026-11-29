@@ -55,8 +55,15 @@ it("keeps App creation distinct from an installed connection", async () => {
   expect(apiRequest).toHaveBeenCalledWith("/api/github-apps/complete", {
     method: "POST", body: { connectionId: "connection", state: "secret", code: "oneusecode" },
   });
+
   expect(screen.queryByText("GitHub connected")).not.toBeInTheDocument();
   expect(screen.queryByText(/Installation verified with GitHub/)).not.toBeInTheDocument();
+});
+
+it("returns an onboarding callback to the verified organization and onboarding step", async () => {
+  await mount("/settings/github/callback?connectionId=connection&state=secret&code=oneusecode&continuation=onboarding");
+  expect(await screen.findByRole("link", { name: "Continue onboarding" }))
+    .toHaveAttribute("href", "/onboarding?github=callback&organizationId=org");
 });
 
 it.each([

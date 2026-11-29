@@ -4,10 +4,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Loader2 } from "lucide-react";
 import { FormEvent, useState } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { createOrganization } from "../../api/organizationsApi";
 import { AuthenticatedArea } from "../../core/auth/AuthenticatedArea";
 import { useAuth } from "../../core/auth/AuthProvider";
+import { GitHubSettingsModule } from "../Settings/GitHubSettingsModule";
 
 export function OnboardingModule() {
   return (
@@ -20,15 +21,20 @@ export function OnboardingModule() {
 function OnboardingForm() {
   const { profile, refreshProfile } = useAuth();
   const [name, setName] = useState("");
-  const [slug, setSlug] = useState("");
-  const [isSlugEdited, setIsSlugEdited] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diagnostic, setDiagnostic] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [needsProfileRefresh, setNeedsProfileRefresh] = useState(false);
+  const [createdOrganizationId, setCreatedOrganizationId] = useState<string | null>(null);
   const navigate = useNavigate();
+  const location = useLocation();
+  const parameters = new URLSearchParams(location.search);
+  const onboardingCallback = parameters.get("github") === "callback";
+  const callbackOrganizationId = parameters.get("organizationId");
+  const githubOrganizationId = createdOrganizationId ?? callbackOrganizationId;
+  const [githubStep, setGithubStep] = useState(Boolean(onboardingCallback));
 
-  if (profile && profile.organizations.length > 0) {
+  if (profile && profile.organizations.length > 0 && !githubStep) {
     return <Navigate replace to="/workspaces" />;
   }
 
@@ -39,10 +45,11 @@ function OnboardingForm() {
     setIsSubmitting(true);
     let organizationCreated = false;
     try {
-      await createOrganization({ name, slug: slug || slugify(name) });
+      const organization = await createOrganization({ name });
       organizationCreated = true;
+      setCreatedOrganizationId(organization.id);
       await refreshProfile();
-      navigate("/workspaces", { replace: true });
+      setGithubStep(true);
     } catch (submitError) {
       setError(organizationCreated
         ? "Organization was created, but account details could not be refreshed."
@@ -69,26 +76,31 @@ function OnboardingForm() {
     }
   }
 
-  function updateName(nextName: string) {
-    setName(nextName);
-    if (!isSlugEdited) {
-      setSlug(slugify(nextName));
-    }
-  }
-
-  function updateSlug(nextSlug: string) {
-    setIsSlugEdited(true);
-    setSlug(slugify(nextSlug));
-  }
-
   return (
     <main className="flex min-h-screen items-center justify-center bg-background px-4">
-      <Card className="w-full max-w-lg">
-        <CardHeader>
-          <CardTitle>Create organization</CardTitle>
-          <CardDescription>Your organization owns workspaces, provider plans, and API keys.</CardDescription>
-        </CardHeader>
-        <CardContent>
+      {githubStep && githubOrganizationId ? (
+        <Card className="w-full max-w-2xl">
+          <CardHeader>
+            <CardTitle>Connect GitHub</CardTitle>
+            <CardDescription>Optional: connect selected repositories for this organization.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <GitHubSettingsModule
+              embedded
+              onboarding
+              requestedOrganizationId={githubOrganizationId}
+              onSkip={() => navigate("/workspaces", { replace: true })}
+              onContinue={() => navigate("/workspaces", { replace: true })}
+            />
+          </CardContent>
+        </Card>
+      ) : (
+        <Card className="w-full max-w-lg">
+          <CardHeader>
+            <CardTitle>Create organization</CardTitle>
+            <CardDescription>Your organization owns workspaces, provider plans, and API keys.</CardDescription>
+          </CardHeader>
+          <CardContent>
           {error ? <p className="mb-4 text-sm text-destructive" role="alert">{error}</p> : null}
           {diagnostic ? (
             <details className="mb-4 text-sm">
@@ -104,32 +116,16 @@ function OnboardingForm() {
           ) : <form className="space-y-4" onSubmit={submit}>
             <div className="space-y-2">
               <Label htmlFor="organization-name">Name</Label>
-              <Input id="organization-name" onChange={(event) => updateName(event.target.value)} required value={name} />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="organization-slug">Slug</Label>
-              <Input
-                id="organization-slug"
-                onChange={(event) => updateSlug(event.target.value)}
-                required
-                value={slug}
-              />
+              <Input id="organization-name" onChange={(event) => setName(event.target.value)} required value={name} />
             </div>
             <Button className="w-full" disabled={isSubmitting} type="submit">
               {isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
               {error ? "Try again" : "Create organization"}
             </Button>
           </form>}
-        </CardContent>
-      </Card>
+          </CardContent>
+        </Card>
+      )}
     </main>
   );
-}
-
-function slugify(value: string) {
-  return value
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
 }

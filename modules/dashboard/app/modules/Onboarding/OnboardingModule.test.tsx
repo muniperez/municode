@@ -21,10 +21,22 @@ function mount(refreshProfile = vi.fn().mockResolvedValue(undefined)) {
 
 async function fillForm() {
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "New team" } });
-  fireEvent.change(screen.getByLabelText("Slug"), { target: { value: "new-team" } });
 }
 
 describe("organization onboarding", () => {
+  it("creates only the organization first and advances to optional GitHub setup", async () => {
+    vi.mocked(createOrganization).mockResolvedValue({
+      id: "org-2", name: "New team", slug: "new-team", createdAt: "2026-11-29T00:00:00Z"
+    });
+    mount();
+    await fillForm();
+    fireEvent.click(screen.getByRole("button", { name: "Create organization" }));
+
+    expect(await screen.findByText("Connect GitHub")).toBeInTheDocument();
+    expect(createOrganization).toHaveBeenCalledWith({ name: "New team" });
+    expect(screen.getByRole("button", { name: "Skip for now" })).toBeInTheDocument();
+  });
+
   it("keeps upstream diagnostics behind details and retries only after an explicit action", async () => {
     vi.mocked(createOrganization).mockRejectedValue(new Error("synthetic private upstream diagnostic"));
     mount();
