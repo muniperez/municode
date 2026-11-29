@@ -37,6 +37,9 @@ public static class WorkspaceMaintenanceMode
             op.Status != "completed" && op.Status != "failed" && op.Status != "cancelled" && op.Status != "superseded")))
             .SingleAsync(ct);
 
+    public static Task<bool> GetEnabledAsync(WorkspaceDbContext db, CancellationToken ct = default) =>
+        Flag(db).Select(x => x.Enabled).SingleAsync(ct);
+
     internal static async Task RequireAdmissionAsync(WorkspaceDbContext db, CancellationToken ct)
     {
         if (await Flag(db).Select(x => x.Enabled).SingleAsync(ct))

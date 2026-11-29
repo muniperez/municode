@@ -35,6 +35,11 @@ follow a short first-run wizard: create the organization, then optionally connec
 a GitHub App. Skipping leaves GitHub setup available later in **Settings →
 GitHub**.
 
+When an operator enables workspace maintenance during a deploy, the dashboard
+shows an accessible maintenance banner on workspace pages. Workspace changes
+are paused while the banner is active, but workspace reads and existing T3 or
+preview connections continue. The banner clears when maintenance is disabled.
+
 ## CLI
 
 The release archive stores executables below `cli/<runtime>/municode`

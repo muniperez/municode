@@ -11,6 +11,7 @@ type RequestOptions = {
 
 let csrfToken: string | null = null;
 const authListeners = new Set<(status: 401 | 503) => void>();
+const maintenanceListeners = new Set<() => void>();
 
 export function setCsrfToken(token: string | null) {
   csrfToken = token;
@@ -19,6 +20,11 @@ export function setCsrfToken(token: string | null) {
 export function subscribeAuthFailures(listener: (status: 401 | 503) => void) {
   authListeners.add(listener);
   return () => { authListeners.delete(listener); };
+}
+
+export function subscribeMaintenanceFailures(listener: () => void) {
+  maintenanceListeners.add(listener);
+  return () => { maintenanceListeners.delete(listener); };
 }
 
 export function apiUrl(path: string) {
@@ -83,6 +89,9 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
 function requestError(status: number, payload: unknown, options: RequestOptions) {
   const error = normalizeError(status, payload);
+  if (status === 503 && error.code === "workspace_maintenance") {
+    maintenanceListeners.forEach(listener => listener());
+  }
   if (options.notifyAuth !== false && (status === 401 || status === 503 && error.code === "auth_unavailable")) {
     if (status === 401) setCsrfToken(null);
     authListeners.forEach(listener => listener(status));

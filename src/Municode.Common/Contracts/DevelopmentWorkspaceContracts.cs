@@ -2,6 +2,8 @@ using System.Text.Json.Serialization;
 
 namespace Municode.Common.Contracts;
 
+public sealed record WorkspaceMaintenanceReadResponse(bool Enabled);
+
 public sealed record WorkspaceSelectionOption(
     string ImageId, string ImageName, string Profile, string PlanId, string PlanName,
     string ProviderAccountName, string Region, string Sku, int CpuCount, int MemoryGiB,

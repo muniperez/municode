@@ -1,8 +1,26 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { setCsrfToken } from "./apiClient";
-import { deleteWorkspace, getWorkspaceLaunchUrl, launchEphemeralVm, mutateWorkspaceVm, workspaceTask } from "./workspacesApi";
+import { setCsrfToken, subscribeMaintenanceFailures } from "./apiClient";
+import { deleteWorkspace, getWorkspaceLaunchUrl, getWorkspaceMaintenance, launchEphemeralVm, mutateWorkspaceVm, workspaceTask } from "./workspacesApi";
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("notifies maintenance only for the workspace_maintenance 503 code", async () => {
+  setCsrfToken("synthetic-csrf");
+  const maintenanceListener = vi.fn();
+  const unsubscribe = subscribeMaintenanceFailures(maintenanceListener);
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: "provider_unavailable", message: "Unavailable.", details: [] } }),
+      { status: 503, headers: { "Content-Type": "application/json" } }))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: "workspace_maintenance", message: "Paused.", details: [] } }),
+      { status: 503, headers: { "Content-Type": "application/json" } }));
+  vi.stubGlobal("fetch", fetcher);
+
+  await expect(getWorkspaceMaintenance("org")).rejects.toMatchObject({ code: "provider_unavailable" });
+  expect(maintenanceListener).not.toHaveBeenCalled();
+  await expect(getWorkspaceMaintenance("org")).rejects.toMatchObject({ code: "workspace_maintenance" });
+  expect(maintenanceListener).toHaveBeenCalledOnce();
+  unsubscribe();
+});
 
 it.each([[202, "deleting"], [200, "deleted"]])("parses HTTP %s permanent deletion response (%s)", async (status, phase) => {
   setCsrfToken("synthetic-csrf");

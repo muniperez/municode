@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Municode.Api.Auth;
 using Municode.Common.Contracts;
+using Municode.Common.Data;
 using Municode.Common.Models;
 using Municode.Common.Services;
 
@@ -12,6 +13,16 @@ namespace Municode.Api.Controllers;
 public sealed class DevelopmentWorkspacesController(
     ControlPlaneAuthorization authorization, DevelopmentWorkspaceService workspaces) : ControllerBase
 {
+    [HttpGet("maintenance")]
+    public async Task<IResult> Maintenance([FromQuery] string organizationId,
+        [FromServices] WorkspaceDbContext db, CancellationToken ct)
+    {
+        if (!await CanAsync(organizationId, OrganizationAction.ReadWorkspaces, ct)) return EndpointResults.Forbidden();
+        Response.Headers.CacheControl = "no-store";
+        return Results.Ok(new WorkspaceMaintenanceReadResponse(
+            await WorkspaceMaintenanceMode.GetEnabledAsync(db, ct)));
+    }
+
     [HttpGet]
     public async Task<IResult> List([FromQuery] string organizationId, CancellationToken ct)
     {
