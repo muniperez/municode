@@ -49,6 +49,10 @@ describe("account browser forms", () => {
     expect(fetcher.mock.calls.filter(call => call[1].method === "POST")).toHaveLength(1);
     expect(screen.getByLabelText("Password")).toHaveValue("");
     expect(document.body.textContent).not.toContain("synthetic-password");
+    const diagnostics = screen.getByText("Technical details").closest("details");
+    expect(diagnostics).not.toHaveAttribute("open");
+    expect(diagnostics).not.toBeVisible();
+    expect(diagnostics).not.toHaveTextContent("synthetic-password");
   });
 
   it("requests a fresh sign-in form when the initial flow has expired", async () => {
@@ -57,6 +61,7 @@ describe("account browser forms", () => {
     vi.stubGlobal("fetch", fetcher);
     mount("login", false, false, "/cli/login?session=request-1");
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveTextContent("The sign-in form expired.");
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(fetcher.mock.calls[1][0]).toContain("/browser?returnTo=%2Fcli%2Flogin%3Fsession%3Drequest-1");
     expect(screen.queryByRole("button", { name: "Restart form" })).not.toBeInTheDocument();
@@ -84,6 +89,7 @@ describe("account browser forms", () => {
       expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
       expect(screen.getByLabelText("Password")).toHaveValue("");
     });
+    expect(screen.getByRole("status")).toHaveTextContent("The sign-in form expired.");
     expect(fetcher.mock.calls.filter(call => call[1].method === "POST")).toHaveLength(expiry === "on submission" ? 1 : 0);
     expect(auth.refreshSession).not.toHaveBeenCalled();
 
@@ -102,7 +108,7 @@ describe("account browser forms", () => {
       .mockResolvedValueOnce(jsonResponse({ flow: browserFlow(), session: null }));
     vi.stubGlobal("fetch", fetcher);
     mount();
-    expect(await screen.findByRole("alert")).toHaveTextContent("Restart");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Start again");
     expect(fetcher).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole("button", { name: "Restart form" }));
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeEnabled();
@@ -215,8 +221,8 @@ describe("account browser forms", () => {
   });
 
   it.each([
-    [410, "auth_flow_expired", "This form expired. Restart to try again."],
-    [503, "auth_unavailable", "Account service is unavailable. Retry when it is available."]
+    [410, "auth_flow_expired", "This form expired. Start again."],
+    [503, "auth_unavailable", "Account service is unavailable. Try again when it is available."]
   ])("shows an actionable settings error for %s without replaying the password", async (status, code, message) => {
     const flow = browserFlow("settings");
     flow.ui.nodes = flow.ui.nodes.filter(node => node.name !== "identifier");

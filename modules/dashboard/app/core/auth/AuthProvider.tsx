@@ -96,7 +96,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
         signedOut();
       } else {
         setStatus("unavailable");
-        setProfileError("Unable to load your account. Retry when the service is available.");
+        setProfileError("Account service is unavailable. Try again when it is available.");
       }
     }
   }, [signedOut]);
@@ -111,7 +111,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
         setProfileError(null);
       } else {
         setStatus("unavailable");
-        setProfileError("Account service is temporarily unavailable.");
+        setProfileError("Account service is unavailable. Try again when it is available.");
       }
     });
     void refreshSession();
@@ -136,7 +136,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
         signedOut(true);
       } else {
         setStatus("unavailable");
-        setProfileError("Sign out could not be confirmed. Retry account access.");
+        setProfileError("Sign out could not be confirmed. Try again.");
       }
     }
   }, [signedOut]);
