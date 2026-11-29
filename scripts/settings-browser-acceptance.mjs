@@ -123,7 +123,7 @@ try {
         body = connection(url.searchParams.get("organizationId"));
       } else if (/^\/api\/github-apps\/org-[a-z]+-connection\/repositories$/.test(url.pathname)) {
         body = [{ id: 1, fullName: "fixture-owner/test-repo", private: true }];
-      } else if (["/api/development-workspaces", "/api/providers", "/api/provider-types", "/api/plans", "/api/api-keys"].includes(url.pathname)) {
+      } else if (["/api/development-workspaces", "/api/providers", "/api/provider-types", "/api/plans", "/api/api-keys", "/api/budgets"].includes(url.pathname)) {
         body = [];
       } else {
         failures.push(`Unexpected API request: ${url.pathname}`);
@@ -225,8 +225,15 @@ try {
     await page.goto(`${origin}/workspaces?settings=github`);
     const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
     await expect(dialog.getByRole("status")).toContainText("setup_pending");
-    await expect(dialog.getByText(/We didn’t find an App Manifest for your request/).first()).toBeVisible();
-    await expect(dialog.getByRole("link", { name: "Check GitHub App settings", exact: true })).toHaveAttribute("href", "https://github.com/settings/apps");
+    await expect(dialog.getByText("Setup is pending. Municode has not verified repository access yet.", { exact: true })).toBeVisible();
+    const details = dialog.getByRole("button", { name: "Details", exact: true });
+    const troubleshooting = dialog.getByText(/If GitHub reports an expired or missing App Manifest/);
+    await expect(details).toHaveAttribute("aria-expanded", "false");
+    await expect(troubleshooting).not.toBeVisible();
+    await details.focus();
+    await page.keyboard.press("Enter");
+    await expect(details).toHaveAttribute("aria-expanded", "true");
+    await expect(troubleshooting).toBeVisible();
     await expect(dialog.getByText("GitHub connected", { exact: true })).toHaveCount(0);
     await dialog.getByRole("button", { name: "Discard pending attempt", exact: true }).click();
     await expect(dialog.getByRole("status")).toContainText("not_configured");
