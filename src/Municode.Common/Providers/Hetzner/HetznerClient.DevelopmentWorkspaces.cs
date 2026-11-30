@@ -237,6 +237,8 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
         if (payload is not null) request.Content = JsonContent.Create(payload);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (response.StatusCode == HttpStatusCode.NotFound && (method == HttpMethod.Get || method == HttpMethod.Delete)) return null;
+        if (method == HttpMethod.Post && path == "servers" && response.StatusCode == HttpStatusCode.Forbidden)
+            throw await HetznerWorkspaceCreateDeniedException.FromResponseAsync(response.Content, ct);
         if (!response.IsSuccessStatusCode)
             throw new ProviderApiException($"Hetzner workspace request failed with HTTP {(int)response.StatusCode}.", response.StatusCode, Provider);
         if (response.StatusCode == HttpStatusCode.NoContent || response.Content.Headers.ContentLength == 0) return null;

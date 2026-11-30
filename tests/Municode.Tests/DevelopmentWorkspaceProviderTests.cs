@@ -48,6 +48,53 @@ public sealed class DevelopmentWorkspaceProviderTests
         Assert.DoesNotContain("provider-secret", error.ToString());
     }
 
+    [Theory]
+    [InlineData("""{"error":{"code":"resource_limit_exceeded","message":"secret-bootstrap","details":{"secret":"provider-secret"}}}""", "resource_limit_exceeded")]
+    [InlineData("""{"error":{"code":"unknown-secret-bootstrap","message":"provider-secret"}}""", "denied")]
+    [InlineData("""{"error":{"code":"resource_limit_exceeded","code":"secret-bootstrap"}}""", "denied")]
+    [InlineData("""{"error":{"code":"resource_limit_exceeded"},"error":{}}""", "denied")]
+    [InlineData("""{"error":{"code":"resource_limit_exceeded","message":""", "denied")]
+    [InlineData("""{"error":[],"message":"secret-bootstrap"}""", "denied")]
+    public async Task HetznerCreateDenialOnlyExposesAllowlistedReason(string body, string expected)
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse(body, HttpStatusCode.Forbidden);
+        var error = await Assert.ThrowsAsync<HetznerWorkspaceCreateDeniedException>(() => Client(handler).CreateWorkspaceServerAsync(
+            new("mc-devvm-test-g1", "standard-test", "ash", "501", "secret-bootstrap", "601", Labels()), default));
+        Assert.Equal(expected, error.Reason);
+        Assert.Equal(HetznerWorkspaceCreateDeniedException.Describe(expected), error.Message);
+        Assert.True(string.IsNullOrEmpty(error.ResponseBody));
+        Assert.DoesNotContain("secret-bootstrap", error.ToString());
+        Assert.DoesNotContain("provider-secret", error.ToString());
+        Assert.Single(handler.RecordedRequests);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task HetznerCreateDenialFallsBackWhenBodyIsOversizedOrUnreadable(bool streamBody, bool failRead)
+    {
+        var handler = new TestHttpMessageHandler();
+        var body = "{\"error\":{\"code\":\"resource_limit_exceeded\",\"message\":\"" + new string('x', 8192) + "\"}}";
+        HttpContent content = streamBody
+            ? new StreamContent(new ErrorBodyStream(System.Text.Encoding.UTF8.GetBytes(body), failRead))
+            : new StringContent(body);
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = content });
+        var error = await Assert.ThrowsAsync<HetznerWorkspaceCreateDeniedException>(() => Client(handler).CreateWorkspaceServerAsync(
+            new("mc-devvm-test-g1", "standard-test", "ash", "501", "synthetic", "601", Labels()), default));
+        Assert.Equal(HetznerWorkspaceCreateDeniedException.Generic, error.Reason);
+        Assert.True(string.IsNullOrEmpty(error.ResponseBody));
+    }
+
+    private sealed class ErrorBodyStream(byte[] body, bool failRead) : MemoryStream(body)
+    {
+        public override bool CanSeek => false;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            failRead ? ValueTask.FromException<int>(new IOException("synthetic-secret"))
+                : base.ReadAsync(buffer, cancellationToken);
+    }
+
     [Fact]
     public async Task AllocationCarriesFirewallAndNoStorageOrPrivateNetwork()
     {

@@ -210,6 +210,15 @@ unattached, then verifies firewall absence. A live VM, pending action, stale
 operation, ambiguous inventory, or ownership mismatch leaves the reservation
 blocked for manual investigation.
 
+For a Hetzner server-create HTTP 403, the blocked operation reports a fixed,
+sanitized reason when the provider supplies a recognized code; otherwise it
+reports a generic denial. A `resource_limit_exceeded` code calls for checking
+project limits, while a generic 403 does not identify its cause. The worker
+pauses the start without releasing its reservation or retrying the create.
+Investigate in the Hetzner Console or with support, then use the explicit
+reconciliation flow above; it still verifies resource absence before releasing
+quota. Provider messages and response details are never displayed.
+
 Runtime projects in this repository can reference `Municode.Common` for
 `WorkspaceDbContext`, workspace services, DTOs, gateway options and
 `IDevelopmentWorkspaceProvider`. Use `WorkspaceOwnership.Manager` in the
