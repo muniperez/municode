@@ -35,3 +35,22 @@ deploy agent verifies the archive, loads it using `docker image load --input`,
 verifies the resulting ID, and tags it with the recorded reference. Compose
 uses the local images without pulling them; other dependencies retain their
 normal pinned registry references.
+
+## Release CI gates
+
+Pull requests, `main`, and `release/1.0` run the API and worker PostgreSQL test
+categories against a fresh disposable PostgreSQL 16 instance. The CI runner
+fails if either test report is missing or contains skipped tests. The image
+workflow builds API, worker, and gateway candidates from the exact checked-out
+SHA and verifies their revision labels, without publishing candidate images.
+Only the existing `municode-v*` tag workflow publishes immutable images.
+
+Run the PostgreSQL gate locally with Docker:
+
+```sh
+scripts/delivery/run-postgres-tests.sh "$(git rev-parse HEAD)"
+```
+
+Run from a clean checkout. Test reports are kept in ignored
+`.local/artifacts/postgres-tests/`; the
+disposable database data and container are removed when the command exits.

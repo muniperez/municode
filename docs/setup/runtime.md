@@ -165,10 +165,13 @@ dotnet publish src/Municode.Worker -c Release -o .local/artifacts/publish/worker
 dotnet publish src/Municode.Gateway -c Release -o .local/artifacts/publish/gateway
 ```
 
-The PostgreSQL matrix is optional. Set `MUNICODE_TEST_POSTGRES_PORT` to the TCP port
-of a **disposable loopback** PostgreSQL instance with trust authentication for the test
-superuser `postgres`. The suite creates, migrates and drops isolated test databases.
-SQLite tests exercise the Municode initial migration and run by default.
+Delivery CI requires the PostgreSQL integration tests on pull requests, `main`, and
+`release/1.0`. Locally, run `scripts/delivery/run-postgres-tests.sh "$(git rev-parse HEAD)"`
+with Docker. It starts a fresh trust-authenticated PostgreSQL 16 container, runs the
+API and worker PostgreSQL test categories, rejects skipped or missing tests, and removes
+the database container and data on exit. Test reports remain under ignored
+`.local/artifacts/postgres-tests/`. SQLite tests continue to run as part of the normal
+synthetic suite.
 
 Run the gateway benchmark in Release mode. It starts synthetic loopback control and guest
 endpoints and prints JSON to stdout.
