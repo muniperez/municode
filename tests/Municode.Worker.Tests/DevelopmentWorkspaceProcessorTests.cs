@@ -1435,10 +1435,13 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     public async Task ForceDeleteDiscoversPartiallyAllocatedFirewallAndRemovesRecordedRetainedVolumeWhenVmIsGone()
     {
         var (workspace, vm, _) = await SeedForceDeleteAsync(externalStorage: true);
+        Assert.Equal(2, workspace.StorageLayout);
         cloud.AllowProvisioning = true;
         workspace.ProviderVolumeId = "volume-retained";
         workspace.VolumeFilesystemUuid = "filesystem-retained";
         workspace.VolumeStatus = "retained";
+        workspace.CheckpointStatus = "Fresh";
+        workspace.LastCheckpointAt = clock.GetUtcNow().AddMinutes(-1);
         cloud.Volume = new("volume-retained", "retained", 20, "nbg1", null, "ext4", "fixture-device", VolumeLabels(workspace));
         vm.ProviderServerId = "provider-vm-missing";
         vm.ProviderIpId = "ip-owned";
@@ -1455,6 +1458,58 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Contains("volume-retained", cloud.DeletedVolumes);
         Assert.Null(cloud.Volume);
         Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        var deletedWorkspace = await CurrentWorkspace(workspace.Id);
+        Assert.Equal("deleted", deletedWorkspace.VolumeStatus);
+        Assert.Null(deletedWorkspace.ProviderVolumeId);
+        Assert.Null(deletedWorkspace.VolumeFilesystemUuid);
+        Assert.Null(deletedWorkspace.LastCheckpointAt);
+        Assert.Null(deletedWorkspace.CheckpointStatus);
+    }
+
+    [Fact]
+    public async Task ForceDeleteSkipsStaleVultrCreateActionWhenRecordedInstanceIsAbsent()
+    {
+        var (workspace, vm, start) = await SeedForceDeleteAsync(externalStorage: false, key: "force-absent-create-action");
+        cloud.AllowProvisioning = true;
+        vm.ProviderServerId = "server-absent";
+        start.ProviderEvidenceJson = JsonSerializer.Serialize(new
+        {
+            actions = new[] { new WorkspaceCloudAction("instance-create", "server-absent", "running") }
+        }, Json);
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 0, ComputeLabels(workspace, vm));
+        await db.SaveChangesAsync();
+
+        await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        var deletion = await CurrentOperation((await CurrentVm(vm.Id)).OperationId!);
+        await ProcessForceDeletionAsync(deletion.Id);
+
+        Assert.Equal(0, cloud.InstanceCreateActionReads);
+        Assert.Empty(cloud.Servers);
+        Assert.Contains("ip-owned", cloud.DeletedIps);
+        Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
+    }
+
+    [Fact]
+    public async Task ForceDeleteSkipsStaleVultrCreateActionForOwnedStoppedInstance()
+    {
+        var (workspace, vm, start) = await SeedForceDeleteAsync(externalStorage: false, key: "force-stopped-create-action");
+        cloud.AllowProvisioning = true;
+        var labels = ComputeLabels(workspace, vm);
+        cloud.Servers["server-owned"] = cloud.Server(labels) with { Status = "off" };
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 0, labels);
+        start.ProviderEvidenceJson = JsonSerializer.Serialize(new
+        {
+            actions = new[] { new WorkspaceCloudAction("instance-create", "server-owned", "running") }
+        }, Json);
+        await db.SaveChangesAsync();
+
+        await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        var deletion = await CurrentOperation((await CurrentVm(vm.Id)).OperationId!);
+        await ProcessForceDeletionAsync(deletion.Id);
+
+        Assert.Equal(0, cloud.InstanceCreateActionReads);
+        Assert.Contains("server-owned", cloud.DeletedServers);
+        Assert.Contains("ip-owned", cloud.DeletedIps);
         Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
     }
 
@@ -2699,6 +2754,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public Dictionary<string, string> ActionStatuses { get; } = [];
         public int DeleteServerAttempts { get; private set; }
         public int DeleteActionReads { get; private set; }
+        public int InstanceCreateActionReads { get; private set; }
         public bool LoseDeleteIpResponse { get; set; }
         public bool RejectVolumeApis { get; set; }
         public int VolumeApiCalls { get; private set; }
@@ -2766,6 +2822,14 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             Task.FromResult<WorkspaceCloudImage?>(new(id, "available", ImageType, "x86", "ubuntu", new Dictionary<string, string>()));
         public Task<WorkspaceCloudAction> GetWorkspaceActionAsync(string resource, string id, CancellationToken ct)
         {
+            if (resource == "instance-create")
+            {
+                InstanceCreateActionReads++;
+                if (!Servers.TryGetValue(id, out var created))
+                    throw new InvalidOperationException("Allocated workspace VM disappeared.");
+                return Task.FromResult(new WorkspaceCloudAction(resource, id,
+                    created.Status == "running" ? "success" : "running"));
+            }
             if (id == "deleted") DeleteActionReads++;
             return Task.FromResult(new WorkspaceCloudAction(resource, id,
                 ActionStatuses.GetValueOrDefault(id) ?? (id == "deleted" && FailDeleteAction ? "error" : "success")));

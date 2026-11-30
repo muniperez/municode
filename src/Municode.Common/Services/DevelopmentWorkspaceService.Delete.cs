@@ -222,6 +222,11 @@ public sealed partial class DevelopmentWorkspaceService
             }
             workspace.VolumeStatus = "deleted"; workspace.ProviderVolumeId = null; workspace.VolumeFilesystemUuid = null;
             workspace.StorageMonthlyRate = 0;
+            if (operation.Step.StartsWith("force-", StringComparison.Ordinal))
+            {
+                workspace.LastCheckpointAt = null;
+                workspace.CheckpointStatus = null;
+            }
             operation.Status = "completed"; operation.Step = "provider-absence-confirmed";
             operation.ErrorCode = null; operation.ErrorMessage = null;
             if (operation.ProviderEvidenceJson is { } evidenceJson && operation.Step == "provider-absence-confirmed")

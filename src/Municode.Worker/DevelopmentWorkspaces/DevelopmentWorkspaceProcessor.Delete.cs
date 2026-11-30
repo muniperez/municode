@@ -257,6 +257,40 @@ public sealed partial class DevelopmentWorkspaceProcessor
         if (evidence.ForcePreviousActions.Count > 0)
         {
             var pending = evidence.ForcePreviousActions[0];
+            if (pending.Resource == "instance-create")
+            {
+                var server = await cloud.GetWorkspaceServerAsync(pending.Id, ct);
+                if (server is null)
+                {
+                    foreach (var target in evidence.ForceTargets.Where(x => x.AllocationOperationId is not null))
+                    {
+                        var labels = ForceComputeLabels(workspace, target);
+                        if ((await cloud.FindWorkspaceServersAsync(labels, ct)).Any(x => x.Id == pending.Id))
+                            throw DeleteBlocked("workspace_force_delete_action_visibility_mismatch",
+                                "Provider instance lookup and exact-ownership inventory disagree. Preserve workspace reservations and retry after provider visibility is consistent.");
+                    }
+                    evidence.ForcePreviousActions.RemoveAt(0);
+                    await SaveAsync(op, evidence, "force-discover", null, ct);
+                    return;
+                }
+
+                var matchingTargets = evidence.ForceTargets.Where(target =>
+                    (target.ServerId is null || target.ServerId == server.Id) &&
+                    target.AllocationOperationId is not null &&
+                    WorkspaceOwnership.Matches(server.Labels, ForceComputeLabels(workspace, target))).ToArray();
+                if (matchingTargets.Length != 1)
+                    throw DeleteBlocked("workspace_force_delete_action_ownership_unverified",
+                        "A prior VM-create action points to a resource that is not uniquely owned by this workspace. Preserve it and contact an operator to reconcile ownership.");
+                var matchingTarget = matchingTargets[0];
+                ValidateForceServer(server, matchingTarget);
+                if (server.Status is "off" or "stopped" or "deleting")
+                {
+                    evidence.ForcePreviousActions.RemoveAt(0);
+                    await SaveAsync(op, evidence, "force-discover", null, ct);
+                    return;
+                }
+            }
+
             var action = await cloud.GetWorkspaceActionAsync(pending.Resource, pending.Id, ct);
             if (action.Status is not ("success" or "error"))
             {
