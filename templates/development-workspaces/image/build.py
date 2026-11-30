@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 import zipfile
 
@@ -280,6 +281,54 @@ def install_source_control_clis(lock, cache):
                 "Wrong source-control CLI version")
 
 
+APT_OPTIONS = ("-o", "DPkg::Lock::Timeout=900", "-o", "Acquire::Retries=8",
+               "-o", "Acquire::http::Timeout=60", "-o", "Acquire::https::Timeout=60")
+APT_ATTEMPTS = 3
+APT_TAIL_LINES = 40
+APT_TAIL_BYTES = 4096
+_REDACTIONS = (
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@"), r"\1[redacted]@"),
+    (re.compile(r"(?i)(authorization|proxy-authorization)\s*[:=]\s*\S.*"), r"\1: [redacted]"),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+"), r"\1 [redacted]"),
+    (re.compile(r"(?i)((?:password|passwd|token|secret|api[_-]?key|access[_-]?key)[^=:\s]*\s*[=:]\s*)\S+"),
+     r"\1[redacted]"),
+)
+
+
+def apt_output_tail(output):
+    """Returns a bounded, credential-redacted tail of apt output for operator diagnostics."""
+    lines = (output or "").splitlines()[-APT_TAIL_LINES:]
+    redacted = []
+    for line in lines:
+        for pattern, replacement in _REDACTIONS:
+            line = pattern.sub(replacement, line)
+        redacted.append(line)
+    tail = "\n".join(redacted).encode("utf-8", "replace")[-APT_TAIL_BYTES:]
+    return tail.decode("utf-8", "ignore")
+
+
+def run_apt(args, env, timeout=1800, attempts=APT_ATTEMPTS, sleep=time.sleep):
+    """Runs apt-get with bounded retries; reports a redacted output tail and fails closed."""
+    argv = ["apt-get", *APT_OPTIONS, *args]
+    for attempt in range(1, attempts + 1):
+        try:
+            subprocess.run(argv, check=True, text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout, env=env)
+            return
+        except (OSError, subprocess.SubprocessError) as error:
+            output = getattr(error, "stdout", None) or getattr(error, "output", None) or ""
+            if isinstance(output, bytes):
+                output = output.decode("utf-8", "replace")
+            code = getattr(error, "returncode", None)
+            step = "update" if "update" in args else "install"
+            reason = "exit " + str(code) if code is not None else type(error).__name__
+            print("apt-get %s attempt %d/%d failed (%s); output tail:\n%s" %
+                  (step, attempt, attempts, reason, apt_output_tail(output)), file=sys.stderr, flush=True)
+            if attempt == attempts or isinstance(error, OSError):
+                raise Blocked("Tool unavailable or failed: apt-get") from error
+            sleep(min(30 * 2 ** (attempt - 1), 120))
+
+
 def install(source_revision, builder, recipe_sha256=None):
     """Builds the image; with a recipe digest, provisions a stock VM from its current Ubuntu archive."""
     stock = recipe_sha256 is not None
@@ -288,7 +337,6 @@ def install(source_revision, builder, recipe_sha256=None):
     lock = json.loads((HERE / "manifest.lock.json").read_text())
     cache = Path.cwd() / ".local/artifacts/runtime/image-build"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    apt = ["apt-get", "-o", "DPkg::Lock::Timeout=900"]
     if not stock:
         # The snapshot only matches the pinned cloud image; a newer stock image keeps its own archive.
         snapshot = lock["os"]["aptSnapshot"]
@@ -304,12 +352,12 @@ def install(source_revision, builder, recipe_sha256=None):
             "deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/" + snapshot +
             "/ noble-security main universe\n")
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-    run([*apt, "-qq", "update"], env=env, timeout=1800)
+    run_apt(["-qq", "update"], env)
     packages = ["python3", "git", "curl", "ca-certificates", "openssh-server", "openssh-client",
                 "age", "util-linux", "e2fsprogs",
                 "libicu74", "libssl3t64", "xz-utils", "build-essential", "pkg-config",
                 "unzip", "zip", "jq", "ripgrep", "sqlite3", *lock["browserLibraries"]]
-    run([*apt, "-y", "-qq", "install", "--no-install-recommends", *packages], env=env, timeout=1800)
+    run_apt(["-y", "-qq", "install", "--no-install-recommends", *packages], env)
     for name in ("node", "dotnet", "t3"):
         artifact = cache / (name + ".tar")
         download(lock[name], artifact)

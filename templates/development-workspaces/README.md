@@ -158,6 +158,13 @@ python3 -B image/build.py generalize \
 # Power off via the builder's management console, then capture a private candidate.
 ```
 
+`install` runs `apt-get update` and `apt-get install` with `Acquire::Retries=8` and
+60-second HTTP(S) timeouts. Each step gets up to three attempts with backoff, which
+tolerates transient snapshot-mirror 5xx errors and timeouts. After each failed attempt,
+the last 40 lines (at most 4 KB) of apt output go to stderr, with URL userinfo and
+token-like values redacted. When all attempts fail, the build fails closed with
+`Tool unavailable or failed: apt-get`.
+
 The destructive guard requires all of: exact acknowledgement, root-owned builder marker,
 Ubuntu 24.04, actual `/etc/cloud/build.info` serial matching the pinned `20251001` **before
 any package mutation**, x86_64 VM, no enrolled runtime, no mounted workspace or provider volume,
