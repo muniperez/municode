@@ -35,7 +35,9 @@ class VultrBuilderBootTests(unittest.TestCase):
         (self.root / "etc/os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
         (self.root / "etc/cloud/build.info").write_text("serial: 20251001\n")
         (self.root / "usr/lib/systemd/system/ssh.service").write_text("[Service]\nExecStart=/bin/true\n")
+        (self.root / "usr/lib/systemd/system/cloud-final.service").write_text("[Service]\nExecStart=/bin/true\n")
         self.alias = self.root / "etc/systemd/system/sshd.service"
+        self.dropin = self.root / "etc/systemd/system/cloud-final.service.d/50-municode-vultr-ssh.conf"
         self.cloud = "vultr"
         self.arch = "x86_64"
         self.ssh_state = "loaded"
@@ -44,6 +46,10 @@ class VultrBuilderBootTests(unittest.TestCase):
         self.bad_fragment = False
         self.reloads = 0
         self.fail_reload_at = None
+        self.ssh_after_cloud_init = True
+        self.final_dependency = True
+        self.start_calls = 0
+        self.fail_start = False
 
     def command(self, *args):
         if args == ("cloud-id",):
@@ -57,10 +63,27 @@ class VultrBuilderBootTests(unittest.TestCase):
             if self.reloads == self.fail_reload_at:
                 raise subprocess.CalledProcessError(1, args)
             return ""
+        if args == ("systemctl", "start", "--no-block", "ssh.service"):
+            self.start_calls += 1
+            if self.fail_start:
+                raise subprocess.CalledProcessError(1, args)
+            return ""
         if args[0:2] == ("systemctl", "show"):
             name, prop = args[-1], args[2]
+            if name == "cloud-final.service":
+                if prop == "--property=LoadState":
+                    return "loaded"
+                if prop == "--property=FragmentPath":
+                    return "/usr/lib/systemd/system/cloud-final.service"
+                if prop == "--property=DropInPaths":
+                    return ("/etc/systemd/system/cloud-final.service.d/50-municode-vultr-ssh.conf"
+                            if self.dropin.exists() else "")
+                if prop in ("--property=Requires", "--property=After"):
+                    return "ssh.service" if self.final_dependency and self.dropin.exists() else ""
             if name == "ssh.service":
                 state = self.ssh_state
+                if prop == "--property=After":
+                    return "cloud-init.service" if self.ssh_after_cloud_init else ""
             else:
                 state = "masked" if self.conflict else (
                     "loaded" if self.other_unit or self.alias.is_symlink() else "not-found")
@@ -80,8 +103,11 @@ class VultrBuilderBootTests(unittest.TestCase):
         (self.root / "lib").symlink_to("usr/lib")
         self.configure()
         self.assertEqual(self.alias.resolve(), (self.root / "usr/lib/systemd/system/ssh.service").resolve())
+        self.assertEqual(self.dropin.read_text(), boot.FINAL_DROPIN)
+        self.assertEqual(self.start_calls, 1)
         self.configure()
         self.assertEqual(self.reloads, 4)
+        self.assertEqual(self.start_calls, 2)
 
     def test_wrong_identity_or_unit_never_creates_alias(self):
         (self.root / "lib").symlink_to("usr/lib")
@@ -91,6 +117,7 @@ class VultrBuilderBootTests(unittest.TestCase):
             ("os", lambda: (self.root / "etc/os-release").write_text('ID=debian\nVERSION_ID="24.04"\n')),
             ("serial", lambda: (self.root / "etc/cloud/build.info").write_text("serial: 20251002\n")),
             ("unit", lambda: setattr(self, "ssh_state", "not-found")),
+            ("early ssh", lambda: setattr(self, "ssh_after_cloud_init", False)),
             ("wrong fragment", lambda: setattr(self, "bad_fragment", True)),
             ("masked", lambda: setattr(self, "conflict", True)),
             ("other unit", lambda: setattr(self, "other_unit", True)),
@@ -101,12 +128,43 @@ class VultrBuilderBootTests(unittest.TestCase):
                 self.cloud, self.arch, self.ssh_state = "vultr", "x86_64", "loaded"
                 self.conflict, self.other_unit, self.bad_fragment = False, False, False
                 self.reloads, self.fail_reload_at = 0, None
+                self.ssh_after_cloud_init = True
                 (self.root / "etc/os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
                 (self.root / "etc/cloud/build.info").write_text("serial: 20251001\n")
                 change()
                 with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
                     self.configure()
                 self.assertFalse(os.path.lexists(self.alias))
+
+    def test_conflicting_final_dropin_is_preserved(self):
+        (self.root / "lib").symlink_to("usr/lib")
+        self.dropin.parent.mkdir()
+        for kind in ("file", "symlink"):
+            with self.subTest(kind=kind):
+                if kind == "file":
+                    self.dropin.write_text("unrelated")
+                else:
+                    self.dropin.symlink_to("/dev/null")
+                with self.assertRaisesRegex(RuntimeError, "Conflicting cloud-final"):
+                    self.configure()
+                self.assertTrue(os.path.lexists(self.dropin))
+                self.assertFalse(os.path.lexists(self.alias))
+                self.assertEqual(self.start_calls, 0)
+                self.dropin.unlink()
+
+    def test_missing_effective_final_dependency_fails_closed(self):
+        (self.root / "lib").symlink_to("usr/lib")
+        self.final_dependency = False
+        with self.assertRaisesRegex(RuntimeError, "must wait"):
+            self.configure()
+        self.assertEqual(self.start_calls, 0)
+
+    def test_failed_ssh_start_blocks_boot(self):
+        (self.root / "lib").symlink_to("usr/lib")
+        self.fail_start = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.configure()
+        self.assertEqual(self.start_calls, 1)
 
     def test_reload_failure_after_creation_blocks_boot(self):
         (self.root / "lib").symlink_to("usr/lib")
@@ -194,6 +252,7 @@ class VultrBuilderBootTests(unittest.TestCase):
             builder.generalize()
         self.assertFalse((self.root / "var/lib/cloud").exists())
         self.assertEqual(self.alias.resolve(), real_path(self.root / "usr/lib/systemd/system/ssh.service").resolve())
+        self.assertEqual(self.dropin.read_text(), boot.FINAL_DROPIN)
         self.assertEqual(self.command("systemctl", "show", "--property=LoadState", "--value",
                                       "sshd.service"), "loaded")
 
