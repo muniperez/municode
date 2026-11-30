@@ -133,6 +133,12 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         tunnels.Port = new Uri(address).Port;
     }
 
+    private void UseStockUbuntuImage()
+    {
+        policy.Images["image"].Source = WorkspaceRecipe.UbuntuSource;
+        policy.Images["image"].ProviderImageId = "123";
+    }
+
     private string t3Version = "0.1.9";
 
     private WorkspaceDbContext Context() => postgresOptions is not null ? new WorkspaceDbContext(postgresOptions) :
@@ -346,7 +352,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             ? new[] { "municode-t3.service", "municode-preview-static.service" }
             : ["municode-t3.service"], stops);
         Assert.Equal(!ephemeral, config.TryGetProperty("volume", out _));
-        Assert.False(config.TryGetProperty("storageLayout", out _));
+        if (ephemeral) Assert.False(config.TryGetProperty("storageLayout", out _));
+        else Assert.Equal(2, config.GetProperty("storageLayout").GetInt32());
         Assert.Equal(0, cloud.Deletes);
         Assert.Equal(0, cloud.Detaches);
     }
@@ -2056,10 +2063,11 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         var stored = await CurrentWorkspace(workspace.Id);
         Assert.Equal(("Failed", response.LastCheckpointAt), (stored.CheckpointStatus, stored.LastCheckpointAt));
 
-        // An unreadable store or a missing report keeps the last known status.
+        // An unavailable volume is visible without moving the last successful checkpoint time.
         runtime.CheckpointStatus = new { state = "Unavailable" };
         await Processor().MonitorVmAsync(await CurrentVm(vm.Id), default);
-        Assert.Equal("Failed", (await CurrentWorkspace(workspace.Id)).CheckpointStatus);
+        stored = await CurrentWorkspace(workspace.Id);
+        Assert.Equal(("Unavailable", response.LastCheckpointAt), (stored.CheckpointStatus, stored.LastCheckpointAt));
 
         // A guest clock slightly ahead is clamped to the worker's time.
         runtime.CheckpointStatus = new { state = "Fresh", completedAt = Seconds(TimeSpan.FromMinutes(-2)) };
@@ -2072,6 +2080,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     public async Task HeartbeatIgnoresCheckpointReportsForCheckoutsOnTheRetainedVolume()
     {
         var (workspace, vm, _) = await Seed("session");
+        workspace.StorageLayout = 1;
         vm.ProviderServerId = "server-owned"; vm.IpAddress = "198.51.100.10";
         await db.SaveChangesAsync();
         runtime.CheckpointStatus = new { state = "Fresh", completedAt = clock.GetUtcNow().ToUnixTimeMilliseconds() / 1000.0 };
@@ -2317,6 +2326,9 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         db.DevelopmentWorkspaceGatewaySessions.Add(new() { Id = "t3-session", OrganizationId = "org", WorkspaceId = workspace.Id,
             VmId = vm.Id, Generation = 1, LaunchDigest = "synthetic-launch-digest", SessionDigest = "synthetic-session-digest",
             LaunchExpiresAt = clock.GetUtcNow().AddMinutes(1), SessionExpiresAt = clock.GetUtcNow().AddMinutes(30) });
+        if (!ephemeral)
+            runtime.Checkpoint = (target, operationId) =>
+                FinalCheckpoint(workspace, target, operationId, target.Generation, workspace.ProviderVolumeId!);
         await db.SaveChangesAsync();
         return (workspace, vm, stop);
     }
@@ -2702,8 +2714,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         bool IDevelopmentWorkspaceProvider.WorkspaceVolumesFormatInGuest => FormatInGuest;
         string IDevelopmentWorkspaceProvider.GetWorkspaceVolumeDeviceId(WorkspaceCloudVolume volume) =>
             FormatInGuest ? "virtio-" + volume.Id : "scsi-0HC_Volume_" + volume.Id;
-        public WorkspaceCloudServer Server(IReadOnlyDictionary<string, string> labels) =>
-            new("server-owned", "owned", "running", "nbg1", "standard-test", "image-qualified",
+        public WorkspaceCloudServer Server(IReadOnlyDictionary<string, string> labels, string imageId = "image-qualified") =>
+            new("server-owned", "owned", "running", "nbg1", "standard-test", imageId,
                 "198.51.100.10", "ip-owned", new Dictionary<string, string>(labels), ["firewall-owned"], true);
         public Task<IReadOnlyList<WorkspaceCloudServer>> FindWorkspaceServersAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {
@@ -2716,7 +2728,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         {
             Creates++;
             if (BeforeCreate is not null) await BeforeCreate();
-            var server = Server(request.Labels); Servers[server.Id] = server;
+            var server = Server(request.Labels, request.ImageId); Servers[server.Id] = server;
             if (LoseCreateResponse) { LoseCreateResponse = false; throw new HttpRequestException("Synthetic response lost AFTER allocation."); }
             return new(server, new("servers", "created", "running"));
         }

@@ -2,7 +2,7 @@
 Description=Checkpoint the VM-disk checkout tree to the retained volume (storage layout 2)
 After=municode-workspace.service municode-workspace-mount.service
 PartOf=municode-t3.service
-ConditionPathExists=/workspace/.workspaces-layout.json
+ConditionPathExists=/var/lib/workspaces-local/.workspaces-layout.json
 
 [Service]
 Type=oneshot

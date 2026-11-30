@@ -102,6 +102,21 @@ describe("WorkspaceSelectionFields", () => {
     expect(await screen.findByText("Add a provider account.")).toBeInTheDocument();
   });
 
+  it("explains enabled plans excluded by the current workspace policy", async () => {
+    vi.mocked(getWorkspaceSelections).mockResolvedValueOnce({
+      available: true,
+      options: choices,
+      unavailablePlans: [{
+        planId: "plan-three", planName: "Helsinki CPX32", providerAccountName: "Team Hetzner",
+        region: "fsn1", sku: "cpx32", reason: "Add this plan to an allowed profile.",
+      }],
+    });
+    render(<Fields />);
+    fireEvent.click(await screen.findByRole("button", { name: "Unavailable plans (1)" }));
+    expect(screen.getByText("Helsinki CPX32 · Team Hetzner · fsn1 · cpx32")).toBeInTheDocument();
+    expect(screen.getByText("Add this plan to an allowed profile.")).toBeInTheDocument();
+  });
+
   it("ignores an old organization's response and scopes workspace eligibility", async () => {
     let resolveOld!: (result: WorkspaceSelections) => void;
     vi.mocked(getWorkspaceSelections).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));

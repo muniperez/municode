@@ -61,7 +61,7 @@ UNIT_HASHES = {
     "municode-t3-connect-activate.service": "bbd4274e9e2d6477709eecdf8d82de7b438993d2a5a72d529edb5ed2dbf4be02",
     "municode-scratch-mounts.service": "b0d467a55553366471278bd064d7032a7530dbee63ba4d084bbf941632824c20",
     "municode-scratch-watch.service": "bef56cb212a534c667d0086df86496754cc4eab99365dc5357b63463deb166b3",
-    "municode-repos-checkpoint.service": "29617441be69d7e07fbad0eb558907fe689ce19065b42bbc0f79dbf5cc0ba0a7",
+    "municode-repos-checkpoint.service": "9050482892a58f7230520506e74a57c8ba06885f7b495848a02b0f0a739d3aa4",
     "municode-repos-checkpoint.timer": "3a05127c3ba835c37ae5d277baac097e6aebb2de9361e2edf8cccfc0002d12b6",
 }
 GUARD_PROBE = "target-and-toolchain-guard"

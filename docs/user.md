@@ -188,10 +188,14 @@ external storage** in the create dialog, or pass `--external-storage --volume-gb
 20` to `municode workspaces create`. Without opt-in, `--volume-gb` is ignored and
 the local workspace's stored volume size is zero. Local cost estimates need no
 storage GB or volume price; they include billed stopped compute. Existing
-volume-backed workspaces remain unchanged (`storageLayout: 1` or `2`): Stop
-retains the volume and releases compute, and Start restores a new generation
-(with checkpoint restore for layout 2). External storage remains billed while
-stopped and is not a backup. Deletion is permanent and separately confirmed.
+external-storage workspaces keep `/workspace` on the VPS system disk; the
+separate retained volume stores repository checkpoints only. If its device is
+unavailable, local work stays usable while checkpointing reports **Unavailable**.
+Stop must save a final checkpoint before the VPS can be replaced. Start may use a
+new VPS and restores repositories only; T3 state, home, artifacts and other local
+files are not included. External storage remains billed while stopped. Optional
+encrypted checkpoint export also covers repositories only, not the whole VPS.
+Deletion is permanent and separately confirmed.
 External storage opt-in is unavailable in the dashboard when volume pricing is
 missing or reported as zero; local-only creation remains available.
 

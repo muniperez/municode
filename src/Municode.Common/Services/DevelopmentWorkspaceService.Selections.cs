@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Municode.Common.Contracts;
 using Municode.Common.Models;
@@ -55,10 +56,70 @@ public sealed partial class DevelopmentWorkspaceService
                 }
             }
         }
+        var selectablePlanIds = selections.Select(x => x.PlanId).ToHashSet(StringComparer.Ordinal);
+        var unavailablePlans = plans
+            .Where(plan => plan.Enabled && plan.AccountEnabled && plan.OrganizationId == organizationId
+                && plan.AccountOrganizationId == organizationId && !selectablePlanIds.Contains(plan.Id))
+            .OrderBy(plan => plan.Name, StringComparer.Ordinal)
+            .Select(plan => new WorkspaceUnavailablePlan(plan.Id, plan.Name, plan.ProviderAccountName,
+                plan.Region, plan.Sku, PlanUnavailableReason(plan, workspace, workspace is null)))
+            .ToArray();
         var missing = selections.Count == 0
             ? await MissingConfigurationAsync(organizationId, plans, forNewWorkspace: workspace is null, ct)
             : null;
-        return new(true, null, selections, Policy.Currency, Policy.VolumeMonthlyRatePerGb, missing);
+        return new(true, null, selections, Policy.Currency, Policy.VolumeMonthlyRatePerGb, missing, unavailablePlans);
+    }
+
+    private string PlanUnavailableReason(
+        SelectionPlan plan, DevelopmentWorkspace? workspace, bool forNewWorkspace)
+    {
+        if (plan.ProviderType is not (CloudProvider.Hetzner or CloudProvider.DigitalOcean or CloudProvider.Vultr)
+            || plan.BuildPlatform != "linux/amd64")
+            return "Only enabled Hetzner, DigitalOcean, or Vultr linux/amd64 plans are supported.";
+        if (workspace is not null && !MatchesPlacement(workspace, plan.ProviderAccountId, plan.Region))
+            return "This workspace is pinned to a different provider account or region.";
+
+        var images = Policy.Images
+            .Where(x => ValidText(x.Key, 128) && EligibleImageMetadata(x.Value, forNewWorkspace))
+            .Select(x => x.Value)
+            .Where(image => image.ProviderAccountId == plan.ProviderAccountId)
+            .ToList();
+        if (images.Count == 0)
+            return forNewWorkspace
+                ? "No runtime-qualified image approved for new workspaces is configured for this provider account."
+                : "No enabled runtime-qualified image is configured for this provider account.";
+
+        var regionalImages = images.Where(image => image.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal)).ToList();
+        if (regionalImages.Count == 0)
+            return "No runtime-qualified image allows this plan's region.";
+
+        var profiles = Policy.Profiles
+            .Where(x => ValidText(x.Key, 32) && x.Value.AllowedPlanIds.Contains(plan.Id, StringComparer.Ordinal))
+            .Select(x => x.Value)
+            .ToList();
+        if (profiles.Count == 0)
+            return "No workspace profile allows this plan ID; add the plan to a profile's AllowedPlanIds.";
+        if (!profiles.Any(profile => profile.MemoryGiB is 8 or 16))
+            return "A workspace profile for this plan must use an 8 or 16 GiB size.";
+        if (!profiles.Any(profile => profile.CpuCount > 0))
+            return "A workspace profile for this plan must specify at least one vCPU.";
+        if (!profiles.Any(profile => profile.ComputeHourlyRate > 0))
+            return "A workspace profile for this plan must specify a positive compute hourly rate.";
+        if (!profiles.Any(profile => profile.AllowedSkus.Contains(plan.Sku, StringComparer.Ordinal)))
+            return "No workspace profile allows this plan's server type; add its SKU to AllowedSkus.";
+        if (!profiles.Any(profile => profile.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal)))
+            return "No workspace profile allows this plan's region; add it to AllowedRegions.";
+        if (!profiles.Any(profile => EligibleProfile(profile, plan.Id)
+                && profile.AllowedSkus.Contains(plan.Sku, StringComparer.Ordinal)
+                && profile.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal)))
+            return $"No compatible image and profile are configured for this plan under {DevelopmentWorkspaceOptions.SectionName}.";
+        if (regionalImages.Any(image => image.IsStockUbuntu()
+                && !ValidStockUbuntuProviderImageId(image.ProviderImageId, plan.ProviderType)))
+            return "The stock Ubuntu image needs a canonical positive numeric provider image ID for this provider.";
+        if (regionalImages.Any(image => string.IsNullOrWhiteSpace(image.ProviderImageId)))
+            return "The qualified image needs a provider image ID in DevelopmentWorkspaces:Images.";
+
+        return $"No compatible image and profile are configured for this plan under {DevelopmentWorkspaceOptions.SectionName}.";
     }
 
     // Explains the first missing prerequisite for an empty catalog. Only public catalog metadata is consulted.
@@ -94,8 +155,11 @@ public sealed partial class DevelopmentWorkspaceService
     }
 
     private bool EligibleImage(DevelopmentWorkspaceImage image, bool forNewWorkspace) =>
+        EligibleImageMetadata(image, forNewWorkspace) && !string.IsNullOrWhiteSpace(image.ProviderImageId);
+
+    private bool EligibleImageMetadata(DevelopmentWorkspaceImage image, bool forNewWorkspace) =>
         image.Enabled && image.HasKnownSource() && image.RuntimeQualified && image.QualifiedAt is not null && image.QualifiedAt <= Now
-        && Sha(image.ManifestSha256, 64) && !string.IsNullOrWhiteSpace(image.ProviderImageId)
+        && Sha(image.ManifestSha256, 64)
         && image.Architecture == "linux/amd64" && image.HasSupportedT3Protocol()
         && (!forNewWorkspace || image.T3ConnectForNewWorkspaces);
 
@@ -115,9 +179,20 @@ public sealed partial class DevelopmentWorkspaceService
         plan.OrganizationId == organizationId && plan.Enabled && plan.AccountEnabled
         && plan.ProviderType is CloudProvider.Hetzner or CloudProvider.DigitalOcean or CloudProvider.Vultr && plan.AccountOrganizationId == organizationId
         && plan.BuildPlatform == "linux/amd64" && image.ProviderAccountId == plan.ProviderAccountId
+        && (!image.IsStockUbuntu() || ValidStockUbuntuProviderImageId(image.ProviderImageId, plan.ProviderType))
         && image.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal)
         && profile.AllowedSkus.Contains(plan.Sku, StringComparer.Ordinal)
         && profile.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal);
+
+    private static bool ValidStockUbuntuProviderImageId(string? imageId, CloudProvider provider)
+    {
+        if (imageId is null || !long.TryParse(imageId, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0)
+            return false;
+        if (!string.Equals(id.ToString(CultureInfo.InvariantCulture), imageId, StringComparison.Ordinal))
+            return false;
+        return provider != CloudProvider.Vultr
+            || imageId.Length <= 9 && int.TryParse(imageId, NumberStyles.None, CultureInfo.InvariantCulture, out _);
+    }
 
     private static bool MatchesPlacement(DevelopmentWorkspace workspace, string providerAccountId, string region) =>
         workspace.ProviderAccountId == providerAccountId && workspace.Region == region;
