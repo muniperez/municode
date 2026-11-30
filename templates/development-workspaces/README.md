@@ -1099,10 +1099,12 @@ The root-only layout marker on the system disk binds the local tree to its VM ge
 The retained volume has a separate owner marker and checkpoint-layout marker. Runtime
 mounts are accepted only after the configured provider device identity and filesystem UUID
 are verified. If the configured volume is absent or fails verification, bootstrap and
-running workspace access continue on the system disk, the checkpoint status becomes
-`Unavailable`, and checkpoint writes stop. The runtime never writes into an unmounted
-`/var/lib/municode/retained` directory. A missing checkpoint on a replacement VM is not
-silently treated as an empty checkpoint store.
+running workspace access continue on the system disk when a verified local checkout exists;
+the checkpoint status becomes `Unavailable`, and checkpoint writes stop. A fresh or
+replacement VM without a verified local checkout stays blocked from Ready/T3 until the
+retained volume returns and bootstrap restores the checkpoint. The runtime never writes into
+an unmounted `/var/lib/municode/retained` directory. A missing checkpoint on a replacement VM
+is not silently treated as an empty checkpoint store.
 
 Bootstrap restores repositories from the current checkpoint when available, before T3
 starts. A same-VM reboot keeps local edits and reattaches the existing tree. A replacement

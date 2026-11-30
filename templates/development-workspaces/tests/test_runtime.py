@@ -1577,15 +1577,109 @@ class LocalCheckoutTests(unittest.TestCase):
     def test_unavailable_retained_volume_keeps_local_repositories_without_mountpoint_writes(self):
         local = self.root / "vm-a"
         adapter = self.adapter(local)
+        self.attach(adapter)
+        (local / "repos/project").mkdir()
+        (local / "repos/project/edit.txt").write_text("local edits")
         sentinel = self.retained / "do-not-touch"
         sentinel.write_text("underlying VPS disk")
+        before = {path.relative_to(self.retained): path.read_bytes()
+                  for path in self.retained.rglob("*") if path.is_file()}
         with patch.object(adapter, "retained_is_verified", return_value=False):
             result = self.attach(adapter)
         self.assertEqual("checkpoint_unavailable", result["action"])
+        after = {path.relative_to(self.retained): path.read_bytes()
+                 for path in self.retained.rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
         self.assertEqual("underlying VPS disk", sentinel.read_text())
-        self.assertFalse((self.retained / rt.CHECKPOINT_STORE).exists())
-        self.assertFalse((self.retained / rt.LAYOUT_MARKER).exists())
-        self.assertTrue((local / "repos").is_dir())
+        self.assertEqual("local edits", (local / "repos/project/edit.txt").read_text())
+
+    def test_temporary_retained_volume_absence_blocks_bootstrap_then_restores_before_ready(self):
+        source_root = self.root / "vm-a"
+        source = self.adapter(source_root)
+        self.attach(source)
+        (source_root / "repos/project").mkdir()
+        (source_root / "repos/project/edit.txt").write_text("saved repository")
+        saved = rc.save(str(source_root / "repos"), str(self.retained / rt.CHECKPOINT_STORE),
+                        source.repos_binding(), str(source_root / "repos.lineage.json"), fenced=True)
+
+        replacement_root = self.root / "vm-b"
+        replacement = self.adapter(replacement_root, vmId="vm-b", generation=4)
+        config = dict(self.config, vmId="vm-b", generation=4, uid=2000, gid=2000)
+        runtime = rt.Runtime(config, self.root / "state", replacement, git=object(), clock=lambda: 1000)
+        request = dict(vmId="vm-b", generation=4, operationId="boot", action="bootstrap",
+                       gatewayAdmissionsFenced=True, unobservableToolsAbsent=True, t3SnapshotSequence=0)
+        retained = {"available": False}
+        mount_result = {"state": "unavailable"}
+        commands = []
+        with patch.object(replacement, "retained_is_verified", side_effect=lambda: retained["available"]), \
+                patch.object(replacement, "try_mount_retained", side_effect=lambda: mount_result.copy()), \
+                patch.object(replacement, "mount_local"), patch.object(replacement, "layout"), \
+                patch.object(replacement, "scratch_resume"), \
+                patch.object(rt, "run", side_effect=lambda argv, **kwargs: commands.append(argv)):
+            with self.assertRaisesRegex(rt.Blocked, "no verified local checkout"):
+                runtime.handle(request)
+            self.assertEqual("New", runtime.s["phase"])
+            self.assertFalse((replacement_root / "repos").exists())
+            self.assertEqual([], commands)
+
+            retained["available"] = True
+            mount_result["state"] = "ready"
+            receipt = runtime.handle(request)
+
+        self.assertEqual("BootstrapReady", receipt["type"])
+        self.assertEqual("Ready", runtime.s["phase"])
+        self.assertEqual(saved["checkpointId"], rc.status(str(self.retained / rt.CHECKPOINT_STORE))["checkpointId"])
+        self.assertEqual("saved repository", (replacement_root / "repos/project/edit.txt").read_text())
+        self.assertEqual(saved["checkpointId"],
+                         rc.read_lineage(str(replacement_root / "repos.lineage.json"))["checkpointId"])
+
+    def test_empty_fallback_mount_waits_for_volume_then_restores_checkpoint(self):
+        source_root = self.root / "vm-a"
+        source = self.adapter(source_root)
+        self.attach(source)
+        (source_root / "repos/project").mkdir()
+        (source_root / "repos/project/edit.txt").write_text("saved repository")
+        saved = rc.save(str(source_root / "repos"), str(self.retained / rt.CHECKPOINT_STORE),
+                        source.repos_binding(), str(source_root / "repos.lineage.json"), fenced=True)
+
+        replacement_root = self.root / "vm-b"
+        replacement = self.adapter(replacement_root, vmId="vm-b", generation=4)
+        (replacement_root / "repos").mkdir()
+        commands = []
+        with patch.object(rt.os.path, "ismount", side_effect=[True, True, False]), \
+                patch.object(replacement, "retained_is_verified", side_effect=[False, True, True]), \
+                patch.object(replacement, "verify_repos_mount"), \
+                patch.object(rt, "run", side_effect=lambda argv, **kwargs: commands.append(argv)):
+            with self.assertRaisesRegex(rt.Blocked, "wait for retained checkpoint restore"):
+                replacement.attach_repos(restore=True)
+            self.assertEqual([], commands)
+            result = replacement.attach_repos(restore=True)
+
+        self.assertEqual(("restored", saved["checkpointId"]), (result["action"], result["checkpointId"]))
+        self.assertEqual("saved repository", (replacement_root / "repos/project/edit.txt").read_text())
+        self.assertEqual(["umount", str(self.workspace / "repos")], commands[0])
+
+    def test_ready_bootstrap_does_not_replace_an_unverified_mounted_checkout(self):
+        replacement_root = self.root / "vm-b"
+        replacement = self.adapter(replacement_root, vmId="vm-b", generation=4)
+        (replacement_root / "repos").mkdir()
+        config = dict(self.config, vmId="vm-b", generation=4, uid=2000, gid=2000)
+        runtime = rt.Runtime(config, self.root / "state", replacement, git=object(), clock=lambda: 1000)
+        runtime.s["phase"] = "Ready"
+        request = dict(vmId="vm-b", generation=4, operationId="boot", action="bootstrap",
+                       gatewayAdmissionsFenced=True, unobservableToolsAbsent=True, t3SnapshotSequence=0)
+        commands = []
+        with patch.object(rt.os.path, "ismount", return_value=True), \
+                patch.object(replacement, "verify_repos_mount"), \
+                patch.object(replacement, "mount_local"), patch.object(replacement, "layout"), \
+                patch.object(replacement, "try_mount_retained", return_value=dict(state="ready")), \
+                patch.object(replacement, "scratch_resume"), \
+                patch.object(rt, "run", side_effect=lambda argv, **kwargs: commands.append(argv)):
+            with self.assertRaisesRegex(rt.Blocked, "Empty checkout must wait"):
+                runtime.handle(request)
+
+        self.assertEqual("Ready", runtime.s["phase"])
+        self.assertEqual([], commands)
 
     def tree(self, root):
         return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}

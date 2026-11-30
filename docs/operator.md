@@ -387,9 +387,12 @@ storage is an explicit creation opt-in. It keeps `/workspace` on the VPS disk an
 mounts the retained volume separately at `/var/lib/municode/retained` for
 repository checkpoints only. If that device is unavailable or fails identity
 verification, local workspace access continues while checkpointing reports
-`Unavailable`; no writes reach the unmounted mountpoint. Replacement restores
-only repositories covered by the checkpoint contract. T3 state, home, artifacts
-and other local files follow the VPS disk lifecycle; this is not whole-VM backup.
+`Unavailable`; no writes reach the unmounted mountpoint. This applies when the
+VPS has a verified local checkout. A fresh or replacement VPS without one stays
+blocked from Ready/T3 until the volume returns and bootstrap restores the
+checkpoint. Replacement restores only repositories covered by the checkpoint
+contract. T3 state, home, artifacts and other local files follow the VPS disk
+lifecycle; this is not whole-VM backup.
 See the
 [storage and lifecycle contract](local-primary-storage.md).
 Stock Ubuntu provisioning installs the current guest recipe. Prepared images

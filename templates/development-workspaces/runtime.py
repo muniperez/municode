@@ -1177,6 +1177,24 @@ class Linux:
                 "Checkpoint store exists without its layout marker")
         return self.layout_marker(create=True)
 
+    def has_verified_local_checkout(self, root, checkpoints):
+        repository_root = root / "repos"
+        try:
+            info = repository_root.lstat()
+        except FileNotFoundError:
+            return False
+        require(stat.S_ISDIR(info.st_mode), "Unsafe local checkout directory")
+        try:
+            lineage = checkpoints.read_lineage(str(root / "repos.lineage.json"))
+        except checkpoints.Failed as error:
+            raise Blocked("Local checkout lineage cannot be verified") from error
+        if lineage is None:
+            return False
+        require(checkpoints.same_volume(lineage, self.repos_binding()) and
+                (lineage["device"], lineage["rootIno"]) == (info.st_dev, info.st_ino),
+                "Local checkout lineage does not match the retained volume")
+        return True
+
     def record_initial_checkpoint(self, checkpoint_id):
         marker = self.layout_marker()
         if marker["initialCheckpoint"] is None:
@@ -1191,19 +1209,26 @@ class Linux:
         retained volume is unavailable, the local tree remains mounted and usable without writing
         to the unmounted volume's mountpoint."""
         mountpoint = self.workspace / "repos"
+        import repo_checkpoint as checkpoints
         if os.path.ismount(mountpoint):
             self.verify_repos_mount(writable=not readonly)
-            return dict(action="attached")
-        import repo_checkpoint as checkpoints
+            root = self.local_root()
+            if self.has_verified_local_checkout(root, checkpoints):
+                return dict(action="attached")
+            repository_root = root / "repos"
+            require(not any(repository_root.iterdir()),
+                    "Unverified mounted checkout contains data; refusing to replace it")
+            require(restore and self.retained_is_verified(),
+                    "Empty checkout must wait for retained checkpoint restore")
+            run(["umount", str(mountpoint)], timeout=30)
+            require(not os.path.ismount(mountpoint), "Empty checkout mount did not detach")
+            require(not any(mountpoint.iterdir()), "Checkout mountpoint contains hidden data")
+            repository_root.rmdir()
         root = self.local_root()
         if not self.retained_is_verified():
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
             repository_root = root / "repos"
-            if not os.path.lexists(repository_root):
-                repository_root.mkdir(mode=0o755)
-                os.chown(repository_root, self.config["uid"], self.config["gid"])
-            require(repository_root.is_dir() and not repository_root.is_symlink(),
-                    "Unsafe local repository directory")
+            require(self.has_verified_local_checkout(root, checkpoints),
+                    "Retained checkpoint volume is unavailable and no verified local checkout exists")
             run(["mount", "--bind", str(repository_root), str(mountpoint)])
             try:
                 run(["mount", "-o", "remount,bind,nodev,nosuid," + ("ro" if readonly else "rw"),
@@ -2510,7 +2535,7 @@ class Runtime:
             self.adapter.layout()
             if self.local:
                 # Restore or keep the checkout tree before Ready; a missing checkpoint blocks here.
-                self.adapter.attach_repos()
+                self.adapter.attach_repos(restore=self.s["phase"] == "New")
             if self.c["kind"] == "ephemeral":
                 self.git.prepare(self.c.get("repositories", []), self.c["workspace"])
             self.scratch("resume")  # Initial clones get their build-output mounts before T3 starts.

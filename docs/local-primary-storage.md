@@ -25,6 +25,9 @@ workspace remains usable, checkpointing pauses and reports `Unavailable`, and
 the guest never writes into the unmounted mountpoint on the VPS disk. The final
 checkpoint is required before Stop can authorize VPS replacement or deletion;
 if saving fails, the worker keeps the VPS and its local files.
+That availability applies when the VPS has a verified local checkout. A fresh
+or replacement VPS without one stays blocked from Ready/T3 until the retained
+volume returns and bootstrap restores the checkpoint.
 
 On replacement, bootstrap restores only repositories from the checkpoint
 manifest. Home, T3 state, transcripts, artifacts and other local files follow
