@@ -82,6 +82,15 @@ of the same type. A rejected credential is discarded and logged without its
 value. Releases without `stage-provider` or `--workspace-defaults` print a
 warning or skip the defaults and continue. Seed itself creates no coding VM.
 
+To make plans on another registered provider selectable, add a matching image
+and profile entry to the host's `DevelopmentWorkspaces` policy. Stock Ubuntu
+entries use `Source: ubuntu` and the provider's numeric Ubuntu system-image ID;
+the release applies its pinned toolchain metadata. See the
+[additional-provider policy example](setup/control-plane.md#enable-an-additional-providers-stock-ubuntu-workspace-plan).
+The dashboard lists enabled plans that remain unavailable and the policy
+prerequisite to correct. New workspaces use local VPS storage unless the user
+explicitly opts into a separately priced external volume.
+
 ```sh
 municode seed apply <operation> \
   --credential-file /protected/provider.token --approve <approval-digest>

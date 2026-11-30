@@ -16,7 +16,11 @@ public sealed record DevelopmentWorkspaceAgentResponse(string Id, string Name, s
 
 public sealed record WorkspaceSelections(
     bool Available, string? UnavailableReason, IReadOnlyList<WorkspaceSelectionOption> Options,
-    string? Currency = null, decimal? VolumeMonthlyRatePerGb = null, string? MissingConfiguration = null);
+    string? Currency = null, decimal? VolumeMonthlyRatePerGb = null, string? MissingConfiguration = null,
+    IReadOnlyList<WorkspaceUnavailablePlan>? UnavailablePlans = null);
+
+public sealed record WorkspaceUnavailablePlan(
+    string PlanId, string PlanName, string ProviderAccountName, string Region, string Sku, string Reason);
 
 public sealed record CreateDevelopmentWorkspaceRequest(
     string OrganizationId,

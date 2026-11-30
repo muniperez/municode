@@ -97,6 +97,22 @@ describe("CreateWorkspaceDialog", () => {
     expect(screen.getByRole("region", { name: "Summary" })).toHaveTextContent("large · 4 vCPU, 16 GB RAM");
   });
 
+  it("explains why enabled plans are unavailable while other plans remain selectable", async () => {
+    vi.mocked(getWorkspaceSelections).mockResolvedValue({
+      ...catalog([standard]),
+      unavailablePlans: [{
+        planId: "hetzner-plan", planName: "Helsinki CPX32", providerAccountName: "Team Hetzner",
+        region: "fsn1", sku: "cpx32", reason: "Stock Ubuntu needs a positive numeric provider image ID.",
+      }],
+    });
+    render(<CreateWorkspaceDialog {...props} />);
+    await open();
+    fireEvent.click(screen.getByRole("button", { name: "Unavailable plans (1)" }));
+    expect(screen.getByText("Helsinki CPX32 · Team Hetzner · fsn1 · cpx32")).toBeInTheDocument();
+    expect(screen.getByText("Stock Ubuntu needs a positive numeric provider image ID.")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Summary" })).toHaveTextContent("standard · Dev small · fsn1");
+  });
+
   it.each([
     { hourly: 0, storageRate: 0.05, storage: "$1.00", total: "$1.00" },
     { hourly: 1000, storageRate: 50, storage: "$1,000.00", total: "$721,000.00" },

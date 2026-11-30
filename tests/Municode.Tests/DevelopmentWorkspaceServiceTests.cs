@@ -206,7 +206,8 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
     public async Task StockUbuntuImageTakesItsIdentityFromThePinnedRecipeAndUnknownSourcesAreHidden()
     {
         var image = policy.Images["qualified"];
-        image.Source = WorkspaceRecipe.UbuntuSource; image.ManifestSha256 = ""; image.T3Version = "0.0.1"; image.Agents = [];
+        image.Source = WorkspaceRecipe.UbuntuSource; image.ProviderImageId = "123";
+        image.ManifestSha256 = ""; image.T3Version = "0.0.1"; image.Agents = [];
         WorkspaceRecipe.Apply(policy);
         Assert.Equal(WorkspaceRecipe.Sha256, image.ManifestSha256);
         Assert.Equal(WorkspaceRecipe.T3Version, image.T3Version);
@@ -703,6 +704,84 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
         var choices = await Service().GetSelectionsAsync("org", null, default);
         Assert.Contains(choices.Options, x => x.Profile == "standard" && x.PlanId == "plan");
         Assert.NotNull(await Workspace());
+    }
+
+    [Fact]
+    public async Task AddedHetznerPlanIsSelectableBesideSeededVultrWithPinnedUbuntuAndLocalStorage()
+    {
+        var vultr = await db.ProviderAccounts.SingleAsync();
+        vultr.ProviderType = CloudProvider.Vultr;
+        var hetzner = new ProviderAccount
+        {
+            Id = "hetzner-account", OrganizationId = "org", Name = "Team Hetzner",
+            ProviderType = CloudProvider.Hetzner, CredentialPath = "synthetic-hetzner", CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(hetzner);
+        db.ProviderPlans.Add(new ProviderPlan
+        {
+            Id = "hetzner-plan", OrganizationId = "org", ProviderAccountId = hetzner.Id, ProviderAccount = hetzner,
+            Name = "Helsinki CPX32", NormalizedName = "HELSINKI CPX32", Region = "fsn1", Sku = "cpx32"
+        });
+        var profile = policy.Profiles["standard"];
+        profile.AllowedPlanIds = ["plan", "hetzner-plan"];
+        profile.AllowedSkus = ["cx-test", "cpx32"];
+        profile.AllowedRegions = ["nbg1", "fsn1"];
+        policy.Images.Clear();
+        policy.Images["vultr-ubuntu"] = new()
+        {
+            Source = WorkspaceRecipe.UbuntuSource, DisplayName = "Ubuntu 24.04", Enabled = true,
+            RuntimeQualified = true, QualifiedAt = clock.GetUtcNow().AddMinutes(-1), T3ConnectForNewWorkspaces = true,
+            ProviderAccountId = vultr.Id, ProviderImageId = "2284", AllowedRegions = ["nbg1"]
+        };
+        policy.Images["hetzner-ubuntu"] = new()
+        {
+            Source = WorkspaceRecipe.UbuntuSource, DisplayName = "Ubuntu 24.04", Enabled = true,
+            RuntimeQualified = true, QualifiedAt = clock.GetUtcNow().AddMinutes(-1), T3ConnectForNewWorkspaces = true,
+            ProviderAccountId = hetzner.Id, ProviderImageId = "161547269", AllowedRegions = ["fsn1"]
+        };
+        WorkspaceRecipe.Apply(policy);
+        policy.VolumeMonthlyRatePerGb = 0;
+        await db.SaveChangesAsync();
+
+        var selections = await Service().GetSelectionsAsync("org", null, default);
+        Assert.Contains(selections.Options, option => option.PlanId == "plan" && option.ImageId == "vultr-ubuntu");
+        Assert.Contains(selections.Options, option => option.PlanId == "hetzner-plan" && option.ImageId == "hetzner-ubuntu");
+
+        var workspace = await Service().CreateAsync(Create() with
+        {
+            ImageId = "hetzner-ubuntu", PlanId = "hetzner-plan", ExternalStorage = false, VolumeSizeGb = 0
+        }, "actor", default);
+        Assert.Equal(hetzner.Id, workspace.ProviderAccountId);
+        Assert.Equal("161547269", Primary(workspace).ProviderImage);
+        Assert.Equal(3, workspace.StorageLayout);
+        Assert.Equal("local", workspace.VolumeStatus);
+        Assert.Equal(0, workspace.VolumeSizeGb);
+        Assert.Null(workspace.ProviderVolumeId);
+        Assert.Empty(await db.DevelopmentWorkspaceOperations.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(CloudProvider.Hetzner, "ubuntu-24.04")]
+    [InlineData(CloudProvider.Hetzner, "")]
+    [InlineData(CloudProvider.Vultr, "ubuntu-24.04")]
+    public async Task StockUbuntuImageNameIsRejectedBeforeAdmissionWithProviderSpecificReason(
+        CloudProvider provider, string imageId)
+    {
+        (await db.ProviderAccounts.SingleAsync()).ProviderType = provider;
+        policy.Images["qualified"].Source = WorkspaceRecipe.UbuntuSource;
+        policy.Images["qualified"].ProviderImageId = imageId;
+        WorkspaceRecipe.Apply(policy);
+        await db.SaveChangesAsync();
+
+        var selections = await Service().GetSelectionsAsync("org", null, default);
+        Assert.DoesNotContain(selections.Options, option => option.PlanId == "plan");
+        Assert.Contains(selections.UnavailablePlans!, plan =>
+            plan.PlanId == "plan" && plan.Reason.Contains("positive numeric provider image ID", StringComparison.Ordinal));
+
+        var error = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() => Workspace());
+        Assert.Equal("workspace_image_invalid", error.Code);
+        Assert.Contains("positive numeric image ID", error.Message);
+        Assert.Empty(await db.DevelopmentWorkspaces.ToListAsync());
     }
 
     [Fact]

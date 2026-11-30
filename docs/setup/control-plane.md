@@ -70,6 +70,64 @@ to verify what the organization can select. Rotation of provider credentials
 requires completed workspace operations and retired compute. Replacement
 credentials must still verify any retained volumes.
 
+### Enable an additional provider's stock Ubuntu workspace plan
+
+Provider accounts and plans are organization-scoped catalog records; workspace
+admission additionally requires an explicit deployment-policy image and size
+profile. Add one image entry per provider account and update a profile to allow
+the new plan ID, SKU, and region. For stock Ubuntu, use `Source: "ubuntu"` so
+the API and worker take the T3 version, protocol, manifest digest, and coding
+agent list from this release's pinned workspace recipe. Set
+`ProviderImageId` to the provider's actual positive numeric Ubuntu 24.04 system
+image/OS ID, not its display name or slug. Obtain that ID from the provider's
+image catalog; for Hetzner, use the `id` from its available Ubuntu 24.04 x86
+system-image entry. Image IDs are scoped to a provider account's configuration
+and are not interchangeable between providers.
+
+For example, after creating the `plan_helsinki` Hetzner plan and obtaining its
+numeric image ID, merge these entries into the installed
+`DevelopmentWorkspaces` policy:
+
+```json
+{
+  "DevelopmentWorkspaces": {
+    "Profiles": {
+      "standard": {
+        "MemoryGiB": 8,
+        "CpuCount": 4,
+        "ComputeHourlyRate": 0.05,
+        "AllowedPlanIds": ["plan_seed", "plan_helsinki"],
+        "AllowedSkus": ["vc2-4c-8gb", "cpx32"],
+        "AllowedRegions": ["ewr", "fsn1"]
+      }
+    },
+    "Images": {
+      "ubuntu-hetzner": {
+        "DisplayName": "Ubuntu 24.04",
+        "Source": "ubuntu",
+        "ProviderAccountId": "provider_hetzner",
+        "ProviderImageId": "161547269",
+        "AllowedRegions": ["fsn1"],
+        "Enabled": true,
+        "RuntimeQualified": true,
+        "QualifiedAt": "2026-11-29T00:00:00Z",
+        "T3ConnectForNewWorkspaces": true
+      }
+    }
+  }
+}
+```
+
+Replace the example IDs, image ID, region, SKU, and rate with the values for
+the registered account and its current catalog. Keep any existing profile
+entries when merging. Use the same `DevelopmentWorkspaces` policy file the API
+and worker load, then restart both services. The selections endpoint returns
+the options admitted by that policy and explains enabled plans that are still
+unavailable, including missing image/profile mappings and invalid stock image
+identities. The dashboard exposes those reasons alongside selectable plans.
+New workspaces use the VPS's local disk by default; `VolumeMonthlyRatePerGb` is
+needed only when an organization opts into external storage.
+
 Set `GitHub:ApiUrl` to the canonical public HTTPS API origin for GitHub App callbacks.
 For ephemeral Git workflows, add an explicit tenant/repository/base-ref push
 policy in `DevelopmentWorkspaces:Repositories`. A GitHub App connection created
