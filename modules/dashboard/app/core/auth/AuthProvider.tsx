@@ -36,6 +36,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
   const [selectedOrganizationId, setSelectedOrganizationId] = useState<string | null>(null);
   const generation = useRef(0);
   const renewal = useRef<{ stop: () => void } | null>(null);
+  const sessionVerification = useRef<Promise<void> | null>(null);
   const authenticated = useRef(false);
 
   const signedOut = useCallback((announce = false) => {
@@ -101,8 +102,43 @@ export function AuthProvider({ children }: PropsWithChildren) {
     }
   }, [signedOut]);
 
+  const verifySession = useCallback(() => {
+    if (!authenticated.current) return Promise.resolve();
+    if (sessionVerification.current) return sessionVerification.current;
+
+    const current = generation.current;
+    const verification = (async () => {
+      try {
+        const nextSession = await getAccountSession();
+        if (current !== generation.current) return;
+        setCsrfToken(nextSession.csrfToken);
+        setSession(nextSession);
+        setStatus("authenticated");
+        setProfileError(null);
+      } catch (error) {
+        if (current !== generation.current) return;
+        if (error instanceof ApiError && error.status === 401) {
+          ++generation.current;
+          signedOut();
+        } else {
+          setStatus("unavailable");
+          setProfileError("Account service is unavailable. Try again when it is available.");
+        }
+      }
+    })();
+    sessionVerification.current = verification;
+    void verification.finally(() => {
+      if (sessionVerification.current === verification) sessionVerification.current = null;
+    });
+    return verification;
+  }, [signedOut]);
+
   useEffect(() => {
     const unsubscribe = subscribeAuthFailures(code => {
+      if (code === 403) {
+        void verifySession();
+        return;
+      }
       ++generation.current;
       renewal.current?.stop();
       renewal.current = null;
@@ -121,7 +157,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       renewal.current = null;
       unsubscribe();
     };
-  }, [refreshSession, signedOut]);
+  }, [refreshSession, signedOut, verifySession]);
 
   const logout = useCallback(async () => {
     ++generation.current;
