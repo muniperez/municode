@@ -12,7 +12,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
     [InlineData(true, "bootstrap")]
     public async Task StockUbuntuVmIsProvisionedOnceFromThePinnedRecipeBeforeStorageOrBootstrap(bool ephemeral, string nextStep)
     {
-        policy.Images["image"].Source = WorkspaceRecipe.UbuntuSource;
+        UseStockUbuntuImage();
         var (_, vm, _) = await Seed("allocate", ephemeral);
         await Hop("server-ready");
         await Hop("provision");
@@ -41,7 +41,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
     [InlineData("Deadline")]
     public async Task StockProvisioningFailureFailsTheStartWithoutBootstrapOrRestart(string failure)
     {
-        policy.Images["image"].Source = WorkspaceRecipe.UbuntuSource;
+        UseStockUbuntuImage();
         var (_, vm, operation) = await Seed("allocate", ephemeral: true);
         await Hop("server-ready");
         await Hop("provision");
@@ -67,7 +67,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
     [InlineData("snapshot", false)]
     public async Task StockImageMustBeTheProvidersStockUbuntuImage(string type, bool accepted)
     {
-        policy.Images["image"].Source = WorkspaceRecipe.UbuntuSource;
+        UseStockUbuntuImage();
         cloud.ImageType = type;
         var (_, _, operation) = await Seed("pending");
         await Hop();

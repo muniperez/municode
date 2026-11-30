@@ -3,8 +3,9 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Disclosure } from "@/core/components/Disclosure";
-import { getWorkspaceSelections, type WorkspaceSelectionOption } from "@/api/workspacesApi";
+import { getWorkspaceSelections, type WorkspaceSelectionOption, type WorkspaceSelections } from "@/api/workspacesApi";
 import { formatPrice } from "./WorkspaceCostEstimate";
+import { UnavailableWorkspacePlans } from "./UnavailableWorkspacePlans";
 
 export type WorkspaceSelection = { imageId: string; profile: string; planId: string };
 
@@ -16,14 +17,7 @@ type Props = {
   disabled?: boolean;
   onReadyChange?: (ready: boolean) => void;
 };
-type Catalog = {
-  scope: string;
-  available: boolean;
-  unavailableReason?: string | null;
-  missingConfiguration?: string | null;
-  currency?: string | null;
-  options: WorkspaceSelectionOption[];
-};
+type Catalog = WorkspaceSelections & { scope: string };
 function compatible(value: WorkspaceSelection, options: WorkspaceSelectionOption[]): WorkspaceSelection {
   const images = options.filter(option => option.imageId === value.imageId);
   if (!images.length) return { imageId: "", profile: "", planId: "" };
@@ -124,6 +118,7 @@ export function WorkspaceSelectionFields({ organizationId, workspaceId, value, o
     {!pending && !error && current?.available && !options.length && <p role="status" className="text-sm text-muted-foreground">
       {current.missingConfiguration || "No matching options. Ask an administrator to approve an image and a matching plan, then reload."}
     </p>}
+    {!pending && !error && current?.available && <UnavailableWorkspacePlans plans={current.unavailablePlans} />}
     {selected && <Disclosure label="Details">
       <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
         <dt className="text-muted-foreground">Image</dt><dd className="break-words">{selected.imageName}</dd>

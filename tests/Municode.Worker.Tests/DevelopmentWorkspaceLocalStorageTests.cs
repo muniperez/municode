@@ -385,7 +385,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
         cloud.LoseCreateResponse = loseCreateReply;
         if (stock)
         {
-            policy.Images["image"].Source = WorkspaceRecipe.UbuntuSource;
+            UseStockUbuntuImage();
             cloud.ImageType = "system";
             runtime.ProvisionStatuses.Enqueue(new("NotStarted"));
             runtime.ProvisionStatuses.Enqueue(new("Running"));

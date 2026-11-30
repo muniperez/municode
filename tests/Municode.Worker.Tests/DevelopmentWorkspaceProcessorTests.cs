@@ -133,6 +133,12 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         tunnels.Port = new Uri(address).Port;
     }
 
+    private void UseStockUbuntuImage()
+    {
+        policy.Images["image"].Source = WorkspaceRecipe.UbuntuSource;
+        policy.Images["image"].ProviderImageId = "123";
+    }
+
     private string t3Version = "0.1.9";
 
     private WorkspaceDbContext Context() => postgresOptions is not null ? new WorkspaceDbContext(postgresOptions) :
@@ -2452,8 +2458,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         bool IDevelopmentWorkspaceProvider.WorkspaceVolumesFormatInGuest => FormatInGuest;
         string IDevelopmentWorkspaceProvider.GetWorkspaceVolumeDeviceId(WorkspaceCloudVolume volume) =>
             FormatInGuest ? "virtio-" + volume.Id : "scsi-0HC_Volume_" + volume.Id;
-        public WorkspaceCloudServer Server(IReadOnlyDictionary<string, string> labels) =>
-            new("server-owned", "owned", "running", "nbg1", "standard-test", "image-qualified",
+        public WorkspaceCloudServer Server(IReadOnlyDictionary<string, string> labels, string imageId = "image-qualified") =>
+            new("server-owned", "owned", "running", "nbg1", "standard-test", imageId,
                 "198.51.100.10", "ip-owned", new Dictionary<string, string>(labels), ["firewall-owned"], true);
         public Task<IReadOnlyList<WorkspaceCloudServer>> FindWorkspaceServersAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {
@@ -2466,7 +2472,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         {
             Creates++;
             if (BeforeCreate is not null) await BeforeCreate();
-            var server = Server(request.Labels); Servers[server.Id] = server;
+            var server = Server(request.Labels, request.ImageId); Servers[server.Id] = server;
             if (LoseCreateResponse) { LoseCreateResponse = false; throw new HttpRequestException("Synthetic response lost AFTER allocation."); }
             return new(server, new("servers", "created", "running"));
         }
