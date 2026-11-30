@@ -41,9 +41,6 @@ def configure(root=Path("/"), run=command):
     systemctl("daemon-reload")
     require(systemctl("show", "--property=LoadState", "--value", "ssh.service") == "loaded" and
             fragment("ssh.service") == unit.resolve(), "Unexpected ssh.service")
-    require("cloud-init.service" in systemctl("show", "--property=After", "--value",
-                                              "ssh.service").split(),
-            "ssh.service must wait for cloud-init")
     final = root / "usr/lib/systemd/system/cloud-final.service"
     require(final.is_file() and not final.is_symlink() and
             systemctl("show", "--property=LoadState", "--value", "cloud-final.service") == "loaded" and
@@ -79,6 +76,9 @@ def configure(root=Path("/"), run=command):
     systemctl("daemon-reload")
     require(systemctl("show", "--property=LoadState", "--value", "sshd.service") == "loaded" and
             fragment("sshd.service") == unit.resolve(), "sshd.service alias failed to load")
+    require("cloud-init.service" in systemctl("show", "--property=After", "--value",
+                                              "ssh.service").split(),
+            "ssh.service must wait for cloud-init")
     for property_name in ("Requires", "After"):
         require("ssh.service" in systemctl("show", "--property=" + property_name, "--value",
                                            "cloud-final.service").split(),
@@ -86,6 +86,12 @@ def configure(root=Path("/"), run=command):
     require("/etc/systemd/system/cloud-final.service.d/50-municode-vultr-ssh.conf" in
             systemctl("show", "--property=DropInPaths", "--value", "cloud-final.service").split(),
             "cloud-final.service drop-in not loaded")
+    for service, forbidden in (("ssh.service", {"cloud-final.service"}),
+                               ("cloud-init.service", {"ssh.service", "sshd.service", "cloud-final.service"})):
+        after = systemctl("list-dependencies", "--after", "--plain", "--no-legend",
+                          "--no-pager", service).splitlines()
+        require(not forbidden.intersection(line.strip() for line in after),
+                "Conflicting SSH/cloud-init ordering cycle")
     systemctl("start", "--no-block", "ssh.service")
 
 
