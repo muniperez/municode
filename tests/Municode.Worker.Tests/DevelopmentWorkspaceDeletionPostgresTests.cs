@@ -5,6 +5,7 @@ using Npgsql;
 
 namespace Municode.Worker.Tests.DevelopmentWorkspaces;
 
+[Trait("Category", "Postgres")]
 public sealed class DevelopmentWorkspaceDeletionPostgresTests
 {
     [PostgresTheory]

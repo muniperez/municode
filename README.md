@@ -77,8 +77,12 @@ python3 -B -m unittest discover -s scripts/delivery -p 'test_*.py' -v
 ```
 
 Tests use synthetic identities, repositories, secrets, HTTP transports and client
-payloads. To include the optional PostgreSQL test, set
-`MUNICODE_TEST_POSTGRES` to a fresh disposable database.
+payloads. Delivery CI also gates pull requests, `main`, and `release/1.0` on the
+PostgreSQL integration tests and builds all three component images from the
+checked-out source SHA without publishing them. Run the same PostgreSQL gate
+locally with Docker using `scripts/delivery/run-postgres-tests.sh "$(git rev-parse HEAD)"`.
+Run it from a clean checkout; it creates and removes a disposable PostgreSQL
+database and writes test results under ignored `.local/artifacts/`.
 
 ## Package
 
