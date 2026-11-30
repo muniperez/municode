@@ -48,9 +48,10 @@ public sealed class MunicodeApiClient
             + (workspaceId is null ? "" : $"&workspaceId={Uri.EscapeDataString(workspaceId)}"), null, ct);
     public Task<DevelopmentWorkspaceResponse> CreateWorkspaceAsync(CreateDevelopmentWorkspaceRequest request, CancellationToken ct) =>
         SendAsync<DevelopmentWorkspaceResponse>(HttpMethod.Post, "/api/development-workspaces", request, ct);
-    public Task<DevelopmentWorkspaceResponse> DeleteWorkspaceAsync(string id, string organizationId, CancellationToken ct) =>
+    public Task<DevelopmentWorkspaceResponse> DeleteWorkspaceAsync(string id, string organizationId, bool force, CancellationToken ct) =>
         SendAsync<DevelopmentWorkspaceResponse>(HttpMethod.Delete,
-            $"/api/development-workspaces/{Uri.EscapeDataString(id)}?organizationId={Uri.EscapeDataString(organizationId)}&confirmPermanentDeletion=true", null, ct);
+            $"/api/development-workspaces/{Uri.EscapeDataString(id)}?organizationId={Uri.EscapeDataString(organizationId)}"
+            + (force ? "&force=true" : "&confirmPermanentDeletion=true"), null, ct);
     public Task<DevelopmentWorkspaceResponse> UpdateIdleTimeoutAsync(string id, string organizationId,
         UpdateDevelopmentWorkspaceIdleTimeoutRequest request, CancellationToken ct) =>
         SendAsync<DevelopmentWorkspaceResponse>(HttpMethod.Put,

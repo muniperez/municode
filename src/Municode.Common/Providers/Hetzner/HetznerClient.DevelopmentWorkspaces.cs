@@ -75,10 +75,15 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
         using var doc = await WorkspaceRequestAsync(HttpMethod.Get, path, null, ct);
         if (doc is null) return;
         var ip = doc.RootElement.GetProperty("primary_ip");
+        if (NumericJsonId(ip.GetProperty("id")) != NumericWorkspaceId(id))
+            throw new InvalidOperationException("Provider IPv4 identity differs from the recorded workspace ID.");
         RequireWorkspaceOwnership(WorkspaceLabels(ip), labels);
         if (ip.TryGetProperty("assignee_id", out var assigned) && assigned.ValueKind != JsonValueKind.Null)
             throw new InvalidOperationException("Refusing to delete an assigned workspace IPv4 address.");
         using var deleted = await WorkspaceRequestAsync(HttpMethod.Delete, path, null, ct);
+        using var verified = await WorkspaceRequestAsync(HttpMethod.Get, path, null, ct);
+        if (verified is not null)
+            throw new InvalidOperationException("Workspace IPv4 deletion has not been confirmed.");
     }
 
     public async Task<WorkspaceCloudImage?> GetWorkspaceImageAsync(string id, CancellationToken ct)

@@ -47,11 +47,35 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public string? LocalDeleteIpId { get; set; }
         public string? LocalDeleteFirewallId { get; set; }
         public string? LocalDeleteAllocationId { get; set; }
+        public bool Force { get; set; }
+        public bool ForceTargetsCaptured { get; set; }
+        public List<ForceDeleteTarget> ForceTargets { get; set; } = [];
+        public List<WorkspaceCloudAction> ForcePreviousActions { get; set; } = [];
+        public int ForceVmIndex { get; set; }
+        public int ForceVmPhase { get; set; }
+        public WorkspaceCloudAction? ForceAction { get; set; }
+        public string? ForceVolumeId { get; set; }
+        public bool ForceVolumeDone { get; set; }
         public bool RepositoryCredentialRevoked { get; set; }
         public long? T3SnapshotSequence { get; set; }
         public WorkspaceRuntimeRejection? LastRuntimeRejection { get; set; }
         public WorkspaceRuntimeRejection? LastRuntimeRecoveryRejection { get; set; }
         public DevelopmentWorkspaceGitRecoverySource? GitRecovery { get; set; }
+    }
+    private sealed class ForceDeleteTarget
+    {
+        public string VmId { get; set; } = "";
+        public long Generation { get; set; }
+        public string Kind { get; set; } = "";
+        public string? ServerId { get; set; }
+        public string? IpId { get; set; }
+        public string? FirewallId { get; set; }
+        public string? AllocationOperationId { get; set; }
+        public string Region { get; set; } = "";
+        public string Sku { get; set; } = "";
+        public string ProviderImage { get; set; } = "";
+        public string? IpAddress { get; set; }
+        public bool IpOwnershipSecured { get; set; }
     }
 
     public async Task<bool> ProcessNextAsync(CancellationToken ct)
@@ -108,7 +132,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 {
                     if (op.Kind == "delete-workspace")
                     {
-                        RecordDeleteFailure(op, vm, error);
+                        RecordDeleteFailure(op, vm, error, operationEvidence?.Force == true);
                         return;
                     }
                     var recoveryError = error is DevelopmentWorkspaceException { Code:

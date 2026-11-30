@@ -621,6 +621,20 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ForceDeleteRequiresOrganizationMemberDestructiveAuthorization()
+    {
+        using var client = Client(token);
+        var workspace = await Create(client);
+        using var denied = await client.DeleteAsync($"{Root}/{workspace.Id}?organizationId=org&force=true");
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        var unchanged = await client.GetFromJsonAsync<DevelopmentWorkspaceResponse>(
+            $"{Root}/{workspace.Id}?organizationId=org");
+        Assert.Equal("stopped", unchanged!.Phase);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.DeleteAsync($"{Root}/{workspace.Id}?organizationId=other&force=true")).StatusCode);
+    }
+
+    [Fact]
     public async Task CreateStartsPrimaryOnlyWhenExplicitlyRequestedAndRetryDoesNotQueueAnotherStart()
     {
         using var client = Client(token);

@@ -1298,6 +1298,211 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ForceDeleteDestroysStaleLocalVpsDiskAndKeepsQuotaUntilAbsenceIsVerified()
+    {
+        var (workspace, vm, start) = await SeedForceDeleteAsync(externalStorage: false);
+        cloud.AllowProvisioning = true;
+        cloud.RejectVolumeApis = true;
+        cloud.Servers["server-owned"] = cloud.Server(ComputeLabels(workspace, vm));
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 0, ComputeLabels(workspace, vm));
+        db.DevelopmentWorkspaceGatewayRoutes.Add(new()
+        {
+            Id = "force-route", OrganizationId = "org", WorkspaceId = workspace.Id, VmId = vm.Id,
+            Generation = vm.Generation, Service = "t3", LoopbackPort = 8080,
+            RegisteredAt = clock.GetUtcNow(), ExpiresAt = clock.GetUtcNow().AddMinutes(5)
+        });
+        db.DevelopmentWorkspaceGatewaySessions.Add(new()
+        {
+            Id = "force-session", OrganizationId = "org", WorkspaceId = workspace.Id, VmId = vm.Id,
+            Generation = vm.Generation, Service = "t3", LaunchDigest = "force-launch", SessionDigest = "force-session",
+            LaunchExpiresAt = clock.GetUtcNow().AddMinutes(1), SessionExpiresAt = clock.GetUtcNow().AddMinutes(5)
+        });
+        db.DevelopmentWorkspaceTaskLeases.Add(new()
+        {
+            Id = "force-task-lease", WorkspaceId = workspace.Id, VmId = vm.Id, TaskId = "running-task",
+            Generation = vm.Generation, Status = "active", ExpiresAt = clock.GetUtcNow().AddMinutes(5),
+            CreatedAt = clock.GetUtcNow(), UpdatedAt = clock.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        var deleting = await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        Assert.Equal("deleting", deleting.VolumeStatus);
+        Assert.Equal("failed", (await CurrentOperation(start.Id)).Status);
+        var deletion = await CurrentOperation((await CurrentVm(vm.Id)).OperationId!);
+        Assert.Equal("pending", deletion.Status);
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+
+        await ProcessForceDeletionAsync(deletion.Id);
+
+        var deleted = await CurrentWorkspace(workspace.Id);
+        Assert.Equal("deleted", deleted.VolumeStatus);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Contains("server-owned", cloud.DeletedServers);
+        Assert.Contains("ip-owned", cloud.DeletedIps);
+        Assert.Contains("firewall-owned", cloud.DeletedFirewalls);
+        Assert.Equal(0, cloud.VolumeApiCalls);
+        Assert.Empty(await db.DevelopmentWorkspaceGatewayRoutes.ToListAsync());
+        Assert.Empty(await db.DevelopmentWorkspaceGatewaySessions.ToListAsync());
+        Assert.Empty(await db.DevelopmentWorkspaceTaskLeases.ToListAsync());
+        Assert.Empty(await lifecycle.ListAsync("org", default));
+        var detailed = await lifecycle.GetAsync(workspace.Id, "org", default);
+        Assert.Equal(0m, lifecycle.ToResponse(detailed!).EstimatedMonthlyCompute);
+        Assert.Equal(0m, lifecycle.ToResponse(detailed!).EstimatedMonthlyStorage);
+        var audit = JsonDocument.Parse((await CurrentOperation(deletion.Id)).ProviderEvidenceJson!);
+        Assert.Equal("operator", audit.RootElement.GetProperty("requestedBy").GetString());
+        Assert.Equal("provider-absence-confirmed", audit.RootElement.GetProperty("outcome").GetString());
+        Assert.DoesNotContain("server-owned", audit.RootElement.GetRawText());
+    }
+
+    [Fact]
+    public async Task ForceDeleteCancelsQueuedFilesystemJobsAndWaitsForRunningJobsBeforeProviderCleanup()
+    {
+        var (workspace, vm, _) = await SeedForceDeleteAsync(externalStorage: false, key: "force-filesystem");
+        cloud.AllowProvisioning = true;
+        cloud.Servers["server-owned"] = cloud.Server(ComputeLabels(workspace, vm));
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 0, ComputeLabels(workspace, vm));
+        vm.SshHostKeyGeneration = vm.Generation;
+        vm.SshHostKeyFingerprint = "SHA256:filesystem-fixture";
+        var queued = new DevelopmentWorkspaceFilesystemJob
+        {
+            Id = "queued-fs-force", OrganizationId = workspace.OrganizationId, WorkspaceId = workspace.Id, VmId = vm.Id,
+            Generation = vm.Generation, Kind = DevelopmentWorkspaceFilesystemJobKinds.DiskUsage,
+            IdempotencyKey = "queued-force-key", RequestDigest = "queued-force-digest", ActorId = "actor",
+            CreatedAt = clock.GetUtcNow(), UpdatedAt = clock.GetUtcNow(), ExpiresAt = clock.GetUtcNow().AddHours(1)
+        };
+        var running = new DevelopmentWorkspaceFilesystemJob
+        {
+            Id = "running-fs-force", OrganizationId = workspace.OrganizationId, WorkspaceId = workspace.Id, VmId = vm.Id,
+            Generation = vm.Generation, Kind = DevelopmentWorkspaceFilesystemJobKinds.DiskUsage, State = "running",
+            IdempotencyKey = "running-force-key", RequestDigest = "running-force-digest", ActorId = "actor",
+            StartedAt = clock.GetUtcNow(), CreatedAt = clock.GetUtcNow(), UpdatedAt = clock.GetUtcNow(),
+            ExpiresAt = clock.GetUtcNow().AddHours(1)
+        };
+        db.DevelopmentWorkspaceFilesystemJobs.AddRange(queued, running);
+        await db.SaveChangesAsync();
+
+        await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        Assert.Equal("cancelled", (await db.DevelopmentWorkspaceFilesystemJobs.SingleAsync(x => x.Id == queued.Id)).State);
+        Assert.True((await db.DevelopmentWorkspaceFilesystemJobs.SingleAsync(x => x.Id == running.Id)).CancelRequested);
+        var deletion = await CurrentOperation((await CurrentVm(vm.Id)).OperationId!);
+
+        Assert.True(await Processor().ProcessNextAsync(default));
+        Assert.Equal("force-wait-filesystem-jobs", (await CurrentOperation(deletion.Id)).Step);
+        Assert.Empty(cloud.DeletedServers);
+
+        Assert.Equal(running.Id, (await lifecycle.RunningFilesystemJobsAsync(default)).Single().Id);
+        await Processor().FilesystemNextAsync(default);
+        Assert.Equal("deleting", (await CurrentVm(vm.Id)).Phase);
+        Assert.Equal("running", (await db.DevelopmentWorkspaceFilesystemJobs.SingleAsync(x => x.Id == running.Id)).State);
+        Assert.Equal("fs-job-cancel", runtime.Actions[^1]);
+        Assert.Empty(cloud.DeletedServers);
+
+        runtime.FilesystemResult = ScanResult([], 11, 22);
+        await Processor().FilesystemNextAsync(default);
+        Assert.Equal("succeeded", (await db.DevelopmentWorkspaceFilesystemJobs.SingleAsync(x => x.Id == running.Id)).State);
+        await ProcessForceDeletionAsync(deletion.Id);
+        Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
+        Assert.Contains("server-owned", cloud.DeletedServers);
+    }
+
+    [Fact]
+    public async Task ForceDeleteCompletesFailedStartThatNeverAllocatedProviderResources()
+    {
+        var (workspace, vm, _) = await SeedForceDeleteAsync(externalStorage: false);
+        vm.ProviderServerId = null; vm.ProviderIpId = null; vm.IpAddress = null; vm.ProviderFirewallId = null;
+        await db.SaveChangesAsync();
+        cloud.AllowProvisioning = true;
+
+        await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        var deletion = await CurrentOperation((await CurrentVm(vm.Id)).OperationId!);
+        await ProcessForceDeletionAsync(deletion.Id);
+
+        Assert.Empty(cloud.DeletedServers);
+        Assert.Empty(cloud.DeletedIps);
+        Assert.Empty(cloud.DeletedFirewalls);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
+    }
+
+    [Fact]
+    public async Task ForceDeleteDiscoversPartiallyAllocatedFirewallAndRemovesRecordedRetainedVolumeWhenVmIsGone()
+    {
+        var (workspace, vm, _) = await SeedForceDeleteAsync(externalStorage: true);
+        cloud.AllowProvisioning = true;
+        workspace.ProviderVolumeId = "volume-retained";
+        workspace.VolumeFilesystemUuid = "filesystem-retained";
+        workspace.VolumeStatus = "retained";
+        cloud.Volume = new("volume-retained", "retained", 20, "nbg1", null, "ext4", "fixture-device", VolumeLabels(workspace));
+        vm.ProviderServerId = "provider-vm-missing";
+        vm.ProviderIpId = "ip-owned";
+        vm.ProviderFirewallId = null;
+        await db.SaveChangesAsync();
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 0, ComputeLabels(workspace, vm));
+
+        await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        var deletion = await CurrentOperation((await CurrentVm(vm.Id)).OperationId!);
+        await ProcessForceDeletionAsync(deletion.Id);
+
+        Assert.Contains("ip-owned", cloud.DeletedIps);
+        Assert.Contains("firewall-owned", cloud.DeletedFirewalls);
+        Assert.Contains("volume-retained", cloud.DeletedVolumes);
+        Assert.Null(cloud.Volume);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
+    }
+
+    [Fact]
+    public async Task ForceDeletePreservesResourcesOnOwnershipMismatchAndRetriesAmbiguousServerDelete()
+    {
+        var (workspace, vm, _) = await SeedForceDeleteAsync(externalStorage: false);
+        cloud.AllowProvisioning = true;
+        var labels = ComputeLabels(workspace, vm);
+        cloud.Servers["server-mismatch"] = cloud.Server(new Dictionary<string, string>(labels)
+            { ["workspace"] = "different-workspace" }) with { Id = "server-mismatch" };
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 0, labels);
+        vm.ProviderServerId = "server-mismatch";
+        await db.SaveChangesAsync();
+
+        await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        var deletion = await CurrentOperation((await CurrentVm(vm.Id)).OperationId!);
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            var current = await CurrentOperation(deletion.Id);
+            if (current.Status is "failed" or "completed") break;
+            if (current.LeaseExpiresAt is { } retryAt && retryAt > clock.GetUtcNow())
+            {
+                clock.Advance(retryAt - clock.GetUtcNow());
+                continue;
+            }
+            Assert.True(await Processor().ProcessNextAsync(default),
+                $"Delete stopped at {current.Step}/{current.Status}/{current.ErrorCode}: {current.ErrorMessage}");
+        }
+        Assert.Equal("failed", (await CurrentOperation(deletion.Id)).Status);
+        Assert.Equal("workspace_force_delete_ownership_mismatch", (await CurrentVm(vm.Id)).ErrorCode);
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Empty(cloud.DeletedServers);
+        Assert.Empty(cloud.DeletedFirewalls);
+        Assert.Contains("server-mismatch", cloud.Servers.Keys);
+
+        // A separate owned workspace verifies response-loss retry after the provider has deleted its VPS.
+        (workspace, vm, _) = await SeedForceDeleteAsync(externalStorage: false, key: "force-ambiguous");
+        cloud.Servers["server-owned"] = cloud.Server(ComputeLabels(workspace, vm));
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 0, ComputeLabels(workspace, vm));
+        cloud.LoseDeleteServerResponse = true;
+        await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        deletion = await CurrentOperation((await CurrentVm(vm.Id)).OperationId!);
+        for (var attempt = 0; attempt < 20 && cloud.DeleteServerAttempts == 0; attempt++)
+            Assert.True(await Processor().ProcessNextAsync(default));
+        Assert.Equal("pending", (await CurrentOperation(deletion.Id)).Status);
+            Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Contains("server-owned", cloud.DeletedServers);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await ProcessForceDeletionAsync(deletion.Id);
+        Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
+    [Fact]
     public Task PermanentDeleteReconcilesLostResponseWithoutTouchingSiblingResources() =>
         VerifyPermanentDeletionAsync(loseResponse: true);
 
@@ -1431,6 +1636,51 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             VolumeLabels(workspace));
         await db.SaveChangesAsync();
         return workspace;
+    }
+
+    private async Task<(DevelopmentWorkspace Workspace, DevelopmentWorkspaceVm Vm, DevelopmentWorkspaceOperation Start)>
+        SeedForceDeleteAsync(bool externalStorage, string key = "force-fixture")
+    {
+        var workspace = await lifecycle.CreateAsync(
+            new("org", "Force fixture " + key, "image", "standard", "plan", externalStorage ? 20 : 0, key,
+                StartPrimaryVm: true, ExternalStorage: externalStorage), "actor", default);
+        var vm = await db.DevelopmentWorkspaceVms.SingleAsync(x => x.WorkspaceId == workspace.Id);
+        var start = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == vm.OperationId);
+        start.Status = "failed";
+        vm.Phase = "blocked";
+        vm.DesiredState = "running";
+        vm.ComputeReserved = true;
+        vm.ErrorCode = "workspace_reconciliation_required";
+        vm.ProviderServerId = "server-owned";
+        vm.ProviderIpId = "ip-owned";
+        vm.IpAddress = "198.51.100.10";
+        vm.ProviderFirewallId = "firewall-owned";
+        if (externalStorage)
+        {
+            workspace.ProviderVolumeId = "volume-retained";
+            workspace.VolumeFilesystemUuid = "filesystem-retained";
+            workspace.VolumeStatus = "retained";
+        }
+        await db.SaveChangesAsync();
+        return (workspace, vm, start);
+    }
+
+    private async Task ProcessForceDeletionAsync(string operationId)
+    {
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            var operation = await CurrentOperation(operationId);
+            if (operation.Status == "completed") return;
+            Assert.NotEqual("failed", operation.Status);
+            if (operation.LeaseExpiresAt is { } expiration && expiration > clock.GetUtcNow())
+            {
+                clock.Advance(expiration - clock.GetUtcNow());
+                continue;
+            }
+            Assert.True(await Processor().ProcessNextAsync(default),
+                $"Force delete {operationId} stopped at {operation.Step}/{operation.Status}.");
+        }
+        Assert.Fail($"Force delete {operationId} did not complete.");
     }
 
     [Theory]
