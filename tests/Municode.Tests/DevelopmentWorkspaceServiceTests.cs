@@ -764,7 +764,10 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
     [InlineData(CloudProvider.Hetzner, "ubuntu-24.04")]
     [InlineData(CloudProvider.Hetzner, "")]
     [InlineData(CloudProvider.Vultr, "ubuntu-24.04")]
-    public async Task StockUbuntuImageNameIsRejectedBeforeAdmissionWithProviderSpecificReason(
+    [InlineData(CloudProvider.Hetzner, "00123")]
+    [InlineData(CloudProvider.DigitalOcean, "00123")]
+    [InlineData(CloudProvider.Vultr, "00123")]
+    public async Task NonCanonicalStockUbuntuImageIdsAreRejectedBeforeAdmission(
         CloudProvider provider, string imageId)
     {
         (await db.ProviderAccounts.SingleAsync()).ProviderType = provider;
@@ -776,11 +779,11 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
         var selections = await Service().GetSelectionsAsync("org", null, default);
         Assert.DoesNotContain(selections.Options, option => option.PlanId == "plan");
         Assert.Contains(selections.UnavailablePlans!, plan =>
-            plan.PlanId == "plan" && plan.Reason.Contains("positive numeric provider image ID", StringComparison.Ordinal));
+            plan.PlanId == "plan" && plan.Reason.Contains("canonical positive numeric provider image ID", StringComparison.Ordinal));
 
         var error = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() => Workspace());
         Assert.Equal("workspace_image_invalid", error.Code);
-        Assert.Contains("positive numeric image ID", error.Message);
+        Assert.Contains("canonical positive numeric image ID", error.Message);
         Assert.Empty(await db.DevelopmentWorkspaces.ToListAsync());
     }
 

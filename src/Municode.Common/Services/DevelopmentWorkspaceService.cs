@@ -531,7 +531,7 @@ public sealed partial class DevelopmentWorkspaceService(
                 : "Image must be explicitly enabled and runtime-qualified with an amd64 manifest.");
         if (image.IsStockUbuntu() && string.IsNullOrWhiteSpace(image.ProviderImageId))
             throw Invalid("workspace_image_invalid",
-                "Stock Ubuntu requires the provider's positive numeric image ID in DevelopmentWorkspaces:Images:ProviderImageId.");
+                "Stock Ubuntu requires the provider's canonical positive numeric image ID in DevelopmentWorkspaces:Images:ProviderImageId.");
         if (!EligibleImage(image, forNewWorkspace))
             throw Invalid("workspace_image_invalid", forNewWorkspace
                 ? "New dev environments require an enabled, runtime-qualified amd64 T3 Connect image approved for creation."
@@ -543,7 +543,7 @@ public sealed partial class DevelopmentWorkspaceService(
         if (plan is not null && image.IsStockUbuntu()
             && !ValidStockUbuntuProviderImageId(image.ProviderImageId, plan.ProviderAccount.ProviderType))
             throw Invalid("workspace_image_invalid",
-                "Stock Ubuntu requires the provider's positive numeric image ID in DevelopmentWorkspaces:Images:ProviderImageId.");
+                "Stock Ubuntu requires the provider's canonical positive numeric image ID in DevelopmentWorkspaces:Images:ProviderImageId.");
         if (plan is null || !EligiblePlan(organizationId, image, profile, new SelectionPlan(
                 plan.Id, plan.Name, plan.OrganizationId, plan.ProviderAccountId, plan.Region, plan.Sku, plan.BuildPlatform,
                 plan.Enabled, plan.ProviderAccount.Name, plan.ProviderAccount.OrganizationId,

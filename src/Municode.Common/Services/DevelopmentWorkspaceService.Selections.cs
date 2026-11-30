@@ -115,7 +115,7 @@ public sealed partial class DevelopmentWorkspaceService
             return $"No compatible image and profile are configured for this plan under {DevelopmentWorkspaceOptions.SectionName}.";
         if (regionalImages.Any(image => image.IsStockUbuntu()
                 && !ValidStockUbuntuProviderImageId(image.ProviderImageId, plan.ProviderType)))
-            return "The stock Ubuntu image needs a positive numeric provider image ID for this provider.";
+            return "The stock Ubuntu image needs a canonical positive numeric provider image ID for this provider.";
         if (regionalImages.Any(image => string.IsNullOrWhiteSpace(image.ProviderImageId)))
             return "The qualified image needs a provider image ID in DevelopmentWorkspaces:Images.";
 
@@ -187,6 +187,8 @@ public sealed partial class DevelopmentWorkspaceService
     private static bool ValidStockUbuntuProviderImageId(string? imageId, CloudProvider provider)
     {
         if (imageId is null || !long.TryParse(imageId, NumberStyles.None, CultureInfo.InvariantCulture, out var id) || id <= 0)
+            return false;
+        if (!string.Equals(id.ToString(CultureInfo.InvariantCulture), imageId, StringComparison.Ordinal))
             return false;
         return provider != CloudProvider.Vultr
             || imageId.Length <= 9 && int.TryParse(imageId, NumberStyles.None, CultureInfo.InvariantCulture, out _);
