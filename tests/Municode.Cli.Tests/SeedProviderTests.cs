@@ -13,6 +13,36 @@ namespace Municode.Cli.Tests;
 public sealed class SeedProviderTests
 {
     [Theory]
+    [InlineData("hetzner", true)]
+    [InlineData("digitalocean", false)]
+    [InlineData("vultr", false)]
+    public async Task ProviderCloudInitClearsHetznerRootExpiryWithoutChangingOtherProvidersOrSshHardening(
+        string provider, bool clearExpiredRootPassword)
+    {
+        var handler = new ProviderHandler(provider);
+        using var subject = new SeedProvider(provider, "synthetic-credential", handler);
+        var quote = await subject.QuoteAsync(
+            Selection(provider), new string('a', 32), false, CancellationToken.None);
+        await subject.CreateServerAsync(
+            State(provider, quote), "ssh-ed25519 AAAAsynthetic municode-seed", CancellationToken.None);
+
+        using var request = JsonDocument.Parse(handler.CreateBodies.Single());
+        var userData = request.RootElement.GetProperty("user_data").GetString()!;
+        var cloudInit = provider == "vultr"
+            ? Encoding.UTF8.GetString(Convert.FromBase64String(userData))
+            : userData;
+
+        Assert.Contains("ssh_authorized_keys:\n      - ssh-ed25519 AAAAsynthetic municode-seed", cloudInit);
+        Assert.Contains("disable_root: false", cloudInit);
+        Assert.Contains("ssh_pwauth: false", cloudInit);
+        Assert.DoesNotContain("ssh_pwauth: true", cloudInit);
+        if (clearExpiredRootPassword)
+            Assert.Contains("runcmd:\n  - 'chage -d \"$(date +%F)\" root'", cloudInit);
+        else
+            Assert.DoesNotContain("chage", cloudInit);
+    }
+
+    [Theory]
     [InlineData("hetzner")]
     [InlineData("digitalocean")]
     [InlineData("vultr")]
