@@ -93,7 +93,7 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
         await AssertCode("workspace_policy_invalid", () => Service().CreateAsync(Create("External", "external"), "actor", default));
         policy.VolumeMonthlyRatePerGb = .1m;
         var retained = await Service().CreateAsync(Create("External", "external"), "actor", default);
-        Assert.Equal(1, retained.StorageLayout);
+        Assert.Equal(2, retained.StorageLayout);
         Assert.Equal(2, Service().ToResponse(retained).EstimatedMonthlyStorage);
     }
 

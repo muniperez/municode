@@ -52,7 +52,7 @@ public sealed partial class DevelopmentWorkspaceApiTests
         Assert.Equal(HttpStatusCode.Created, replayResponse.StatusCode);
         var replay = (await replayResponse.Content.ReadFromJsonAsync<DevelopmentWorkspaceResponse>())!;
         Assert.Equal(workspace.Id, replay.Id);
-        Assert.Equal(1, replay.StorageLayout);
+        Assert.Equal(2, replay.StorageLayout);
         Assert.Equal(90, replay.IdleTimeoutMinutes);
         Assert.Equal(HttpStatusCode.BadRequest, (await owner.PutAsJsonAsync(settings, new { })).StatusCode);
 

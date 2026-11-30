@@ -754,6 +754,7 @@ SCRATCH_ROOT = "/var/lib/municode-scratch"
 # Storage layout 2: checkouts live on the VM disk and are bind-mounted at /workspace/repos.
 LOCAL_ROOT = "/var/lib/municode-local"
 SYSTEM_DISK_ROOT = "/var/lib/workspaces-local"
+RETAINED_ROOT = "/var/lib/municode/retained"
 LOCAL_FILESYSTEMS = ("ext4", "xfs", "btrfs")
 LAYOUT_MARKER = ".workspaces-layout.json"
 CHECKPOINT_STORE = ".workspaces-checkpoints"
@@ -990,7 +991,11 @@ class Linux:
         return str(device.resolve())
 
     def mounted_source(self):
-        result = subprocess.run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "SOURCE,FSTYPE"],
+        return self.mount_source(self.workspace)
+
+    @staticmethod
+    def mount_source(path):
+        result = subprocess.run(["findmnt", "-rn", "-M", str(path), "-o", "SOURCE,FSTYPE"],
                                 capture_output=True, text=True, timeout=5)
         require(result.returncode in (0, 1), "Cannot inspect mount")
         if result.returncode == 0:
@@ -999,17 +1004,28 @@ class Linux:
             return str(Path(source).resolve())
         return None
 
+    @staticmethod
+    def _mount_table():
+        rows = []
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            fields = line.split(" ")
+            if len(fields) > 4:
+                rows.append((fields[2], _unescape_mount(fields[3]), _unescape_mount(fields[4])))
+        return rows
+
     def verify_workspace_mount(self):
         if self.local_only():
             self.verify_local_mount(writable=True)
+            return
+        if self.local_layout():
+            self.verify_local_mount(writable=True)
+            self.verify_repos_mount()
             return
         claim = self.config["volume"]
         source = self.mounted_source()
         require(source is not None, "Retained volume is not mounted")
         require(source == str(self.volume_device(claim).resolve(strict=True)), "Unexpected mount device")
         self.verify_owner(claim)
-        if self.local_layout():
-            self.verify_repos_mount()
 
     def local_layout(self):
         return self.config.get("storageLayout") == 2
@@ -1021,7 +1037,6 @@ class Linux:
         root = Path(SYSTEM_DISK_ROOT)
         require(self.config.get("localReposRoot", str(root / "repos")) == str(root / "repos"),
                 "Unexpected local repository root")
-        require(not self.config.get("volume"), "Local-only workspace cannot claim a volume")
         require(root.resolve() == root and not root.is_symlink(), "Unsafe local workspace directory")
         root.mkdir(mode=0o755, parents=True, exist_ok=True)
         info = root.lstat()
@@ -1034,7 +1049,7 @@ class Linux:
 
     def local_marker(self, root, create=False):
         path = root / LAYOUT_MARKER
-        expected = dict(schemaVersion=1, storageLayout=3, vmId=self.config["vmId"],
+        expected = dict(schemaVersion=1, storageLayout=self.config["storageLayout"], vmId=self.config["vmId"],
                         generation=self.config["generation"], kind="primary")
         if os.path.lexists(path):
             info = path.lstat()
@@ -1065,8 +1080,17 @@ class Linux:
         require((writable is None or ("rw" if writable else "ro") in options) and
                 "nodev" in options and "nosuid" in options, "Local workspace mount options are unsafe")
         # A nested mount could redirect any writer away from the system disk.
-        targets = run(["findmnt", "-rn", "-R", "-M", str(self.workspace), "-o", "TARGET"], timeout=5).splitlines()
-        require(targets == [str(self.workspace)], "Local workspace has unexpected nested mounts")
+        targets = set(run(["findmnt", "-rn", "-R", "-M", str(self.workspace), "-o", "TARGET"],
+                          timeout=5).splitlines())
+        expected = {str(self.workspace)}
+        if self.local_layout() and os.path.ismount(self.workspace / "repos"):
+            expected.add(str(self.workspace / "repos"))
+        try:
+            expected |= {point for point in scratch_bind_mounts(self._mount_table(), SCRATCH_ROOT)
+                         if point.startswith(str(self.workspace).rstrip("/") + "/")}
+        except OSError:
+            require(not self.local_layout(), "Cannot inspect local workspace mounts")
+        require(targets == expected, "Local workspace has unexpected nested mounts")
 
     def mount_local(self, create=False, readonly=False):
         root = self.system_disk_root()
@@ -1099,7 +1123,8 @@ class Linux:
         live = os.stat(mountpoint, follow_symlinks=False)
         local = os.stat(Path(LOCAL_ROOT) / "repos", follow_symlinks=False)
         require((live.st_dev, live.st_ino) == (local.st_dev, local.st_ino) and
-                live.st_dev != os.stat(self.workspace).st_dev, "Checkout mount is not the VM-disk checkout tree")
+                live.st_dev == os.stat(self.workspace).st_dev,
+                "Checkout mount is not on the VPS system disk")
         options = run(["findmnt", "-rn", "-M", str(mountpoint), "-o", "OPTIONS"], timeout=5).split(",")
         require((writable is None or ("rw" if writable else "ro") in options) and
                 "nodev" in options and "nosuid" in options,
@@ -1112,14 +1137,15 @@ class Linux:
         info = os.lstat(root)
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid(), "Unsafe local checkout directory")
         os.chmod(root, 0o700)
-        require(info.st_dev != os.stat(self.workspace).st_dev, "Local checkouts must not use the retained volume")
+        require(info.st_dev == os.stat(self.workspace).st_dev,
+                "Local checkouts must use the VPS system disk")
         require(run(["findmnt", "-rn", "-T", str(root), "-o", "FSTYPE"], timeout=5) in LOCAL_FILESYSTEMS,
                 "Unsupported local checkout filesystem")
         return root
 
     def layout_marker(self, create=False, initial_checkpoint=None):
-        """Binds the volume to layout 2 so an older image or layout never writes checkouts into it."""
-        path = self.workspace / LAYOUT_MARKER
+        """Binds the retained volume to layout 2 without putting workspace data on it."""
+        path = Path(RETAINED_ROOT) / LAYOUT_MARKER
         claim = self.config["volume"]
         expected = dict(schemaVersion=1, storageLayout=2, workspaceId=claim["owner"]["workspaceId"],
                         providerVolumeId=claim["providerVolumeId"], filesystemUuid=claim["filesystemUuid"])
@@ -1140,19 +1166,81 @@ class Linux:
         atomic_json(path, value)
         return value
 
-    def attach_repos(self, restore=True):
+    def ensure_checkpoint_layout(self):
+        self.verify_retained_mount()
+        marker_path = Path(RETAINED_ROOT) / LAYOUT_MARKER
+        if os.path.lexists(marker_path):
+            return self.layout_marker()
+        store = Path(RETAINED_ROOT) / CHECKPOINT_STORE
+        require(not os.path.lexists(store) or
+                (store.is_dir() and not store.is_symlink() and not any(store.iterdir())),
+                "Checkpoint store exists without its layout marker")
+        return self.layout_marker(create=True)
+
+    def has_verified_local_checkout(self, root, checkpoints):
+        repository_root = root / "repos"
+        try:
+            info = repository_root.lstat()
+        except FileNotFoundError:
+            return False
+        require(stat.S_ISDIR(info.st_mode), "Unsafe local checkout directory")
+        try:
+            lineage = checkpoints.read_lineage(str(root / "repos.lineage.json"))
+        except checkpoints.Failed as error:
+            raise Blocked("Local checkout lineage cannot be verified") from error
+        if lineage is None:
+            return False
+        require(checkpoints.same_volume(lineage, self.repos_binding()) and
+                (lineage["device"], lineage["rootIno"]) == (info.st_dev, info.st_ino),
+                "Local checkout lineage does not match the retained volume")
+        return True
+
+    def record_initial_checkpoint(self, checkpoint_id):
+        marker = self.layout_marker()
+        if marker["initialCheckpoint"] is None:
+            atomic_json(Path(RETAINED_ROOT) / LAYOUT_MARKER,
+                        dict(marker, initialCheckpoint=checkpoint_id))
+
+    def attach_repos(self, restore=True, readonly=False):
         """Restore or keep the VM-disk checkout tree, then mount it at /workspace/repos.
 
         Runs before T3 or any job can write. restore=False (boot-time service recovery) only
-        reattaches an existing tree whose lineage matches the current checkpoint."""
+        reattaches an existing tree whose lineage matches the current checkpoint. If the optional
+        retained volume is unavailable, the local tree remains mounted and usable without writing
+        to the unmounted volume's mountpoint."""
         mountpoint = self.workspace / "repos"
-        if os.path.ismount(mountpoint):
-            self.verify_repos_mount()
-            return dict(action="attached")
         import repo_checkpoint as checkpoints
+        if os.path.ismount(mountpoint):
+            self.verify_repos_mount(writable=not readonly)
+            root = self.local_root()
+            if self.has_verified_local_checkout(root, checkpoints):
+                return dict(action="attached")
+            repository_root = root / "repos"
+            require(not any(repository_root.iterdir()),
+                    "Unverified mounted checkout contains data; refusing to replace it")
+            require(restore and self.retained_is_verified(),
+                    "Empty checkout must wait for retained checkpoint restore")
+            run(["umount", str(mountpoint)], timeout=30)
+            require(not os.path.ismount(mountpoint), "Empty checkout mount did not detach")
+            require(not any(mountpoint.iterdir()), "Checkout mountpoint contains hidden data")
+            repository_root.rmdir()
         root = self.local_root()
-        store = self.workspace / CHECKPOINT_STORE
-        if os.path.lexists(self.workspace / LAYOUT_MARKER):
+        if not self.retained_is_verified():
+            repository_root = root / "repos"
+            require(self.has_verified_local_checkout(root, checkpoints),
+                    "Retained checkpoint volume is unavailable and no verified local checkout exists")
+            run(["mount", "--bind", str(repository_root), str(mountpoint)])
+            try:
+                run(["mount", "-o", "remount,bind,nodev,nosuid," + ("ro" if readonly else "rw"),
+                     str(mountpoint)])
+                self.verify_repos_mount(writable=not readonly)
+            except (Blocked, OSError):
+                run(["umount", str(mountpoint)], timeout=30)
+                raise
+            return dict(action="checkpoint_unavailable")
+        store = Path(RETAINED_ROOT) / CHECKPOINT_STORE
+        marker_path = Path(RETAINED_ROOT) / LAYOUT_MARKER
+        if os.path.lexists(marker_path):
             marker = self.layout_marker()
         else:
             require(restore, "Checkout storage requires bootstrap")
@@ -1169,11 +1257,12 @@ class Linux:
         except (checkpoints.Failed, checkpoints.Deferred) as error:
             raise Blocked("Checkout storage unavailable: " + error.reason) from error
         if marker["initialCheckpoint"] is None:
-            atomic_json(self.workspace / LAYOUT_MARKER, dict(marker, initialCheckpoint=result["checkpointId"]))
+            atomic_json(Path(RETAINED_ROOT) / LAYOUT_MARKER,
+                        dict(marker, initialCheckpoint=result["checkpointId"]))
         run(["mount", "--bind", str(root / "repos"), str(mountpoint)])
         try:
-            run(["mount", "-o", "remount,bind,nodev,nosuid", str(mountpoint)])
-            self.verify_repos_mount()
+            run(["mount", "-o", "remount,bind,nodev,nosuid," + ("ro" if readonly else "rw"), str(mountpoint)])
+            self.verify_repos_mount(writable=not readonly)
         except (Blocked, OSError):
             run(["umount", str(mountpoint)], timeout=30)
             raise
@@ -1325,10 +1414,11 @@ class Linux:
         Runs as root after every writer stopped; Git classification inside the engine drops to the
         coding user in this process's cgroup, never in the frozen work slice."""
         import repo_checkpoint as checkpoints
+        marker = self.ensure_checkpoint_layout()
         self.verify_repos_mount()
         root = self.local_root()
         try:
-            result = checkpoints.save(str(root / "repos"), str(self.workspace / CHECKPOINT_STORE),
+            result = checkpoints.save(str(root / "repos"), str(Path(RETAINED_ROOT) / CHECKPOINT_STORE),
                                       self.repos_binding(), str(root / "repos.lineage.json"),
                                       fenced=True, operation_id=operation)
         except (checkpoints.Failed, checkpoints.Deferred) as error:
@@ -1336,12 +1426,16 @@ class Linux:
         checkpoint = dict(checkpointId=result["checkpointId"], manifestSha256=result["manifestSha256"],
                           operationId=operation, binding=result["binding"], files=result["files"],
                           bytes=result["bytes"], durationMs=result["durationMs"])
+        if marker["initialCheckpoint"] is None:
+            self.record_initial_checkpoint(checkpoint["checkpointId"])
         self.verify_checkpoint(checkpoint, operation)
         return checkpoint
 
     def checkpoint_status(self):
         import repo_checkpoint as checkpoints
-        return checkpoints.status(str(self.workspace / CHECKPOINT_STORE))
+        if not self.retained_is_verified():
+            return dict(state="unavailable", reason="Retained checkpoint volume is not mounted and verified")
+        return checkpoints.status(str(Path(RETAINED_ROOT) / CHECKPOINT_STORE))
 
     def stop_periodic_checkpoints(self):
         """Ends a running periodic save. Later timer runs see the fence and exit before Git runs."""
@@ -1352,7 +1446,8 @@ class Linux:
     def verify_checkpoint(self, checkpoint, operation):
         """The final checkpoint is complete, bound to this writer and still the current one."""
         import repo_checkpoint as checkpoints
-        store = str(self.workspace / CHECKPOINT_STORE)
+        self.verify_retained_mount()
+        store = str(Path(RETAINED_ROOT) / CHECKPOINT_STORE)
         try:
             found = checkpoints.verify(store, self.repos_binding(), checkpoint["checkpointId"], operation)
         except checkpoints.Failed as error:
@@ -1364,7 +1459,9 @@ class Linux:
     def backup_scope(self):
         import repo_checkpoint as checkpoints
         try:
-            return LocalBackupScope(checkpoints.backup_files(str(self.workspace / CHECKPOINT_STORE)))
+            self.verify_retained_mount()
+            store = Path(RETAINED_ROOT) / CHECKPOINT_STORE
+            return LocalBackupScope(checkpoints.backup_files(str(store)), store)
         except (checkpoints.Failed, checkpoints.Deferred) as error:
             raise Blocked("Checkout checkpoint cannot be backed up: " + error.reason) from error
 
@@ -1374,8 +1471,10 @@ class Linux:
         The archive was extracted as root, but directory modes are not restored, so the store is
         made root-only again first. Only directories and regular files may be in it."""
         import repo_checkpoint as checkpoints
-        store = self.workspace / CHECKPOINT_STORE
-        require(not os.path.lexists(self.workspace / LAYOUT_MARKER), "Restore target already has a storage layout")
+        self.verify_retained_mount()
+        store = Path(RETAINED_ROOT) / CHECKPOINT_STORE
+        require(not os.path.lexists(Path(RETAINED_ROOT) / LAYOUT_MARKER),
+                "Restore target already has a storage layout")
         require(store.is_dir() and not store.is_symlink(), "Backup lacks the checkout checkpoint store")
         for path in (store, *store.rglob("*")):
             info = path.lstat()
@@ -1390,7 +1489,7 @@ class Linux:
         except (checkpoints.Failed, checkpoints.Deferred) as error:
             raise Blocked("Restored checkout checkpoint is unusable: " + error.reason) from error
         marker = self.layout_marker(create=True)
-        atomic_json(self.workspace / LAYOUT_MARKER, dict(marker, initialCheckpoint=result["checkpointId"]))
+        atomic_json(Path(RETAINED_ROOT) / LAYOUT_MARKER, dict(marker, initialCheckpoint=result["checkpointId"]))
         return dict(checkpointId=result["checkpointId"], manifestSha256=result["manifestSha256"],
                     adoptedFrom=result["adoptedFrom"], files=result["files"])
 
@@ -1420,17 +1519,74 @@ class Linux:
                 run(["umount", str(self.workspace)], timeout=10)
             raise
 
-    def verify_owner(self, claim):
+    def retained_is_verified(self):
+        try:
+            self.verify_retained_mount()
+            return True
+        except (Blocked, OSError, ValueError, subprocess.SubprocessError):
+            return False
+
+    def verify_retained_mount(self):
+        claim = self.config["volume"]
+        point = Path(RETAINED_ROOT)
+        source = self.mount_source(point)
+        require(source is not None, "Retained checkpoint volume is not mounted")
+        require(source == str(self.volume_device(claim).resolve(strict=True)),
+                "Unexpected retained checkpoint device")
+        self.verify_owner(claim, point)
+
+    def mount_retained(self, claim):
+        """Mount only the provider-identified checkpoint volume; never write through its bare mountpoint."""
+        device = self.probe_volume(claim)
+        point = Path(RETAINED_ROOT)
+        point.mkdir(mode=0o755, parents=True, exist_ok=True)
+        require(point.is_dir() and not point.is_symlink(), "Invalid retained checkpoint mountpoint")
+        source = self.mount_source(point)
+        if source is None:
+            require(not any(point.iterdir()), "Refuse writes to an unmounted retained mountpoint")
+            run(["mount", "-t", "ext4", "-o", "nodev,nosuid", device, str(point)])
+        else:
+            require(source == device, "Unexpected retained checkpoint device")
+        try:
+            if source is None:
+                require(self.mount_source(point) == device,
+                        "Mounted device differs from the verified retained volume")
+            marker = point / ".municode-volume.json"
+            if not marker.exists() and claim.get("initializeOwner") is True:
+                require(set(p.name for p in point.iterdir()) <= {"lost+found"} and
+                        (not (point / "lost+found").exists() or
+                         not any((point / "lost+found").iterdir())),
+                        "Ownership initialization requires an empty, separately provisioned volume")
+                atomic_json(marker, claim["owner"])
+            self.verify_owner(claim, point)
+        except (Blocked, OSError, ValueError):
+            if source is None:
+                run(["umount", str(point)], timeout=10)
+            raise
+
+    def try_mount_retained(self):
+        """Best effort for T3: optional checkpoint storage never blocks the local workspace."""
+        try:
+            claim = self.config["volume"]
+            if not self.volume_device(claim).exists():
+                return dict(state="unavailable", reason="Provider volume device is unavailable")
+            self.mount_retained(claim)
+            return dict(state="ready")
+        except (Blocked, OSError, ValueError, subprocess.SubprocessError) as error:
+            return dict(state="unavailable", reason=str(error)[:200])
+
+    def verify_owner(self, claim, mountpoint=None):
         require(all(claim.get("owner", {}).get(key) for key in
                     ("organizationId", "workspaceId", "providerAccountId", "location", "providerVolumeId"))
                 and claim["owner"]["providerVolumeId"] == claim["providerVolumeId"],
                 "Incomplete or inconsistent volume ownership claim")
-        marker = self.workspace / ".municode-volume.json"
+        mountpoint = Path(mountpoint or self.workspace)
+        marker = mountpoint / ".municode-volume.json"
         require(marker.is_file() and not marker.is_symlink(), "Missing volume ownership claim")
         info = marker.stat()
         require(info.st_uid == 0 and not info.st_mode & 0o022, "Unsafe volume ownership claim")
         require(json.loads(marker.read_text()) == claim["owner"], "Unexpected volume owner claim")
-        require(run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "UUID"], timeout=5) ==
+        require(run(["findmnt", "-rn", "-M", str(mountpoint), "-o", "UUID"], timeout=5) ==
                 claim["filesystemUuid"], "Mount is not the expected filesystem")
 
     def ephemeral(self):
@@ -1623,6 +1779,20 @@ class Linux:
             run(["mount", "-o", "remount,bind,rw,nodev,nosuid", str(self.workspace)])
             self.verify_local_mount(writable=True)
             return
+        if self.local_layout():
+            if not self.has_local_mount():
+                self.mount_local()
+            else:
+                self.verify_local_mount()
+            self.try_mount_retained()
+            run(["mount", "-o", "remount,bind,rw,nodev,nosuid", str(self.workspace)])
+            self.verify_local_mount(writable=True)
+            if os.path.ismount(self.workspace / "repos"):
+                run(["mount", "-o", "remount,bind,rw,nodev,nosuid", str(self.workspace / "repos")])
+                self.verify_repos_mount()
+            else:
+                self.attach_repos(restore=False)
+            return
         if self.config["kind"] == "primary":
             self.probe_volume(self.config["volume"])
             self.verify_owner(self.config["volume"])
@@ -1689,6 +1859,18 @@ class Linux:
             require(not unmounted, "Local-only workspace must remain on its VM")
             self.verify_local_mount(writable=False)
             self.verify_t3_stopped()
+            return
+        if self.local_layout():
+            self.verify_local_mount(writable=not unmounted)
+            if os.path.ismount(self.workspace / "repos"):
+                self.verify_repos_mount(writable=not unmounted)
+            elif not unmounted:
+                raise Blocked("Checkout mount is missing")
+            if unmounted:
+                require(self.mount_source(RETAINED_ROOT) is None,
+                        "Retained checkpoint volume is still mounted")
+            else:
+                self.verify_retained_mount()
             return
         result = subprocess.run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "OPTIONS"],
                                 capture_output=True, text=True, timeout=30)
@@ -1865,6 +2047,14 @@ class Linux:
             run(["mount", "-o", "remount,bind,ro,nodev,nosuid", str(self.workspace)])
             self.verify_local_mount(writable=False)
             return
+        if self.local_layout():
+            self.verify_repos_mount(writable=None)
+            run(["mount", "-o", "remount,bind,ro,nodev,nosuid", str(self.workspace / "repos")])
+            self.verify_repos_mount(writable=False)
+            os.sync()
+            run(["mount", "-o", "remount,bind,ro,nodev,nosuid", str(self.workspace)])
+            self.verify_local_mount(writable=False)
+            return
         if self.config["kind"] == "primary":
             expected = self.probe_volume(self.config["volume"])
             self.verify_owner(self.config["volume"])
@@ -1919,6 +2109,13 @@ class Linux:
         self.scratch_helper("unmount-all")
         if self.local_layout() and os.path.ismount(self.workspace / "repos"):
             run(["umount", str(self.workspace / "repos")])
+        if self.local_layout():
+            if self.mount_source(RETAINED_ROOT) is not None:
+                run(["umount", RETAINED_ROOT])
+            require(self.mount_source(RETAINED_ROOT) is None,
+                    "Retained checkpoint volume is still mounted")
+            self.verify_local_mount(writable=False)
+            return
         run(["umount", str(self.workspace)])
         result = subprocess.run(["findmnt", "-rn", "-M", str(self.workspace)],
                                 capture_output=True, timeout=30)
@@ -1946,7 +2143,7 @@ class Runtime:
                    "restore", "requireFreshBackup", "ignoredDataAcknowledged", "repositories",
                    "infrastructureUnits", "stopUnits", "forbiddenPaths",
                    "startServices", "observedTerminalInputs", "storageLayout", "checkpointIntervalSeconds",
-                   "migrateStorageLayout", "localReposRoot"}
+                   "localReposRoot"}
         require(not set(config) - allowed, "Unknown runtime configuration field; reject implicit credentials")
         require(config["kind"] in ("primary", "ephemeral"), "Invalid VM kind")
         require(config["uid"] == 2000 and config["gid"] == 2000, "Coding UID/GID must be 2000")
@@ -1961,9 +2158,6 @@ class Runtime:
         require("localReposRoot" not in config or self.local_only and
                 config["localReposRoot"] == str(Path(SYSTEM_DISK_ROOT) / "repos"), "Unexpected local repository root")
         require(self.local or "checkpointIntervalSeconds" not in config, "Checkpoint interval requires local checkouts")
-        require(type(config.get("migrateStorageLayout", False)) is bool and
-                (self.local or not config.get("migrateStorageLayout")),
-                "Storage layout migration requires local checkouts")
         checkpoint_interval(config)
         if config["kind"] == "ephemeral":
             require(not any(config.get(key) for key in
@@ -2327,9 +2521,11 @@ class Runtime:
                         operationId=operation, repositories=evidence, deletionEligible=False)
         if action == "bootstrap":
             require(self.s["phase"] in ("New", "Ready"), "Cannot bootstrap frozen runtime")
-            migrated = None
             if self.local_only:
                 self.adapter.mount_local(create=True)
+            elif self.local:
+                self.adapter.mount_local(create=True)
+                self.adapter.try_mount_retained()
             elif self.c["kind"] == "primary":
                 self.adapter.mount(self.c["volume"])
                 # Also rolls back a migration that never reached cutover, whatever the layout.
@@ -2339,14 +2535,13 @@ class Runtime:
             self.adapter.layout()
             if self.local:
                 # Restore or keep the checkout tree before Ready; a missing checkpoint blocks here.
-                self.adapter.attach_repos()
-                migrated = self.adapter.finish_layout_migration()
+                self.adapter.attach_repos(restore=self.s["phase"] == "New")
             if self.c["kind"] == "ephemeral":
                 self.git.prepare(self.c.get("repositories", []), self.c["workspace"])
             self.scratch("resume")  # Initial clones get their build-output mounts before T3 starts.
             self.s["phase"] = "Ready"
             self.save()
-            extra = dict(storageLayoutMigration=migrated) if migrated else {}
+            extra = {}
             if self.local_only:
                 extra["storageLayout"] = 3
             return self.receipt("BootstrapReady", operation, toolchainReinstalled=False, **extra)
@@ -2640,6 +2835,9 @@ class Runtime:
             return dict(state="Unavailable")
         interval = checkpoint_interval(self.c)
         result = dict(state="Missing", intervalSeconds=interval)
+        if value.get("state") == "unavailable":
+            return dict(result, state="Unavailable",
+                        reason=str(value.get("reason") or "Retained checkpoint volume is unavailable")[:200])
         if value.get("state") == "corrupt":
             return dict(result, state="Failed", reason=str(value.get("reason") or "Checkpoint store is corrupt")[:200])
         completed = value.get("completedAt") if value.get("state") == "ready" else None
@@ -2774,9 +2972,16 @@ class Runtime:
                 "Backup lacks the final checkout checkpoint")
         require(request.get("independentRecoveryKeyConfirmed") is True,
                 "Restore decryption must occur off VM with the independent recovery key")
-        self.adapter.mount(target)
+        if self.local:
+            self.adapter.mount_local(create=True)
+            self.adapter.mount_retained(target)
+        else:
+            self.adapter.mount(target)
         workspace = Path(self.c["workspace"])
-        require(set(p.name for p in workspace.iterdir()) <= {".municode-volume.json", "lost+found"},
+        allowed = {".municode-volume.json", "lost+found"}
+        if self.local:
+            allowed.add(LAYOUT_MARKER)
+        require(set(p.name for p in workspace.iterdir()) <= allowed,
                 "Restore target is not empty")
         lost = workspace / "lost+found"
         require(not lost.exists() or not any(lost.iterdir()), "Restore target lost+found is not empty")
@@ -2792,7 +2997,11 @@ class Runtime:
         require(not self.local_only, "Local-only workspace does not support retained-volume restore")
         require(self.c["kind"] == "primary" and self.s["phase"] == "RestoreReady" and
                 self.s["restoreOperation"] == operation, "No authenticated restore admission")
-        self.require_workspace()
+        if self.local:
+            self.adapter.verify_local_mount(writable=True)
+            self.adapter.verify_retained_mount()
+        else:
+            self.require_workspace()
         source = self.s["restoreSource"]
         target = self.c["volume"]
         workspace = Path(self.c["workspace"])
@@ -2809,8 +3018,9 @@ class Runtime:
                         continue  # Both name the source volume; the target has or gets its own.
                     require(Path(member.name).parts and Path(member.name).parts[0] != "lost+found",
                             "Archive contains filesystem metadata")
-                    require(not self.local or Path(member.name).parts[0] != CHECKPOINT_STORE or
-                            member.isfile() or member.isdir(), "Archive checkpoint store contains links")
+                    checkpoint_store_member = self.local and Path(member.name).parts[0] == CHECKPOINT_STORE
+                    require(not checkpoint_store_member or member.isfile() or member.isdir(),
+                            "Archive checkpoint store contains links")
                     if member.issym():
                         # Validate the destination without following the archived link target.
                         checked = tarfile.data_filter(member.replace(linkname="."), workspace)
@@ -2829,10 +3039,14 @@ class Runtime:
                                 "Archive hardlink targets volume ownership metadata")
                         require(linked_file.is_file() and not (workspace / member.linkname).is_symlink(),
                                 "Archive hardlink must reference an already restored regular file")
-                    archive.extract(member, workspace, filter="data")
+                    archive.extract(member, Path(RETAINED_ROOT) if checkpoint_store_member else workspace,
+                                    filter="data")
             for relative, expected in source["representativeHashes"].items():
-                file = workspace / relative
-                require(under(file, workspace) and not file.is_symlink() and
+                relative_path = Path(relative)
+                root = Path(RETAINED_ROOT) if relative_path.parts and relative_path.parts[0] == CHECKPOINT_STORE \
+                    else workspace
+                file = root / relative_path
+                require(under(file, root) and not file.is_symlink() and
                         file_hash(file) == expected, "Restored representative file hash mismatch")
             require(all(not path.exists() and not path.is_symlink() and
                         not any(parent in links for parent in path.parents) for path in links),
@@ -2883,39 +3097,46 @@ def file_hash(path):
     return result.hexdigest()
 
 
-BACKUP_EXCLUDED = (".municode-volume.json", "lost+found")
+BACKUP_EXCLUDED = (".municode-volume.json", "lost+found", LAYOUT_MARKER)
 
 
 class LocalBackupScope:
-    """What a storage layout 2 backup takes from the checkout side of the volume.
+    """Include only the committed checkpoint from the separate retained volume.
 
-    The checkout mount point is kept as an empty directory and never entered, even when nothing is
-    mounted on it. The checkpoint store contributes only the committed current checkpoint: its
-    pointer, manifest and objects. Unfinished saves, the lock, attempt status and older checkpoints
-    stay behind. The layout marker names the source volume; a restore writes its own."""
-    def __init__(self, checkpoint):
+    The VM-local workspace, including T3 state, home and live checkouts, is never archived.
+    The checkpoint store contributes only its current pointer, manifest and objects; unfinished
+    saves, the lock, attempt status, older checkpoints and source layout marker stay behind."""
+    def __init__(self, checkpoint, store_root):
         self.checkpoint_id = checkpoint["checkpointId"]
         self.manifest_sha = checkpoint["manifestSha256"]
         store = Path(CHECKPOINT_STORE)
+        self.store_root = Path(store_root)
         self.files = {store / name for name in checkpoint["files"]}
         self.directories = {store, *(store / name for name in checkpoint["directories"])} | \
             {parent for path in self.files for parent in path.parents if parent != Path(".")}
 
     def include(self, relative, info):
-        if relative == Path(LAYOUT_MARKER):
+        if relative == Path(LAYOUT_MARKER) or not relative.parts or relative.parts[0] != CHECKPOINT_STORE:
             return False
-        if relative.parts[0] != CHECKPOINT_STORE:
-            return True
         return relative in (self.directories if stat.S_ISDIR(info.st_mode) else self.files)
 
     def enter(self, relative):
-        return relative != Path("repos")
+        return relative == Path(CHECKPOINT_STORE)
+
+    def external_entries(self):
+        relative_paths = self.directories | self.files
+        entries = []
+        for relative in sorted(relative_paths, key=lambda path: path.as_posix()):
+            actual = self.store_root / relative.relative_to(Path(CHECKPOINT_STORE))
+            info = actual.lstat()
+            require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode),
+                    "Checkpoint archive contains unsupported entries")
+            entries.append((actual, relative))
+        return entries
 
 
 def backup_paths(source, scope=None):
-    """Sorted one-file-system walk (tarfile order). Nested mount points are kept as empty
-    directories, never entered: scratch build outputs and other mounts stay out of backups.
-    scope (a LocalBackupScope) further limits what a storage layout 2 backup contains."""
+    """Sorted one-filesystem walk; a LocalBackupScope limits layout 2 archives to checkpoints."""
     root = Path(source)
     info = root.lstat()
     device = info.st_dev
@@ -2944,6 +3165,9 @@ def write_backup_archive(source, stream, scope=None):
             relative = path.relative_to(source)
             archive.add(path, arcname="data" if relative == Path(".") else "data/" + relative.as_posix(),
                         recursive=False)
+        if scope is not None:
+            for path, relative in scope.external_entries():
+                archive.add(path, arcname="data/" + relative.as_posix(), recursive=False)
 
 
 def encrypt_archive(source, output, recipient, scope=None):
@@ -2968,6 +3192,8 @@ def validate_backup_tree(source, scope=None):
         mode = info.st_mode
         require(stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode),
                 "Backup contains unsupported live socket/device/FIFO")
+    if scope is not None:
+        scope.external_entries()
 
 
 def representative_hashes(root, scope=None):
@@ -2977,7 +3203,12 @@ def representative_hashes(root, scope=None):
     for path in files:
         first_per_category.setdefault(path.relative_to(root).parts[0], path)
     representatives = list(dict.fromkeys([*first_per_category.values(), *files]))[:64]
-    return {str(p.relative_to(root)): file_hash(p) for p in representatives}
+    result = {str(p.relative_to(root)): file_hash(p) for p in representatives}
+    if scope is not None:
+        for path, relative in scope.external_entries():
+            if stat.S_ISREG(path.lstat().st_mode) and len(result) < 64:
+                result[relative.as_posix()] = file_hash(path)
+    return result
 
 
 class SshArchive:
@@ -3083,14 +3314,19 @@ def checkpoint_periodic(config, state_dir, adapter=None, clock=time.time_ns):
         admit()
     except checkpoints.Deferred as error:
         return dict(action="skipped", reason=error.reason)
+    if adapter.try_mount_retained().get("state") != "ready":
+        return dict(action="unavailable", reason="Retained checkpoint volume is not mounted and verified")
+    marker = adapter.ensure_checkpoint_layout()
     attempt = adapter.checkpoint_status().get("lastAttempt")
     if isinstance(attempt, dict) and type(attempt.get("at")) is int and \
             0 <= clock() - attempt["at"] < interval * 10**9:
         return dict(action="skipped", reason="Checkpoint interval has not elapsed")
     adapter.verify_workspace_mount()
     root = adapter.local_root()
-    result = checkpoints.save(str(root / "repos"), str(adapter.workspace / CHECKPOINT_STORE),
+    result = checkpoints.save(str(root / "repos"), str(Path(RETAINED_ROOT) / CHECKPOINT_STORE),
                               adapter.repos_binding(), str(root / "repos.lineage.json"), admit=admit)
+    if marker["initialCheckpoint"] is None:
+        adapter.record_initial_checkpoint(result["checkpointId"])
     return dict(action="saved", **{key: result[key] for key in
                                     ("checkpointId", "durationMs", "files", "bytes", "bytesWritten")})
 
@@ -3132,6 +3368,23 @@ def mount_for_services(config, state_dir):
             adapter.mount_local()
         return
 
+    if config.get("storageLayout") == 2:
+        value = state()
+        require(value["phase"] in ("Ready", "Resuming") and
+                (value["phase"] == "Resuming" or not any(value.get(key) for
+                 key in ("fenceOperation", "freezeCompleted", "filesystemReadOnly"))),
+                "Cannot start services for a stopped workspace")
+        if not adapter.has_local_mount():
+            adapter.mount_local(create=True)
+        else:
+            adapter.verify_local_mount(writable=True)
+        adapter.try_mount_retained()
+        if not os.path.ismount(adapter.workspace / "repos"):
+            adapter.attach_repos(restore=False)
+        else:
+            adapter.verify_repos_mount()
+        return
+
     if adapter.mounted_source() is not None:
         # Explicit bootstrap and resume already mounted the volume. Never take the
         # control lock here: resume can be waiting on systemctl start.
@@ -3164,7 +3417,7 @@ def mount_for_services(config, state_dir):
 
 def recover_local_at_boot(config, state_dir):
     """Rebuild volatile bind/freezer state without reopening stopped guest admissions."""
-    if config.get("storageLayout") != 3 or not (Path(state_dir) / "state.json").exists():
+    if config.get("storageLayout") not in (2, 3) or not (Path(state_dir) / "state.json").exists():
         return
     with (Path(state_dir) / "control.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -3177,6 +3430,9 @@ def recover_local_at_boot(config, state_dir):
         stopped = value["phase"] != "Ready" or any(value.get(key) for key in
                      ("fenceOperation", "freezeCompleted", "filesystemReadOnly"))
         adapter.mount_local(readonly=stopped)
+        if config.get("storageLayout") == 2:
+            adapter.try_mount_retained()
+            adapter.attach_repos(restore=False, readonly=stopped)
         if stopped:
             adapter.freeze()
 

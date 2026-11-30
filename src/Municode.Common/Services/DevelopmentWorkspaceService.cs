@@ -52,7 +52,7 @@ public sealed partial class DevelopmentWorkspaceService(
                 Id = ids.NewId("workspace"), OrganizationId = request.OrganizationId, CreatedBy = actorId,
                 Name = request.Name.Trim(), ProviderAccountId = selection.Plan.ProviderAccountId, Region = selection.Plan.Region,
                 IdleTimeoutMinutes = request.IdleTimeoutMinutes, KeepRunning = request.KeepRunning,
-                StorageLayout = request.ExternalStorage ? 1 : 3,
+                StorageLayout = request.ExternalStorage ? 2 : 3,
                 VolumeStatus = request.ExternalStorage ? "pending" : "local",
                 VolumeSizeGb = request.ExternalStorage ? request.VolumeSizeGb : 0,
                 StorageMonthlyRate = request.ExternalStorage ? Policy.VolumeMonthlyRatePerGb * request.VolumeSizeGb : 0,
