@@ -146,7 +146,7 @@ internal sealed partial class SeedProvider : ISeedProvider
                 location = selection.Region,
                 server_type = selection.Size,
                 image = long.Parse(quote.Image, CultureInfo.InvariantCulture),
-                user_data = CloudInit(publicKey),
+                user_data = CloudInit(publicKey, clearExpiredRootPassword: true),
                 labels = new Dictionary<string, string> { ["municode-seed"] = state.Id },
                 public_net = new { enable_ipv4 = true, enable_ipv6 = false },
                 start_after_create = true
@@ -157,7 +157,7 @@ internal sealed partial class SeedProvider : ISeedProvider
                 region = selection.Region,
                 size = selection.Size,
                 image = long.Parse(quote.Image, CultureInfo.InvariantCulture),
-                user_data = CloudInit(publicKey),
+                user_data = CloudInit(publicKey, clearExpiredRootPassword: false),
                 tags = new[] { name },
                 ipv6 = false,
                 backups = false,
@@ -171,7 +171,8 @@ internal sealed partial class SeedProvider : ISeedProvider
                 region = selection.Region,
                 plan = selection.Size,
                 os_id = int.Parse(quote.Image, CultureInfo.InvariantCulture),
-                user_data = Convert.ToBase64String(Encoding.UTF8.GetBytes(CloudInit(publicKey))),
+                user_data = Convert.ToBase64String(
+                    Encoding.UTF8.GetBytes(CloudInit(publicKey, clearExpiredRootPassword: false))),
                 tags = new[] { name },
                 enable_ipv6 = false,
                 disable_public_ipv4 = false,
@@ -189,7 +190,9 @@ internal sealed partial class SeedProvider : ISeedProvider
         return Resource(created, state.Id);
     }
 
-    private static string CloudInit(string publicKey) => """
+    private static string CloudInit(string publicKey, bool clearExpiredRootPassword)
+    {
+        var config = """
 #cloud-config
 users:
   - name: root
@@ -198,7 +201,14 @@ users:
       - __PUBLIC_KEY__
 disable_root: false
 ssh_pwauth: false
-""".Replace("__PUBLIC_KEY__", publicKey, StringComparison.Ordinal);
+""";
+        if (clearExpiredRootPassword)
+            config += """
+runcmd:
+  - 'chage -d "$(date +%F)" root'
+""";
+        return config.Replace("__PUBLIC_KEY__", publicKey, StringComparison.Ordinal);
+    }
 
     private bool Owned(JsonElement value, string operationId) =>
         _provider == "hetzner"
