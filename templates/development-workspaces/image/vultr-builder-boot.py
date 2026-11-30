@@ -41,6 +41,13 @@ def configure(root=Path("/"), run=command):
     require(systemctl("show", "--property=LoadState", "--value", "ssh.service") == "loaded" and
             fragment("ssh.service") == unit.resolve(), "Unexpected ssh.service")
 
+    paths = run("systemd-analyze", "unit-paths").splitlines()
+    require(paths and all(path.startswith("/") for path in paths), "Invalid systemd unit search paths")
+    for path in paths:
+        for suffix in (".d", ".wants", ".requires", ".upholds"):
+            require(not os.path.lexists(root / path.lstrip("/") / ("sshd.service" + suffix)),
+                    "Conflicting sshd.service configuration")
+
     alias = root / "etc/systemd/system/sshd.service"
     if os.path.lexists(alias):
         require(alias.is_symlink() and alias.resolve() == unit.resolve(), "Conflicting sshd.service")

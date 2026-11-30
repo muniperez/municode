@@ -192,7 +192,9 @@ SSH public key configured separately or added to the same mapping as
 `ssh_authorized_keys`. Keep its `bootcmd` unchanged and do not add another
 bootcmd. Do not put provider credentials in user-data. The early command checks
 the datasource, OS, architecture, locked serial, and systemd unit; it creates a
-persistent `sshd.service` alias to Ubuntu's `ssh.service` only when safe.
+persistent `sshd.service` alias to Ubuntu's `ssh.service` only when safe; it
+refuses alias-specific systemd drop-ins and dependency directories so these
+cannot silently alter the existing SSH service.
 It preserves Vultr vendor-data and fails cloud-init on a conflict or error. The
 alias remains after generalization for the captured image's first boot.
 

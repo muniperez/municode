@@ -50,6 +50,8 @@ class VultrBuilderBootTests(unittest.TestCase):
             return self.cloud
         if args == ("uname", "-m"):
             return self.arch
+        if args == ("systemd-analyze", "unit-paths"):
+            return "/etc/systemd/system\n/run/systemd/system\n/usr/lib/systemd/system"
         if args == ("systemctl", "daemon-reload"):
             self.reloads += 1
             if self.reloads == self.fail_reload_at:
@@ -136,6 +138,18 @@ class VultrBuilderBootTests(unittest.TestCase):
                     self.configure()
                 self.assertTrue(os.path.lexists(self.alias))
                 self.alias.unlink()
+
+    def test_alias_specific_dropins_and_dependencies_are_preserved(self):
+        (self.root / "lib").symlink_to("usr/lib")
+        for suffix in (".d", ".wants", ".requires", ".upholds"):
+            with self.subTest(suffix=suffix):
+                configuration = self.alias.parent / ("sshd.service" + suffix)
+                configuration.mkdir()
+                with self.assertRaisesRegex(RuntimeError, "Conflicting sshd.service configuration"):
+                    self.configure()
+                self.assertTrue(configuration.is_dir())
+                self.assertFalse(os.path.lexists(self.alias))
+                configuration.rmdir()
 
     def test_generated_cloud_config_contains_executable_locked_bootcmd(self):
         config = subprocess.check_output(
