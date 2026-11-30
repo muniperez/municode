@@ -256,9 +256,15 @@ def validate_postgres(host, run, release, installation, container):
         value = service.get(option)
         return image_config.get(field) if value is None else value
 
+    expected_user = effective("user", "User")
+    actual_user = actual.get("User")
+    # Docker may report an inherited unset image user as an empty container user.
+    matching_user = actual_user == expected_user or (
+        service.get("user") is None and expected_user in (None, "") and actual_user in (None, ""))
     require(sorted(actual["Env"]) == sorted(f"{key}={value}" for key, value in expected_env.items())
+            and matching_user
             and all(actual.get(field) == effective(option, field) for field, option in (
-                ("Cmd", "command"), ("Entrypoint", "entrypoint"), ("User", "user"), ("WorkingDir", "working_dir"))),
+                ("Cmd", "command"), ("Entrypoint", "entrypoint"), ("WorkingDir", "working_dir"))),
             "PostgreSQL runtime configuration differs from the installed release.")
     require(container["HostConfig"]["RestartPolicy"]["Name"] == service["restart"]
             and not container["HostConfig"].get("Privileged")

@@ -53,6 +53,8 @@ class FakeDeployDocker:
         self.postgres_label_overrides = {}
         self.postgres_volume_overrides = {}
         self.postgres_config_overrides = {}
+        self.postgres_image_user = ""
+        self.postgres_container_user = ""
         self.nonterminal_operations = 0
         self.postgres_spec = self.postgres_config(deploy_host.assignments(current / ".env"))
         self.volumes["postgres"] = current.parents[3] / "postgres"
@@ -83,10 +85,10 @@ class FakeDeployDocker:
     def postgres_hash(config):
         return hashlib.sha256(deploy_host.canonical(config)).hexdigest()
 
-    @staticmethod
-    def postgres_image_config():
+    def postgres_image_config(self):
         return {"Env": ["PG_MAJOR=16", "PGDATA=/var/lib/postgresql/data"],
-                "Cmd": ["postgres"], "Entrypoint": ["docker-entrypoint.sh"], "User": "", "WorkingDir": ""}
+                "Cmd": ["postgres"], "Entrypoint": ["docker-entrypoint.sh"],
+                "User": self.postgres_image_user, "WorkingDir": ""}
 
     @staticmethod
     def image_id(reference):
@@ -139,6 +141,7 @@ class FakeDeployDocker:
                     labels["com.docker.compose.config-hash"] = self.postgres_hash(self.postgres_spec)
                     labels.update(self.postgres_label_overrides)
                     config = self.postgres_image_config()
+                    config["User"] = self.postgres_container_user
                     config["Env"] += [f"{key}={value}" for key, value in service["environment"].items()]
                     config.update(Labels=labels, Image=service["image"])
                     container.update(
@@ -354,6 +357,29 @@ class RetainedPostgresTests(unittest.TestCase):
         }}
         with self.assertRaisesRegex(ValueError, "owned by this installation"):
             deploy_host.revalidate_postgres(self.host, self.fake, self.release, self.installation)
+
+    def test_inherited_default_user_normalization_and_user_drift(self):
+        cases = (
+            (None, None, "", True),
+            (None, "", None, True),
+            (None, "postgres", "postgres", True),
+            (None, "postgres", "", False),
+            (None, "", "postgres", False),
+            ("postgres", None, "postgres", True),
+            ("postgres", None, "", False),
+            ("", None, None, False),
+        )
+        for compose_user, image_user, running_user, accepted in cases:
+            with self.subTest(compose_user=compose_user, image_user=image_user, running_user=running_user):
+                self.fake.postgres_config_overrides = {} if compose_user is None else {"user": compose_user}
+                self.fake.postgres_spec = self.fake.postgres_config(deploy_host.assignments(self.release / ".env"))
+                self.fake.postgres_image_user = image_user
+                self.fake.postgres_container_user = running_user
+                if accepted:
+                    deploy_host.revalidate_postgres(self.host, self.fake, self.release, self.installation)
+                else:
+                    with self.assertRaisesRegex(ValueError, "runtime configuration differs"):
+                        deploy_host.revalidate_postgres(self.host, self.fake, self.release, self.installation)
 
     def test_target_must_preserve_database_and_secret_mount_contract(self):
         config = self.fake.postgres_spec
