@@ -15,7 +15,7 @@ public sealed class HetznerWorkspaceCreateDeniedException : ProviderApiException
 
     public static string? Describe(string? reason) => reason switch
     {
-        ResourceLimit => "Hetzner denied server creation (resource_limit_exceeded). Check the project resource limits in the Hetzner Console.",
+        ResourceLimit => "Hetzner denied server creation (resource_limit_exceeded). Check the account or project resource limits in the Hetzner Console.",
         Generic => "Hetzner denied server creation (HTTP 403). Check the Hetzner Console or contact Hetzner support for the reason.",
         _ => null
     };

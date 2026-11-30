@@ -63,6 +63,10 @@ public sealed class DevelopmentWorkspaceProviderTests
             new("mc-devvm-test-g1", "standard-test", "ash", "501", "secret-bootstrap", "601", Labels()), default));
         Assert.Equal(expected, error.Reason);
         Assert.Equal(HetznerWorkspaceCreateDeniedException.Describe(expected), error.Message);
+        if (expected == HetznerWorkspaceCreateDeniedException.ResourceLimit)
+            Assert.Contains("account or project resource limits", error.Message);
+        else
+            Assert.DoesNotContain("resource limits", error.Message);
         Assert.True(string.IsNullOrEmpty(error.ResponseBody));
         Assert.DoesNotContain("secret-bootstrap", error.ToString());
         Assert.DoesNotContain("provider-secret", error.ToString());
