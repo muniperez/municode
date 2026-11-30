@@ -137,6 +137,21 @@ mutations use `X-Municode-CSRF`. Scoped API keys use `workspaces:read` and
 scopes. CLI device login exchanges an approved session once and persists only
 the generated API key's hash.
 
+For a blocked start whose provider state needs reconciliation, an authorized
+workspace writer may request `POST
+/api/development-workspaces/{workspaceId}/vms/{vmId}/reconcile-start?organizationId=…`
+with `{"generation": 1}` (use the VM's current generation). The request is
+durable and handled by the worker; it is not a declaration that resources are
+absent. The worker releases the compute reservation only when no allocation was
+attempted or provider inventory confirms the exact generation-owned VM is
+absent, all recorded provider actions are terminal, and any retained volume is
+not recorded as attached (when provider verification is required, the worker
+also confirms retained-volume ownership and detachment). If firewall creation
+was attempted, the worker confirms its exact ownership and removes it only when
+unattached, then verifies firewall absence. A live VM, pending action, stale
+operation, ambiguous inventory, or ownership mismatch leaves the reservation
+blocked for manual investigation.
+
 Runtime projects in this repository can reference `Municode.Common` for
 `WorkspaceDbContext`, workspace services, DTOs, gateway options and
 `IDevelopmentWorkspaceProvider`. Use `WorkspaceOwnership.Manager` in the

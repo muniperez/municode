@@ -742,6 +742,41 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task FailedStartReconciliationRequiresWriteAccessAndQueuesDurableRequest()
+    {
+        using var owner = Client(token);
+        var workspace = await Create(owner);
+        var vm = Assert.Single(workspace.Vms!);
+        using var started = await owner.PostAsync($"{Root}/{workspace.Id}/start?organizationId=org", null);
+        Assert.True(started.IsSuccessStatusCode);
+        long generation;
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<WorkspaceDbContext>();
+            var machine = await db.DevelopmentWorkspaceVms.SingleAsync(x => x.Id == vm.Id);
+            generation = machine.Generation;
+            machine.Phase = "blocked"; machine.ErrorCode = "workspace_reconciliation_required";
+            var operation = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == machine.OperationId);
+            operation.ErrorCode = "workspace_reconciliation_required";
+            operation.ProviderEvidenceJson = """{"allocationAttempted":false}""";
+            await db.SaveChangesAsync();
+        }
+
+        var path = $"{Root}/{workspace.Id}/vms/{vm.Id}/reconcile-start?organizationId=org";
+        using var other = Client(otherToken);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await other.PostAsJsonAsync(path, new DevelopmentWorkspaceGenerationRequest(generation))).StatusCode);
+        using var queued = await owner.PostAsJsonAsync(path, new DevelopmentWorkspaceGenerationRequest(generation));
+        Assert.Equal(HttpStatusCode.OK, queued.StatusCode);
+
+        await using var verify = factory.Services.CreateAsyncScope();
+        var context = verify.ServiceProvider.GetRequiredService<WorkspaceDbContext>();
+        var saved = await context.DevelopmentWorkspaceOperations.SingleAsync();
+        Assert.Equal("pending", saved.Status);
+        Assert.True(JsonDocument.Parse(saved.ProviderEvidenceJson!).RootElement.GetProperty("reconcileRequested").GetBoolean());
+    }
+
+    [Fact]
     public async Task RuntimeEnrollmentConsumesOnlyTheGenerationBoundOneTimeCredential()
     {
         var (request, enrollmentToken) = await Enrollment();

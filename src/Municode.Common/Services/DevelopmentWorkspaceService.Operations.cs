@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Municode.Common.Models;
 
@@ -5,6 +7,66 @@ namespace Municode.Common.Services;
 
 public sealed partial class DevelopmentWorkspaceService
 {
+    public Task<DevelopmentWorkspace> RequestStartReconciliationAsync(string workspaceId, string organizationId,
+        string vmId, long generation, CancellationToken ct) =>
+        AtomicAsync(async () =>
+        {
+            var workspace = await FindAsync(workspaceId, organizationId, ct);
+            var vm = workspace.Vms.SingleOrDefault(x => x.Id == vmId)
+                ?? throw Invalid("workspace_vm_not_found", "VM was not found.");
+            var operation = vm.OperationId is null ? null : await db.DevelopmentWorkspaceOperations
+                .SingleOrDefaultAsync(x => x.Id == vm.OperationId, ct);
+            if (operation is null)
+                throw Conflict("workspace_operation_stale", "No current start operation can be reconciled.");
+            if (operation.Kind == "start" && operation.Step == "reconciled-absent"
+                && operation.Status == "failed" && operation.ErrorCode == "workspace_start_reconciled_absent"
+                && operation.Generation == generation && vm.Generation == generation)
+                return workspace;
+            if (operation.Kind != "start" || operation.WorkspaceId != workspace.Id || operation.VmId != vm.Id
+                || operation.Generation != generation || vm.Generation != generation || vm.OperationId != operation.Id)
+                throw Conflict("workspace_operation_stale", "Operation no longer targets this workspace generation.");
+            if (operation.Status == "pending" && operation.ProviderEvidenceJson is { } currentEvidence)
+            {
+                var current = ReconciliationEvidence(currentEvidence);
+                if (HasReconciliationRequest(current)
+                    && operation.LeaseToken is null
+                    && (operation.LeaseExpiresAt is null || operation.LeaseExpiresAt <= Now))
+                    return workspace;
+            }
+            if (operation.Status is not ("pending" or "failed") || operation.LeaseToken is not null
+                || operation.LeaseOwner is not null || operation.LeaseExpiresAt > Now)
+                throw Conflict("workspace_operation_stale", "Wait for the current workspace operation or worker lease before reconciliation.");
+            if (vm.Phase != "blocked" || vm.DesiredState != "running" || !vm.ComputeReserved
+                || vm.ErrorCode != "workspace_reconciliation_required")
+                throw Conflict("workspace_operation_stale", "Only a blocked failed start with a retained compute reservation can be reconciled.");
+
+            var evidence = ReconciliationEvidence(operation.ProviderEvidenceJson ?? "{}");
+            evidence["reconcileRequested"] = true;
+            operation.ProviderEvidenceJson = evidence.ToJsonString(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            operation.Status = "pending";
+            operation.LeaseOwner = null; operation.LeaseToken = null; operation.LeaseExpiresAt = null;
+            operation.Revision++; operation.UpdatedAt = Now;
+            Touch(vm); Touch(workspace);
+            return workspace;
+        }, ct);
+
+    private static JsonObject ReconciliationEvidence(string json)
+    {
+        try
+        {
+            return JsonNode.Parse(json) as JsonObject
+                ?? throw Conflict("workspace_operation_stale", "Operation evidence cannot be reconciled safely.");
+        }
+        catch (JsonException)
+        {
+            throw Conflict("workspace_operation_stale", "Operation evidence cannot be reconciled safely.");
+        }
+    }
+
+    private static bool HasReconciliationRequest(JsonObject evidence) =>
+        evidence["reconcileRequested"] is JsonValue flag
+        && flag.TryGetValue<bool>(out var requested) && requested;
+
     public Task<DevelopmentWorkspaceOperation?> ClaimOperationAsync(string workerId, CancellationToken ct) =>
         AtomicAsync(async () =>
         {

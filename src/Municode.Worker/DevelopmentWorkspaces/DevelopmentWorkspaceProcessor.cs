@@ -31,6 +31,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public string? VolumeDeviceId { get; set; }
         public bool FirewallAttempted { get; set; }
         public bool AllocationAttempted { get; set; }
+        public bool ReconcileRequested { get; set; }
         public DateTimeOffset? SshReadinessDeadline { get; set; }
         public DateTimeOffset? SshReadyAt { get; set; }
         public DateTimeOffset? ProvisionDeadline { get; set; }
@@ -79,13 +80,18 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 || vm.ProviderAccountId != operation.ProviderAccountId || vm.OrganizationId != workspace.OrganizationId
                 || operation.ProviderResourceId != workspace.ProviderVolumeId || workspace.VolumeStatus != "deleting"))
                 throw DeleteBlocked("workspace_delete_identity_mismatch", "The recorded workspace provider account or volume changed. Contact an operator; no volume was deleted.");
-            var cloud = await providers.CreateAsync(vm.OrganizationId, operation.ProviderAccountId, ct,
-                allowDisabled: operation.Kind != "start" || vm.ProviderServerId is not null);
             var evidence = operationEvidence = JsonSerializer.Deserialize<Evidence>(operation.ProviderEvidenceJson ?? "{}", Json)!;
-            if (operation.Kind == "start") await StartStepAsync(cloud, workspace, vm, operation, evidence, ct);
-            else if (operation.Kind == "resume-local") await ResumeLocalStepAsync(cloud, workspace, vm, operation, evidence, ct);
-            else if (operation.Kind == "stop") await StopStepAsync(cloud, workspace, vm, operation, evidence, ct);
-            else if (operation.Kind == "delete-workspace") await DeleteStepAsync(cloud, workspace, vm, operation, ct);
+            var reconciliationWithoutProvider = operation.Kind == "start" && evidence.ReconcileRequested
+                && CanReconcileWithoutProvider(workspace, vm, operation, evidence);
+            var cloud = reconciliationWithoutProvider ? null : await providers.CreateAsync(
+                vm.OrganizationId, operation.ProviderAccountId, ct,
+                allowDisabled: operation.Kind != "start" || vm.ProviderServerId is not null || evidence.ReconcileRequested);
+            if (operation.Kind == "start" && evidence.ReconcileRequested)
+                await ReconcileStartAsync(cloud, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "start") await StartStepAsync(cloud!, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "resume-local") await ResumeLocalStepAsync(cloud!, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "stop") await StopStepAsync(cloud!, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "delete-workspace") await DeleteStepAsync(cloud!, workspace, vm, operation, ct);
             else throw new InvalidOperationException("Unsupported workspace operation.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -119,7 +125,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                         vm.ErrorMessage += " Stock VM provisioning: " + provisioning.Message;
                     op.ErrorCode = vm.ErrorCode; op.ErrorMessage = vm.ErrorMessage;
                     Release(op);
-                    if (op.Kind == "start" && op.Step == "ssh-ready") op.Status = "failed";
+                    if (op.Kind == "start" && (op.Step == "ssh-ready" || operationEvidence?.ReconcileRequested == true))
+                        op.Status = "failed";
                 }, ct);
             }
             catch (DevelopmentWorkspaceException) { }

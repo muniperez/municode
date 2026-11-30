@@ -537,6 +537,169 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Equal(0, cloud.Deletes);
     }
 
+    [Fact]
+    public async Task FailedStartWithoutAllocationCanBeReconciledRepeatedlyAndReleasesQuota()
+    {
+        var (workspace, vm, operation) = await Seed("firewall");
+        vm.Phase = "blocked"; vm.ErrorCode = "workspace_reconciliation_required";
+        vm.ProviderFirewallId = null;
+        operation.ErrorCode = "workspace_reconciliation_required";
+        operation.ProviderEvidenceJson = """{"allocationAttempted":false}""";
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        await db.SaveChangesAsync();
+
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        var reconciled = await CurrentVm(vm.Id);
+        var terminal = await CurrentOperation(operation.Id);
+        Assert.False(reconciled.ComputeReserved);
+        Assert.Equal("stopped", reconciled.Phase);
+        Assert.Equal("reconciled-absent", terminal.Step);
+        Assert.Equal("failed", terminal.Status);
+        Assert.Empty(cloud.DiscoveryLabels);
+        Assert.Equal(0, cloud.VolumeApiCalls);
+
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        Assert.Equal("reconciled-absent", (await CurrentOperation(operation.Id)).Step);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+
+        var retried = await lifecycle.StartVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        Assert.Equal(vm.Generation + 1, retried.Vms.Single(x => x.Id == vm.Id).Generation);
+        Assert.True(retried.Vms.Single(x => x.Id == vm.Id).ComputeReserved);
+    }
+
+    [Fact]
+    public async Task ReconciliationCleansFirewallWhoseCreateResponseWasLostBeforeItsIdWasRecorded()
+    {
+        var (workspace, vm, operation) = await Seed("firewall");
+        vm.ProviderFirewallId = null;
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        cloud.AllowProvisioning = true;
+        cloud.BeforeFirewallCreate = () => throw new IOException("Synthetic response lost AFTER firewall creation.");
+        await db.SaveChangesAsync();
+
+        await Hop();
+
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Null((await CurrentVm(vm.Id)).ProviderFirewallId);
+        Assert.True((await CurrentOperation(operation.Id)).ProviderEvidenceJson is { } evidence
+            && JsonDocument.Parse(evidence).RootElement.GetProperty("firewallAttempted").GetBoolean());
+        Assert.Single(cloud.Firewalls);
+
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        Assert.Empty(cloud.Firewalls);
+        Assert.Equal("firewall-owned", Assert.Single(cloud.DeletedFirewalls));
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("reconciled-absent", (await CurrentOperation(operation.Id)).Step);
+    }
+
+    [Fact]
+    public async Task FailedStartAfterAllocationAttemptReconcilesOnlyAfterExactProviderAbsence()
+    {
+        var (workspace, vm, operation) = await Seed("allocate");
+        vm.Phase = "blocked"; vm.ErrorCode = "workspace_reconciliation_required";
+        vm.ProviderFirewallId = null;
+        operation.ErrorCode = "workspace_reconciliation_required";
+        operation.ProviderEvidenceJson = """{"allocationAttempted":true}""";
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        await db.SaveChangesAsync();
+
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        Assert.Single(cloud.DiscoveryLabels);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("reconciled-absent", (await CurrentOperation(operation.Id)).Step);
+    }
+
+    [Fact]
+    public async Task FailedStartReconciliationFailsClosedForMismatchedOrAmbiguousProviderOwnership()
+    {
+        var (workspace, vm, operation) = await Seed("server-ready");
+        vm.ProviderServerId = "server-owned"; vm.Phase = "blocked";
+        vm.ErrorCode = "workspace_reconciliation_required";
+        operation.ErrorCode = "workspace_reconciliation_required";
+        operation.ProviderEvidenceJson = """{"allocationAttempted":true}""";
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels) with
+        { Labels = new Dictionary<string, string>(cloud.NextLabels) { ["workspace"] = "foreign" } };
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        await db.SaveChangesAsync();
+
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("blocked", (await CurrentVm(vm.Id)).Phase);
+        Assert.Equal("failed", (await CurrentOperation(operation.Id)).Status);
+
+        var (ambiguousWorkspace, ambiguousVm, ambiguousOperation) = await Seed("allocate");
+        ambiguousVm.Phase = "blocked"; ambiguousVm.ErrorCode = "workspace_reconciliation_required";
+        ambiguousOperation.ErrorCode = "workspace_reconciliation_required";
+        ambiguousOperation.ProviderEvidenceJson = """{"allocationAttempted":true}""";
+        ambiguousWorkspace.VolumeAttachedVmId = null; ambiguousWorkspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        var first = cloud.Server(cloud.NextLabels) with { Id = "server-first" };
+        var second = cloud.Server(cloud.NextLabels) with { Id = "server-second" };
+        cloud.Servers[first.Id] = first; cloud.Servers[second.Id] = second;
+        await db.SaveChangesAsync();
+
+        await lifecycle.RequestStartReconciliationAsync(ambiguousWorkspace.Id, "org", ambiguousVm.Id,
+            ambiguousVm.Generation, default);
+        await Hop();
+
+        Assert.True((await CurrentVm(ambiguousVm.Id)).ComputeReserved);
+        Assert.Equal("failed", (await CurrentOperation(ambiguousOperation.Id)).Status);
+        Assert.Equal(2, cloud.Servers.Values.Count(server =>
+            WorkspaceOwnership.Matches(server.Labels, ComputeLabels(ambiguousWorkspace, ambiguousVm))));
+    }
+
+    [Fact]
+    public async Task FailedStartReconciliationDoesNotReleaseQuotaWhileProviderActionIsPending()
+    {
+        var (workspace, vm, operation) = await Seed("allocate");
+        vm.Phase = "blocked"; vm.ErrorCode = "workspace_reconciliation_required";
+        operation.ErrorCode = "workspace_reconciliation_required";
+        operation.ProviderEvidenceJson = """{"allocationAttempted":true,"actions":[{"resource":"servers","id":"creating","status":"running"}]}""";
+        cloud.ActionStatuses["creating"] = "running";
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        await db.SaveChangesAsync();
+
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("failed", (await CurrentOperation(operation.Id)).Status);
+        Assert.Empty(cloud.DiscoveryLabels);
+    }
+
+    [Fact]
+    public async Task FailedStartReconciliationRejectsStaleGenerationAndLiveLease()
+    {
+        var (workspace, vm, operation) = await Seed("allocate");
+        vm.Phase = "blocked"; vm.ErrorCode = "workspace_reconciliation_required";
+        operation.ErrorCode = "workspace_reconciliation_required";
+        operation.Status = "running"; operation.LeaseOwner = "worker";
+        operation.LeaseToken = "live-lease"; operation.LeaseExpiresAt = clock.GetUtcNow().AddMinutes(1);
+        await db.SaveChangesAsync();
+
+        var stale = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() =>
+            lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation + 1, default));
+        Assert.Equal("workspace_operation_stale", stale.Code);
+        var leased = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() =>
+            lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default));
+        Assert.Equal("workspace_operation_stale", leased.Code);
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
     [Theory]
     [InlineData(true, "IdleCandidate")]
     [InlineData(false, "Busy")]
@@ -2251,6 +2414,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     private sealed class FakeCloud : IDevelopmentWorkspaceProvider
     {
         public Dictionary<string, WorkspaceCloudServer> Servers { get; } = [];
+        public Dictionary<string, WorkspaceCloudFirewall> Firewalls { get; } = [];
         public WorkspaceCloudVolume? Volume { get; set; }
         public Dictionary<string, WorkspaceCloudVolume> SiblingVolumes { get; } = [];
         public Dictionary<string, string> NextLabels { get; set; } = [];
@@ -2270,6 +2434,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public bool LoseDeleteServerResponse { get; set; }
         public bool KeepServerOnNextDelete { get; set; }
         public bool FailDeleteAction { get; set; }
+        public Dictionary<string, string> ActionStatuses { get; } = [];
         public int DeleteServerAttempts { get; private set; }
         public int DeleteActionReads { get; private set; }
         public bool LoseDeleteIpResponse { get; set; }
@@ -2281,6 +2446,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             if (RejectVolumeApis) throw new InvalidOperationException("Local-only workspaces cannot call any provider volume API.");
         }
         public Func<Task>? BeforeCreate { get; set; }
+        public Func<Task>? BeforeFirewallCreate { get; set; }
         public bool FormatInGuest { get; set; }
         public bool AllowProvisioning { get; set; }
         bool IDevelopmentWorkspaceProvider.WorkspaceVolumesFormatInGuest => FormatInGuest;
@@ -2340,7 +2506,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         {
             if (id == "deleted") DeleteActionReads++;
             return Task.FromResult(new WorkspaceCloudAction(resource, id,
-                id == "deleted" && FailDeleteAction ? "error" : "success"));
+                ActionStatuses.GetValueOrDefault(id) ?? (id == "deleted" && FailDeleteAction ? "error" : "success")));
         }
         public Task<IReadOnlyList<WorkspaceCloudVolume>> FindWorkspaceVolumesAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {
@@ -2398,12 +2564,29 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             return Task.FromResult<WorkspaceCloudAction?>(new("volumes", "detached", "running"));
         }
         public Task<IReadOnlyList<WorkspaceCloudFirewall>> FindWorkspaceFirewallsAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
-            AllowProvisioning ? Task.FromResult<IReadOnlyList<WorkspaceCloudFirewall>>([]) :
-                throw new InvalidOperationException("Firewall lookup was not expected in this stage.");
-        public Task<WorkspaceCloudFirewall> CreateWorkspaceFirewallAsync(string name, IReadOnlyList<string> managementAddresses, IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
-            AllowProvisioning ? Task.FromResult(new WorkspaceCloudFirewall("firewall-owned", name, 0, labels)) :
-                throw new InvalidOperationException("Firewall creation was not expected in this stage.");
+            AllowProvisioning
+                ? Task.FromResult<IReadOnlyList<WorkspaceCloudFirewall>>(Firewalls.Values.Where(x =>
+                    labels.All(label => x.Labels.TryGetValue(label.Key, out var value) && value == label.Value)).ToArray())
+                : throw new InvalidOperationException("Firewall lookup was not expected in this stage.");
+        public async Task<WorkspaceCloudFirewall> CreateWorkspaceFirewallAsync(string name, IReadOnlyList<string> managementAddresses,
+            IReadOnlyDictionary<string, string> labels, CancellationToken ct)
+        {
+            if (!AllowProvisioning) throw new InvalidOperationException("Firewall creation was not expected in this stage.");
+            var firewall = new WorkspaceCloudFirewall("firewall-owned", name, 0, labels);
+            Firewalls[firewall.Id] = firewall;
+            if (BeforeFirewallCreate is not null) await BeforeFirewallCreate();
+            return firewall;
+        }
         public Task DeleteWorkspaceFirewallAsync(string id, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
-        { DeletedFirewalls.Add(id); return Task.CompletedTask; }
+        {
+            if (Firewalls.TryGetValue(id, out var firewall))
+            {
+                WorkspaceOwnership.Require(firewall.Labels, labels);
+                if (firewall.AttachedServers != 0) throw new InvalidOperationException("Workspace firewall still protects a server.");
+                Firewalls.Remove(id);
+            }
+            DeletedFirewalls.Add(id);
+            return Task.CompletedTask;
+        }
     }
 }
