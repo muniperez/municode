@@ -23,8 +23,16 @@ rm -rf "$results_dir" "$database_dir"
 mkdir -p "$results_dir/api" "$results_dir/worker" "$database_dir/data"
 
 cleanup() {
+  local exit_status=$?
   docker rm -f "$container" >/dev/null 2>&1 || true
-  rm -rf "$database_dir"
+  if [[ -d "$database_dir/data" ]]; then
+    docker run --rm --user 0:0 \
+      --volume "$database_dir/data:/data" \
+      --entrypoint /bin/sh postgres:16 \
+      -c 'find /data -mindepth 1 -delete' >/dev/null 2>&1 || exit_status=1
+  fi
+  rm -rf "$database_dir" || exit_status=1
+  exit "$exit_status"
 }
 trap cleanup EXIT
 
