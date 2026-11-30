@@ -50,6 +50,8 @@ class VultrBuilderBootTests(unittest.TestCase):
         self.final_dependency = True
         self.start_calls = 0
         self.fail_start = False
+        self.alias_reloaded = False
+        self.cycle_service = None
 
     def command(self, *args):
         if args == ("cloud-id",):
@@ -62,7 +64,17 @@ class VultrBuilderBootTests(unittest.TestCase):
             self.reloads += 1
             if self.reloads == self.fail_reload_at:
                 raise subprocess.CalledProcessError(1, args)
+            self.alias_reloaded = self.alias.is_symlink()
             return ""
+        if args[:5] == ("systemctl", "list-dependencies", "--after", "--plain", "--no-legend"):
+            service = args[-1]
+            if service == "ssh.service":
+                return ("ssh.service\n  ssh.socket\n  cloud-init.service\n" +
+                        ("  cloud-final.service\n" if self.cycle_service == service else ""))
+            if service == "cloud-init.service":
+                return ("cloud-init.service\n  cloud-init-local.service\n" +
+                        ("  ssh.service\n" if self.cycle_service == service else ""))
+            raise AssertionError(args)
         if args == ("systemctl", "start", "--no-block", "ssh.service"):
             self.start_calls += 1
             if self.fail_start:
@@ -83,7 +95,8 @@ class VultrBuilderBootTests(unittest.TestCase):
             if name == "ssh.service":
                 state = self.ssh_state
                 if prop == "--property=After":
-                    return "cloud-init.service" if self.ssh_after_cloud_init else ""
+                    return ("systemd-journald.socket pollinate.service basic.target network.target ssh.socket "
+                            + ("cloud-init.service" if self.alias_reloaded and self.ssh_after_cloud_init else ""))
             else:
                 state = "masked" if self.conflict else (
                     "loaded" if self.other_unit or self.alias.is_symlink() else "not-found")
@@ -117,7 +130,6 @@ class VultrBuilderBootTests(unittest.TestCase):
             ("os", lambda: (self.root / "etc/os-release").write_text('ID=debian\nVERSION_ID="24.04"\n')),
             ("serial", lambda: (self.root / "etc/cloud/build.info").write_text("serial: 20251002\n")),
             ("unit", lambda: setattr(self, "ssh_state", "not-found")),
-            ("early ssh", lambda: setattr(self, "ssh_after_cloud_init", False)),
             ("wrong fragment", lambda: setattr(self, "bad_fragment", True)),
             ("masked", lambda: setattr(self, "conflict", True)),
             ("other unit", lambda: setattr(self, "other_unit", True)),
@@ -128,13 +140,38 @@ class VultrBuilderBootTests(unittest.TestCase):
                 self.cloud, self.arch, self.ssh_state = "vultr", "x86_64", "loaded"
                 self.conflict, self.other_unit, self.bad_fragment = False, False, False
                 self.reloads, self.fail_reload_at = 0, None
-                self.ssh_after_cloud_init = True
                 (self.root / "etc/os-release").write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
                 (self.root / "etc/cloud/build.info").write_text("serial: 20251001\n")
                 change()
                 with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
                     self.configure()
                 self.assertFalse(os.path.lexists(self.alias))
+
+    def test_order_is_verified_after_alias_reload(self):
+        (self.root / "lib").symlink_to("usr/lib")
+        self.assertNotIn("cloud-init.service",
+                         self.command("systemctl", "show", "--property=After", "--value", "ssh.service").split())
+        self.configure()
+        self.assertIn("cloud-init.service",
+                      self.command("systemctl", "show", "--property=After", "--value", "ssh.service").split())
+        self.assertEqual(self.start_calls, 1)
+
+    def test_missing_post_alias_order_fails_closed(self):
+        (self.root / "lib").symlink_to("usr/lib")
+        self.ssh_after_cloud_init = False
+        with self.assertRaisesRegex(RuntimeError, "ssh.service must wait"):
+            self.configure()
+        self.assertTrue(self.alias.is_symlink())
+        self.assertEqual(self.start_calls, 0)
+
+    def test_transitive_ordering_cycles_fail_closed(self):
+        (self.root / "lib").symlink_to("usr/lib")
+        for service in ("ssh.service", "cloud-init.service"):
+            with self.subTest(service=service):
+                self.cycle_service = service
+                with self.assertRaisesRegex(RuntimeError, "ordering cycle"):
+                    self.configure()
+                self.assertEqual(self.start_calls, 0)
 
     def test_conflicting_final_dropin_is_preserved(self):
         (self.root / "lib").symlink_to("usr/lib")

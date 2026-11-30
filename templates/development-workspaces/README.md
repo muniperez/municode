@@ -197,7 +197,10 @@ refuses alias-specific systemd drop-ins and dependency directories so these
 cannot silently alter the existing SSH service. Since Ubuntu can socket-activate
 SSH, the alias alone does not make reload possible. The command also installs a
 persistent `cloud-final.service` dependency on `ssh.service`, verifies that SSH
-starts after cloud-init's network stage, and queues SSH without blocking bootcmd.
+starts after cloud-init's network stage **after the alias has loaded**, rejects
+transitive ordering cycles, and queues SSH without blocking bootcmd. On the pinned
+image, cloud-init's `Before=sshd.service` cannot resolve to `ssh.service` until
+the alias exists; checking earlier incorrectly rejects a valid builder.
 This lets host keys be generated before SSH starts and makes cloud-final wait for
 the service before running Vultr vendor scripts. A conflicting drop-in is refused.
 It preserves Vultr vendor-data and fails cloud-init on a conflict or error. The
