@@ -36,6 +36,11 @@ def cloud_image_serial(path=Path("/etc/cloud/build.info")):
     return build.get("serial")
 
 
+def builder_cloud_init_guard():
+    require(run(["cloud-init", "status", "--wait"], timeout=1800) == "status: done",
+            "Builder cloud-init did not complete successfully")
+
+
 def builder_guard(acknowledgement):
     require(acknowledgement == "DESTROY-DISPOSABLE-IMAGE-BUILDER",
             "Explicit disposable-image-builder acknowledgement required")
@@ -51,6 +56,7 @@ def builder_guard(acknowledgement):
     require(not os.path.ismount("/workspace") and
             not list(Path("/dev/disk/by-id").glob("*Volume*")), "Builder has workspace volume")
     require(run(["systemd-detect-virt", "--vm"]) not in ("", "none"), "A disposable VM is required")
+    builder_cloud_init_guard()
 
 
 def verify_size(item, target):

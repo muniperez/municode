@@ -331,7 +331,10 @@ class BootstrapTests(unittest.TestCase):
              patch.object(Path, "stat", return_value=SimpleNamespace(st_uid=0)), \
              patch.object(Path, "exists", return_value=False), \
              patch.object(Path, "glob", return_value=[]), \
-             patch.object(Path, "read_text", read), patch.object(builder, "run", return_value="kvm") as command:
+             patch.object(Path, "read_text", read), \
+             patch.object(builder, "run", side_effect=lambda argv, **kwargs: {
+                 "systemd-detect-virt": "kvm", "cloud-init": "status: done",
+             }[argv[0]]) as command:
             with self.assertRaisesRegex(runtime.Blocked, "serial does not match"):
                 builder.builder_guard("DESTROY-DISPOSABLE-IMAGE-BUILDER")
             command.assert_not_called()

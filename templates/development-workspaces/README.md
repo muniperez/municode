@@ -160,7 +160,8 @@ python3 -B image/build.py generalize \
 
 The destructive guard requires all of: exact acknowledgement, root-owned builder marker,
 Ubuntu 24.04, actual `/etc/cloud/build.info` serial matching the pinned `20251001` **before
-any package mutation**, x86_64 VM, no enrolled runtime, no mounted workspace or provider volume.
+any package mutation**, x86_64 VM, no enrolled runtime, no mounted workspace or provider volume,
+and successful cloud-init completion.
 Generalization erases root/user homes, agent logins, build source, workspace and T3 data,
 enrollment/runtime state, cloud-init seed/state/logs, machine IDs, SSH host keys and logs.
 First boot regenerates identity/host keys through systemd/cloud-init. Do not execute more
@@ -173,6 +174,36 @@ on one disposable workspace from that exact snapshot. It must reach Ready, save 
 T3, stop, restart and read the same bytes, then delete with provider resources confirmed gone.
 Only then promote that snapshot; on failure or timeout keep it private and retain the prior
 approved image. If a component changed, run its specialized check before generalizing the builder.
+
+#### Vultr builder cloud-init compatibility
+
+For a disposable Vultr builder booted from the verified locked Ubuntu base, generate
+the initial user-data on the operator machine before creating the builder:
+
+```sh
+umask 077
+mkdir -p .local/artifacts/vultr-builder
+python3 -B templates/development-workspaces/image/vultr-builder-cloud-config.py \
+  > .local/artifacts/vultr-builder/cloud-config
+```
+
+Supply this as the builder's cloud-config user-data, with its operation-specific
+SSH public key configured separately or added to the same mapping as
+`ssh_authorized_keys`. Keep its `bootcmd` unchanged and do not add another
+bootcmd. Do not put provider credentials in user-data. The early command checks
+the datasource, OS, architecture, locked serial, and systemd unit; it creates a
+persistent `sshd.service` alias to Ubuntu's `ssh.service` only when safe; it
+refuses alias-specific systemd drop-ins and dependency directories so these
+cannot silently alter the existing SSH service.
+It preserves Vultr vendor-data and fails cloud-init on a conflict or error. The
+alias remains after generalization for the captured image's first boot.
+
+Before installing anything, `cloud-init status --wait` must exit successfully and
+`cloud-init status --long` must report completion without errors. A failed gate
+blocks capture and promotion; never disable vendor-data or ignore cloud-init
+errors. The alias is a compatibility workaround, not a substitute for the
+exact-image lifecycle qualification below. A successful live Vultr builder and
+captured-image first boot must still be verified.
 
 ### Provider images (Hetzner, DigitalOcean, Vultr)
 
