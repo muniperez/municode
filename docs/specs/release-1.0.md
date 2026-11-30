@@ -6,18 +6,16 @@ Ship the standalone Municode control plane and its supported clients as a
 reproducible, documented 1.0 release, backed by automated checks and live
 acceptance on disposable infrastructure.
 
-The release work is coordinated on the `release/1.0` integration branch. At
-planning time the only open pull request is #222 (native iOS app). It must be
-independently built and validated before it is merged to the integration branch
-and before final release acceptance.
+The release work is coordinated on the `release/1.0` integration branch. Mobile
+app pull requests, including #222, are explicitly outside 1.0 and are not merge
+or validation gates for this release.
 
 ## Release scope
 
 - API, worker, workspace gateway, dashboard, and four packaged CLI targets.
 - Hetzner, Vultr, and DigitalOcean as supported control-plane and workspace
   providers, with provider-specific image and workspace lifecycle qualification.
-- The native iOS PR #222, after its Xcode build, package tests, and staging
-  flows pass. Android is not in this release scope.
+- Mobile apps are not in this release scope.
 - Storage contract from #265: live workspace files remain on the VPS disk;
   optionally mount a provider volume separately at
   `/var/lib/municode/retained` for repository checkpoints. A missing optional
@@ -40,9 +38,9 @@ CLI, and iOS changes within their existing component ownership and tests.
 
 ## Acceptance criteria
 
-1. All PRs open at plan approval are merged to `release/1.0` only after review,
-   required checks, and their component-specific validation. At baseline this
-   includes #222 and its independent validation issue #224.
+1. All non-mobile PRs open at plan approval are merged to `release/1.0` only
+   after review, required checks, and component-specific validation. Mobile-app
+   PRs, including #222, are excluded.
 2. The current-main delivery checks pass on the exact integration commit:
    solution build/tests; guest runtime and image tests; delivery/package tests;
    dashboard tests, typecheck, build, and browser acceptance; and package
@@ -75,7 +73,6 @@ CLI, and iOS changes within their existing component ownership and tests.
      images (#271).
    - Integrated browser onboarding, auth/permission, workspace, and GitHub
      flows on the accepted revision (#261).
-   - iOS simulator/package validation and the staging scenarios in #224.
 7. Release candidate evidence is tied to one immutable clean integration
    revision. Final live seed uses its matching unsigned local-build bundle and
    CLI. The stable 1.0 publication still uses the signed release workflow and
@@ -86,14 +83,15 @@ CLI, and iOS changes within their existing component ownership and tests.
 
 ## Execution order
 
-- **Integrate:** validate and merge the existing #222 PR, then create the draft
-  1.0 integration PR and link the plan, milestone, and existing work.
+- **Integrate:** review any in-scope non-mobile PRs, then create the draft 1.0
+  integration PR and link the plan, milestone, and existing work.
 - **Implement:** parallelize independent fixes for #207, #237, #267, #265, and
   release CI; deliver #236 before dependent #260.
 - **Verify locally:** run focused tests per PR, then complete the full exact-SHA
   delivery and PostgreSQL checks on the integrated revision.
 - **Qualify live:** validate each provider/image and deploy behavior; resolve
-  findings through linked bug issues and focused PRs.
+  findings through linked bug issues and focused PRs. Mobile app PRs remain
+  outside the release.
 - **Release candidate:** build the clean local bundle; independently seed the
   fresh Hetzner server, perform the remaining acceptance flows, and record
   cleanup before publishing a signed stable 1.0.
