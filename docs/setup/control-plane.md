@@ -146,9 +146,11 @@ absent. The worker releases the compute reservation only when no allocation was
 attempted or provider inventory confirms the exact generation-owned VM is
 absent, all recorded provider actions are terminal, and any retained volume is
 not recorded as attached (when provider verification is required, the worker
-also confirms retained-volume ownership and detachment). A live VM, pending
-action, stale operation, ambiguous inventory, or ownership mismatch leaves the
-reservation blocked for manual investigation.
+also confirms retained-volume ownership and detachment). If firewall creation
+was attempted, the worker confirms its exact ownership and removes it only when
+unattached, then verifies firewall absence. A live VM, pending action, stale
+operation, ambiguous inventory, or ownership mismatch leaves the reservation
+blocked for manual investigation.
 
 Runtime projects in this repository can reference `Municode.Common` for
 `WorkspaceDbContext`, workspace services, DTOs, gateway options and

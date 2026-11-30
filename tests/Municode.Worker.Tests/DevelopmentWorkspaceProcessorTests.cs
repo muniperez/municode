@@ -542,6 +542,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     {
         var (workspace, vm, operation) = await Seed("firewall");
         vm.Phase = "blocked"; vm.ErrorCode = "workspace_reconciliation_required";
+        vm.ProviderFirewallId = null;
         operation.ErrorCode = "workspace_reconciliation_required";
         operation.ProviderEvidenceJson = """{"allocationAttempted":false}""";
         workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
@@ -571,10 +572,39 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ReconciliationCleansFirewallWhoseCreateResponseWasLostBeforeItsIdWasRecorded()
+    {
+        var (workspace, vm, operation) = await Seed("firewall");
+        vm.ProviderFirewallId = null;
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        cloud.AllowProvisioning = true;
+        cloud.BeforeFirewallCreate = () => throw new IOException("Synthetic response lost AFTER firewall creation.");
+        await db.SaveChangesAsync();
+
+        await Hop();
+
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Null((await CurrentVm(vm.Id)).ProviderFirewallId);
+        Assert.True((await CurrentOperation(operation.Id)).ProviderEvidenceJson is { } evidence
+            && JsonDocument.Parse(evidence).RootElement.GetProperty("firewallAttempted").GetBoolean());
+        Assert.Single(cloud.Firewalls);
+
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        Assert.Empty(cloud.Firewalls);
+        Assert.Equal("firewall-owned", Assert.Single(cloud.DeletedFirewalls));
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("reconciled-absent", (await CurrentOperation(operation.Id)).Step);
+    }
+
+    [Fact]
     public async Task FailedStartAfterAllocationAttemptReconcilesOnlyAfterExactProviderAbsence()
     {
         var (workspace, vm, operation) = await Seed("allocate");
         vm.Phase = "blocked"; vm.ErrorCode = "workspace_reconciliation_required";
+        vm.ProviderFirewallId = null;
         operation.ErrorCode = "workspace_reconciliation_required";
         operation.ProviderEvidenceJson = """{"allocationAttempted":true}""";
         workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
@@ -2384,6 +2414,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     private sealed class FakeCloud : IDevelopmentWorkspaceProvider
     {
         public Dictionary<string, WorkspaceCloudServer> Servers { get; } = [];
+        public Dictionary<string, WorkspaceCloudFirewall> Firewalls { get; } = [];
         public WorkspaceCloudVolume? Volume { get; set; }
         public Dictionary<string, WorkspaceCloudVolume> SiblingVolumes { get; } = [];
         public Dictionary<string, string> NextLabels { get; set; } = [];
@@ -2415,6 +2446,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             if (RejectVolumeApis) throw new InvalidOperationException("Local-only workspaces cannot call any provider volume API.");
         }
         public Func<Task>? BeforeCreate { get; set; }
+        public Func<Task>? BeforeFirewallCreate { get; set; }
         public bool FormatInGuest { get; set; }
         public bool AllowProvisioning { get; set; }
         bool IDevelopmentWorkspaceProvider.WorkspaceVolumesFormatInGuest => FormatInGuest;
@@ -2532,12 +2564,29 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             return Task.FromResult<WorkspaceCloudAction?>(new("volumes", "detached", "running"));
         }
         public Task<IReadOnlyList<WorkspaceCloudFirewall>> FindWorkspaceFirewallsAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
-            AllowProvisioning ? Task.FromResult<IReadOnlyList<WorkspaceCloudFirewall>>([]) :
-                throw new InvalidOperationException("Firewall lookup was not expected in this stage.");
-        public Task<WorkspaceCloudFirewall> CreateWorkspaceFirewallAsync(string name, IReadOnlyList<string> managementAddresses, IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
-            AllowProvisioning ? Task.FromResult(new WorkspaceCloudFirewall("firewall-owned", name, 0, labels)) :
-                throw new InvalidOperationException("Firewall creation was not expected in this stage.");
+            AllowProvisioning
+                ? Task.FromResult<IReadOnlyList<WorkspaceCloudFirewall>>(Firewalls.Values.Where(x =>
+                    labels.All(label => x.Labels.TryGetValue(label.Key, out var value) && value == label.Value)).ToArray())
+                : throw new InvalidOperationException("Firewall lookup was not expected in this stage.");
+        public async Task<WorkspaceCloudFirewall> CreateWorkspaceFirewallAsync(string name, IReadOnlyList<string> managementAddresses,
+            IReadOnlyDictionary<string, string> labels, CancellationToken ct)
+        {
+            if (!AllowProvisioning) throw new InvalidOperationException("Firewall creation was not expected in this stage.");
+            var firewall = new WorkspaceCloudFirewall("firewall-owned", name, 0, labels);
+            Firewalls[firewall.Id] = firewall;
+            if (BeforeFirewallCreate is not null) await BeforeFirewallCreate();
+            return firewall;
+        }
         public Task DeleteWorkspaceFirewallAsync(string id, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
-        { DeletedFirewalls.Add(id); return Task.CompletedTask; }
+        {
+            if (Firewalls.TryGetValue(id, out var firewall))
+            {
+                WorkspaceOwnership.Require(firewall.Labels, labels);
+                if (firewall.AttachedServers != 0) throw new InvalidOperationException("Workspace firewall still protects a server.");
+                Firewalls.Remove(id);
+            }
+            DeletedFirewalls.Add(id);
+            return Task.CompletedTask;
+        }
     }
 }

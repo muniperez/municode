@@ -9,7 +9,8 @@ public sealed partial class DevelopmentWorkspaceProcessor
 {
     private static bool NoAllocationAttempt(DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op, Evidence evidence) =>
         !evidence.AllocationAttempted && vm.ProviderServerId is null && vm.ProviderIpId is null
-        && vm.ProviderActionId is null && evidence.Actions.Count == 0
+        && vm.ProviderActionId is null && vm.ProviderFirewallId is null && !evidence.FirewallAttempted
+        && evidence.Actions.Count == 0
         && op.Step is ("pending" or "git-recovery-pending" or "bootstrap-secret" or "volume"
             or "volume-ready" or "firewall" or "allocate");
 
@@ -61,6 +62,9 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 WorkspaceOwnership.Require(discovered[0].Labels, labels);
                 throw new InvalidOperationException("An exact workspace VM is still present.");
             }
+
+            if (evidence.FirewallAttempted || vm.ProviderFirewallId is not null)
+                await VerifyAndRemoveWorkspaceFirewallAsync(provider, labels, vm.ProviderFirewallId, ct);
         }
         if (vm.Kind == DevelopmentWorkspaceVmKinds.Primary && workspace.StorageLayout != 3)
         {
@@ -94,7 +98,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
             fresh.ProviderEvidenceJson = JsonSerializer.Serialize(evidence, Json);
             fresh.Status = "failed";
             fresh.ErrorCode = "workspace_start_reconciled_absent";
-            fresh.ErrorMessage = "The failed start was reconciled after confirming its workspace VM is absent. Compute quota is released.";
+            fresh.ErrorMessage = "The failed start was reconciled after confirming its workspace VM and owned firewall are absent. Compute quota is released.";
             fresh.LeaseToken = null; fresh.LeaseOwner = null; fresh.LeaseExpiresAt = null;
             machine.DesiredState = "stopped"; machine.Phase = "stopped"; machine.ComputeReserved = false;
             machine.GatewayReady = false; machine.ProviderServerId = null; machine.ProviderIpId = null;
@@ -107,5 +111,28 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 owner.VolumeStatus = owner.ProviderVolumeId is null ? "pending" : "retained";
             }
         }, ct);
+    }
+
+    private static async Task VerifyAndRemoveWorkspaceFirewallAsync(IDevelopmentWorkspaceProvider cloud,
+        IReadOnlyDictionary<string, string> labels, string? recordedId, CancellationToken ct)
+    {
+        var matches = await cloud.FindWorkspaceFirewallsAsync(labels, ct);
+        if (matches.Count > 1)
+            throw new InvalidOperationException("Provider inventory contains ambiguous workspace firewalls.");
+        var found = matches.SingleOrDefault();
+        if (recordedId is not null && found is not null && found.Id != recordedId)
+            throw new InvalidOperationException("Provider firewall inventory differs from the recorded workspace identity.");
+        if (found is not null)
+        {
+            WorkspaceOwnership.Require(found.Labels, labels);
+            if (found.AttachedServers != 0)
+                throw new InvalidOperationException("The workspace firewall still protects a provider server.");
+        }
+
+        var firewallId = recordedId ?? found?.Id;
+        if (firewallId is null) return;
+        await cloud.DeleteWorkspaceFirewallAsync(firewallId, labels, ct);
+        if ((await cloud.FindWorkspaceFirewallsAsync(labels, ct)).Count != 0)
+            throw new InvalidOperationException("Workspace firewall absence is not confirmed.");
     }
 }
