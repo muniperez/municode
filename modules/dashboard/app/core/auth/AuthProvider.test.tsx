@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { apiRequest, setCsrfToken } from "../../api/apiClient";
 import { accountCapabilities, accountProfile, accountSession, authFixture, jsonResponse } from "../../test/accountFixtures";
+import { ApiError } from "../../models/controlPlane";
 import { AuthContext, AuthProvider, useAuth } from "./AuthProvider";
 import { AuthenticatedArea } from "./AuthenticatedArea";
 import { GuestArea } from "./GuestArea";
@@ -139,6 +141,19 @@ function LocationProbe() {
   const location = useLocation();
   return <p>{JSON.stringify(location.state)}</p>;
 }
+function ProtectedRequest({ paths = ["/api/development-workspaces"] }: { paths?: string[] }) {
+  const [message, setMessage] = useState<string | null>(null);
+  return <>
+    <p>Workspace content</p>
+    <button onClick={() => void Promise.all(paths.map(path => apiRequest(path))).catch(error => {
+      setMessage(error instanceof ApiError ? `${error.status}:${error.message}` : "Request failed");
+    })}>Load workspaces</button>
+    {message ? <p role="alert">{message}</p> : null}
+  </>;
+}
+function AuthStatusProbe() {
+  return <p>{useAuth().status}</p>;
+}
 it("preserves CLI consent query through the protected route and sign-in state", async () => {
   render(<AuthContext.Provider value={authFixture({ status: "unauthenticated" })}>
     <MemoryRouter initialEntries={["/cli/login?session=request-1"]}>
@@ -149,6 +164,60 @@ it("preserves CLI consent query through the protected route and sign-in state", 
     </MemoryRouter>
   </AuthContext.Provider>);
   expect(await screen.findByText('{"from":"/cli/login?session=request-1"}')).toBeInTheDocument();
+});
+it("redirects an expired workspace request to sign-in with its return path and query", async () => {
+  const fetcher = installAccount();
+  render(<AuthProvider><MemoryRouter initialEntries={["/workspaces?filter=active&sort=name"]}>
+    <Routes>
+      <Route path="/workspaces" element={<AuthenticatedArea><ProtectedRequest /></AuthenticatedArea>} />
+      <Route path="/sign-in" element={<LocationProbe />} />
+    </Routes>
+  </MemoryRouter></AuthProvider>);
+  expect(await screen.findByText("Workspace content")).toBeInTheDocument();
+  fetcher.mockImplementationOnce(async () =>
+    jsonResponse({ error: { code: "unauthenticated", message: "Sign in again" } }, 401));
+  fireEvent.click(screen.getByRole("button", { name: "Load workspaces" }));
+  expect(await screen.findByText('{"from":"/workspaces?filter=active&sort=name"}')).toBeInTheDocument();
+  expect(screen.queryByText("Workspace content")).not.toBeInTheDocument();
+});
+it("redirects after a 403 when the central session check confirms expiry", async () => {
+  const fetcher = installAccount();
+  render(<AuthProvider><MemoryRouter initialEntries={["/workspaces?tab=storage"]}>
+    <Routes>
+      <Route path="/workspaces" element={<AuthenticatedArea><ProtectedRequest /></AuthenticatedArea>} />
+      <Route path="/sign-in" element={<LocationProbe />} />
+    </Routes>
+  </MemoryRouter></AuthProvider>);
+  expect(await screen.findByText("Workspace content")).toBeInTheDocument();
+  fetcher.mockImplementationOnce(async () =>
+    jsonResponse({ error: { code: "forbidden", message: "Access denied." } }, 403));
+  fetcher.mockImplementationOnce(async () =>
+    jsonResponse({ error: { code: "unauthenticated", message: "Sign in again" } }, 401));
+  fireEvent.click(screen.getByRole("button", { name: "Load workspaces" }));
+  expect(await screen.findByText('{"from":"/workspaces?tab=storage"}')).toBeInTheDocument();
+  expect(screen.queryByText("Workspace content")).not.toBeInTheDocument();
+});
+it("checks an ambiguous 403 once and keeps permission UI for a valid session", async () => {
+  const fetcher = installAccount();
+  render(<AuthProvider><MemoryRouter initialEntries={["/workspaces?filter=active"]}>
+    <Routes>
+      <Route path="/workspaces" element={<AuthenticatedArea><><AuthStatusProbe />
+        <ProtectedRequest paths={["/api/development-workspaces", "/api/providers"]} />
+      </></AuthenticatedArea>} />
+      <Route path="/sign-in" element={<LocationProbe />} />
+    </Routes>
+  </MemoryRouter></AuthProvider>);
+  await screen.findByText("Workspace content");
+  fetcher.mockImplementationOnce(async () =>
+    jsonResponse({ error: { code: "forbidden", message: "You do not have permission." } }, 403));
+  fetcher.mockImplementationOnce(async () =>
+    jsonResponse({ error: { code: "forbidden", message: "You do not have permission." } }, 403));
+  fireEvent.click(screen.getByRole("button", { name: "Load workspaces" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("403:You do not have permission.");
+  await waitFor(() => expect(fetcher.mock.calls.filter(([input]) => String(input).endsWith("/session"))).toHaveLength(2));
+  expect(screen.getByText("authenticated")).toBeInTheDocument();
+  expect(screen.getByText("Workspace content")).toBeInTheDocument();
+  expect(screen.queryByText('{"from":"/workspaces?filter=active"}')).not.toBeInTheDocument();
 });
 it("blocks outages without redirecting or revealing protected content", async () => {
   const refresh = vi.fn();
