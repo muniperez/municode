@@ -6,6 +6,7 @@ import subprocess
 
 
 PINNED_SERIAL = "__PINNED_SERIAL__"
+FINAL_DROPIN = "[Unit]\nRequires=ssh.service\nAfter=ssh.service\n"
 
 
 def command(*args):
@@ -40,6 +41,13 @@ def configure(root=Path("/"), run=command):
     systemctl("daemon-reload")
     require(systemctl("show", "--property=LoadState", "--value", "ssh.service") == "loaded" and
             fragment("ssh.service") == unit.resolve(), "Unexpected ssh.service")
+    require("cloud-init.service" in systemctl("show", "--property=After", "--value",
+                                              "ssh.service").split(),
+            "ssh.service must wait for cloud-init")
+    final = root / "usr/lib/systemd/system/cloud-final.service"
+    require(final.is_file() and not final.is_symlink() and
+            systemctl("show", "--property=LoadState", "--value", "cloud-final.service") == "loaded" and
+            fragment("cloud-final.service") == final.resolve(), "Unexpected cloud-final.service")
 
     paths = run("systemd-analyze", "unit-paths").splitlines()
     require(paths and all(path.startswith("/") for path in paths), "Invalid systemd unit search paths")
@@ -54,11 +62,31 @@ def configure(root=Path("/"), run=command):
     state = systemctl("show", "--property=LoadState", "--value", "sshd.service")
     require(state == "not-found" or (state == "loaded" and fragment("sshd.service") == unit.resolve()),
             "Conflicting systemd sshd.service")
+    directory = root / "etc/systemd/system/cloud-final.service.d"
+    require(not directory.is_symlink() and (not directory.exists() or directory.is_dir()),
+            "Conflicting cloud-final.service drop-in directory")
+    dropin = directory / "50-municode-vultr-ssh.conf"
+    if os.path.lexists(dropin):
+        require(dropin.is_file() and not dropin.is_symlink() and dropin.read_text() == FINAL_DROPIN,
+                "Conflicting cloud-final.service drop-in")
+    else:
+        directory.mkdir(mode=0o755, exist_ok=True)
+        fd = os.open(dropin, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(FINAL_DROPIN)
     if not os.path.lexists(alias):
         alias.symlink_to("../../../usr/lib/systemd/system/ssh.service")
     systemctl("daemon-reload")
     require(systemctl("show", "--property=LoadState", "--value", "sshd.service") == "loaded" and
             fragment("sshd.service") == unit.resolve(), "sshd.service alias failed to load")
+    for property_name in ("Requires", "After"):
+        require("ssh.service" in systemctl("show", "--property=" + property_name, "--value",
+                                           "cloud-final.service").split(),
+                "cloud-final.service must wait for ssh.service")
+    require("/etc/systemd/system/cloud-final.service.d/50-municode-vultr-ssh.conf" in
+            systemctl("show", "--property=DropInPaths", "--value", "cloud-final.service").split(),
+            "cloud-final.service drop-in not loaded")
+    systemctl("start", "--no-block", "ssh.service")
 
 
 if __name__ == "__main__":

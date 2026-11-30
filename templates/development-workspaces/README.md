@@ -194,9 +194,15 @@ bootcmd. Do not put provider credentials in user-data. The early command checks
 the datasource, OS, architecture, locked serial, and systemd unit; it creates a
 persistent `sshd.service` alias to Ubuntu's `ssh.service` only when safe; it
 refuses alias-specific systemd drop-ins and dependency directories so these
-cannot silently alter the existing SSH service.
+cannot silently alter the existing SSH service. Since Ubuntu can socket-activate
+SSH, the alias alone does not make reload possible. The command also installs a
+persistent `cloud-final.service` dependency on `ssh.service`, verifies that SSH
+starts after cloud-init's network stage, and queues SSH without blocking bootcmd.
+This lets host keys be generated before SSH starts and makes cloud-final wait for
+the service before running Vultr vendor scripts. A conflicting drop-in is refused.
 It preserves Vultr vendor-data and fails cloud-init on a conflict or error. The
-alias remains after generalization for the captured image's first boot.
+alias and ordering drop-in remain after generalization for the captured image's
+first boot. This ordering fix requires live first-boot qualification.
 
 Before installing anything, `cloud-init status --wait` must exit successfully and
 `cloud-init status --long` must report completion without errors. A failed gate
