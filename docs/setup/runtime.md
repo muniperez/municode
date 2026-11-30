@@ -16,7 +16,9 @@ service credential and private network access to the API and worker.
    For an optional [prepared image](../../templates/development-workspaces/README.md#prepared-image),
    use the **installed** manifest's SHA-256, matching provider snapshot ID, account, region, T3
    version and protocol in the image registration. Set current pricing before enabling workspace
-   lifecycle requests.
+   lifecycle requests. The narrowly scoped, default-deny opt-in for Vultr `Custom`/`iso`
+   OS ID 159 snapshots and its operator trust requirements are documented in
+   [provider images](../../templates/development-workspaces/README.md#register-the-captured-image).
 2. Create a dedicated Municode worker SSH keypair, for example with
    `ssh-keygen -t ed25519 -f <protected-directory>/worker-ssh`. Set
    `WorkspaceSsh:PrivateKeyFile` to its absolute owner-only path and

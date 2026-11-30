@@ -2851,8 +2851,9 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             return Task.CompletedTask;
         }
         public string ImageType { get; set; } = "snapshot";
+        public WorkspaceCloudImage? ImageOverride { get; set; }
         public Task<WorkspaceCloudImage?> GetWorkspaceImageAsync(string id, CancellationToken ct) =>
-            Task.FromResult<WorkspaceCloudImage?>(new(id, "available", ImageType, "x86", "ubuntu", new Dictionary<string, string>()));
+            Task.FromResult<WorkspaceCloudImage?>(ImageOverride ?? new(id, "available", ImageType, "x86", "ubuntu", new Dictionary<string, string>()));
         public Task<WorkspaceCloudAction> GetWorkspaceActionAsync(string resource, string id, CancellationToken ct)
         {
             if (resource == "instance-create")

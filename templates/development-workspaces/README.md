@@ -245,12 +245,35 @@ Then run the disposable-builder commands above, power off, and capture.
 #### Register the captured image
 
 Before registration, confirm that the provider reports the captured image as an
-available x86 Ubuntu snapshot. The worker refuses anything else. On DigitalOcean,
+available x86 Ubuntu snapshot, except for the narrowly scoped Vultr trust option below. On DigitalOcean,
 `doctl compute image get <id>` must show the distribution `Ubuntu`. On Vultr, the
 snapshot's `os_id` from `vultr-cli snapshot get <id>` must map to `family` `ubuntu`
-and `arch` `x64` in `vultr-cli os list`. If an imported lineage reports any other OS
-or an unknown one, stop. Don't relabel or spoof it. Live qualification of both import
-paths is tracked in #32.
+and `arch` `x64` in `vultr-cli os list`, unless the exact option below is used.
+For all other metadata, including unknown catalog entries, stop. Don't relabel or spoof it.
+
+Vultr's verified pinned RAW import and capture can report `os_id` 159, catalog
+`Custom`, `family` `iso`, `arch` `x64`. For one exact private captured snapshot,
+an operator may set `"AllowVultrCustomIso159Snapshot": true` on its `Source: "snapshot"`
+image registration. The default is false; this does not authorize other custom IDs,
+families, architectures, system images, providers, accounts or snapshots. The worker
+requires the snapshot to be complete and its catalog architecture normalized to x86;
+it retains the provider's actual OS ID and family. The registration must remain enabled
+and runtime-qualified, with a nonfuture `QualifiedAt`, the reserved provider account,
+snapshot ID, installed manifest digest and allowed region. API and worker must use the
+same registration; never repoint the key. Removal or invalidation of the opt-in blocks
+an in-progress start, and the worker rechecks metadata before compute allocation.
+
+This is **operator trust**, not provider proof of Ubuntu, guest architecture, provenance,
+or image safety. Verify the pinned QCOW2 and derived RAW, independently verify the
+uploaded bytes, boot the imported image, and check Ubuntu 24.04, x86_64, `cloud-id vultr`,
+cloud-init completion and the pinned serial. Follow the build, native provenance checks,
+generalization and private capture instructions, bind the exact captured snapshot to the
+installed manifest digest, and complete the isolated lifecycle and provider-cleanup
+[release acceptance](../../docs/setup/runtime.md#release-a-workspace-image) before user
+promotion. Runtime enrollment checks the installed manifest digest, but guest-reported
+data is not cryptographic attestation. Test registration qualification flags permit that
+isolated acceptance; they are not release approval. Neither #299 nor #301 has passed
+live qualification; the import and lifecycle validation remain tracked in #32 and #286.
 
 Each `DevelopmentWorkspaces:Images:<image-key>` entry names exactly one
 `ProviderAccountId` and `ProviderImageId`. Register one image key per provider account

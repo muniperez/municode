@@ -36,6 +36,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public DateTimeOffset? SshReadyAt { get; set; }
         public DateTimeOffset? ProvisionDeadline { get; set; }
         public bool ProvisionStarted { get; set; }
+        public bool VultrCustomIso159Snapshot { get; set; }
         public List<WorkspaceCloudAction> Actions { get; set; } = [];
         public DateTimeOffset? GatewayRevokedAt { get; set; }
         public string? ReceiptId { get; set; }
@@ -224,6 +225,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
             throw new InvalidOperationException("Pinned saved Git source differs from the generation being started.");
         if (op.Step == "git-recovery-pending" && evidence.GitRecovery is null)
             throw new InvalidOperationException("Saved Git recovery evidence is missing.");
+        if (evidence.VultrCustomIso159Snapshot)
+            await RequireVultrCustomRegistrationAsync(workspace, vm, op, ct);
         switch (op.Step)
         {
             case "pending":
@@ -238,7 +241,13 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 }
                 var image = await cloud.GetWorkspaceImageAsync(op.ProviderImage, ct);
                 var stockImage = StockImage(vm, op);
-                if (image is null || image.Status != "available" || image.Architecture != "x86" || image.OsFlavor != "ubuntu"
+                var custom = IsVultrCustomIso159(image, op.ProviderImage);
+                if (custom)
+                {
+                    await RequireVultrCustomRegistrationAsync(workspace, vm, op, ct);
+                    evidence.VultrCustomIso159Snapshot = true;
+                }
+                else if (image is null || image.Status != "available" || image.Architecture != "x86" || image.OsFlavor != "ubuntu"
                     || (stockImage ? image.Type is not ("system" or "base") : image.Type != "snapshot"))
                     throw new InvalidOperationException(stockImage
                         ? "The provider's stock Ubuntu amd64 image is unavailable."
@@ -312,6 +321,9 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 var firewallId = firewall.Id;
                 await SaveAsync(op, evidence, "allocate", (_, fresh, _) => fresh.ProviderFirewallId = firewallId, ct); break;
             case "allocate":
+                if (evidence.VultrCustomIso159Snapshot &&
+                    !IsVultrCustomIso159(await cloud.GetWorkspaceImageAsync(op.ProviderImage, ct), op.ProviderImage))
+                    throw new InvalidOperationException("The trusted Vultr custom snapshot metadata changed.");
                 var matches = await cloud.FindWorkspaceServersAsync(ComputeLabels(workspace, vm), ct);
                 if (matches.Count > 1) throw new InvalidOperationException("Workspace compute allocation is ambiguous.");
                 var server = matches.SingleOrDefault();
@@ -443,6 +455,34 @@ public sealed partial class DevelopmentWorkspaceProcessor(
     }
 
     internal const int ProvisionMinutes = 45;
+
+    private static bool IsVultrCustomIso159(WorkspaceCloudImage? image, string id) =>
+        image is { Status: "available", Type: "snapshot", Architecture: "x86", OsFlavor: "iso",
+            ProviderOsId: 159, ProviderArchitecture: "x64", ProviderStatus: "complete" }
+        && image.Id == id;
+
+    private async Task RequireVultrCustomRegistrationAsync(DevelopmentWorkspace workspace, DevelopmentWorkspaceVm vm,
+        DevelopmentWorkspaceOperation op, CancellationToken ct)
+    {
+        if (workspace.Id != vm.WorkspaceId || workspace.Id != op.WorkspaceId || vm.Id != op.VmId ||
+            workspace.OrganizationId != vm.OrganizationId || workspace.ProviderAccountId != vm.ProviderAccountId ||
+            vm.ProviderAccountId != op.ProviderAccountId || vm.ImageId != op.ImageId ||
+            vm.ProviderImage != op.ProviderImage ||
+            !string.Equals(vm.ImageManifestSha256, op.ImageManifestSha256, StringComparison.OrdinalIgnoreCase) ||
+            vm.Architecture != "linux/amd64" ||
+            !policy.Value.Images.TryGetValue(op.ImageId, out var image) ||
+            !image.AllowVultrCustomIso159Snapshot || image.Source != WorkspaceRecipe.SnapshotSource ||
+            !image.Enabled || !image.RuntimeQualified || image.QualifiedAt is null || image.QualifiedAt > Now ||
+            image.Architecture != "linux/amd64" || !image.HasSupportedT3Protocol() ||
+            image.ProviderAccountId != op.ProviderAccountId || image.ProviderImageId != op.ProviderImage ||
+            !string.Equals(image.ManifestSha256, op.ImageManifestSha256, StringComparison.OrdinalIgnoreCase) ||
+            op.ImageManifestSha256.Length != 64 || !op.ImageManifestSha256.All(Uri.IsHexDigit) ||
+            !image.AllowedRegions.Contains(op.Region, StringComparer.Ordinal) ||
+            workspace.Region != op.Region || vm.Region != op.Region ||
+            !await db.ProviderAccounts.AsNoTracking().AnyAsync(x => x.Id == op.ProviderAccountId &&
+                x.OrganizationId == vm.OrganizationId && x.ProviderType == CloudProvider.Vultr && x.Enabled, ct))
+            throw new InvalidOperationException("The trusted Vultr custom snapshot has no matching qualified registration and reservation.");
+    }
 
     // Policy images keep their source; a stock image is only trusted for the exact provider image it names.
     private bool StockImage(DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op) =>

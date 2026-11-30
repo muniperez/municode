@@ -410,6 +410,34 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
         handler.QueueJsonResponse("""{"os":[{"id":1743,"family":"ubuntu","arch":"x64"},{"id":2284,"family":"ubuntu","arch":"x64"}],"meta":{"links":{"next":""}}}""");
         var image = await Vultr(handler).GetWorkspaceImageAsync("snap-owned", default);
         Assert.Equal(new[] { "available", "snapshot", "x86", "ubuntu" }, new[] { image!.Status, image.Type, image.Architecture, image.OsFlavor });
+        Assert.Equal(2284, image.ProviderOsId);
+    }
+
+    [Theory]
+    [InlineData(159, "iso", "x64", "complete", "available", "x86")]
+    [InlineData(160, "iso", "arm64", "pending", "pending", "arm64")]
+    public async Task VultrSnapshotPreservesCustomCatalogMetadata(int osId, string family, string arch, string status, string expectedStatus, string expectedArch)
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse(JsonSerializer.Serialize(new { snapshot = new { id = "snap-owned", status, os_id = osId } }));
+        handler.QueueJsonResponse(JsonSerializer.Serialize(new { os = new[] { new { id = osId, family, arch } }, meta = new { links = new { next = "" } } }));
+        var image = await Vultr(handler).GetWorkspaceImageAsync("snap-owned", default);
+        Assert.Equal(("snap-owned", expectedStatus, "snapshot", expectedArch, family, osId),
+            (image!.Id, image.Status, image.Type, image.Architecture, image.OsFlavor, image.ProviderOsId));
+        Assert.Equal(arch, image.ProviderArchitecture);
+        Assert.Equal(status, image.ProviderStatus);
+    }
+
+    [Fact]
+    public async Task VultrUnknownCatalogEntryDoesNotInventMetadata()
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse("""{"snapshot":{"id":"snap-owned","status":"complete","os_id":159}}""");
+        handler.QueueJsonResponse("""{"os":[],"meta":{"links":{"next":""}}}""");
+        var image = await Vultr(handler).GetWorkspaceImageAsync("snap-owned", default);
+        Assert.Equal(159, image!.ProviderOsId);
+        Assert.Null(image.OsFlavor);
+        Assert.Equal("", image.Architecture);
     }
 
     [Fact]
