@@ -13,7 +13,8 @@ public sealed record WorkspaceCloudVolume(
 
 public sealed record WorkspaceCloudImage(
     string Id, string Status, string Type, string Architecture, string? OsFlavor,
-    IReadOnlyDictionary<string, string> Labels);
+    IReadOnlyDictionary<string, string> Labels, int? ProviderOsId = null, string? ProviderArchitecture = null,
+    string? ProviderStatus = null);
 
 public sealed record WorkspaceCloudFirewall(
     string Id, string Name, int AttachedServers, IReadOnlyDictionary<string, string> Labels);

@@ -159,6 +159,7 @@ public sealed partial class DevelopmentWorkspaceService
 
     private bool EligibleImageMetadata(DevelopmentWorkspaceImage image, bool forNewWorkspace) =>
         image.Enabled && image.HasKnownSource() && image.RuntimeQualified && image.QualifiedAt is not null && image.QualifiedAt <= Now
+        && (!image.AllowVultrCustomIso159Snapshot || image.Source == WorkspaceRecipe.SnapshotSource)
         && Sha(image.ManifestSha256, 64)
         && image.Architecture == "linux/amd64" && image.HasSupportedT3Protocol()
         && (!forNewWorkspace || image.T3ConnectForNewWorkspaces);
@@ -179,6 +180,7 @@ public sealed partial class DevelopmentWorkspaceService
         plan.OrganizationId == organizationId && plan.Enabled && plan.AccountEnabled
         && plan.ProviderType is CloudProvider.Hetzner or CloudProvider.DigitalOcean or CloudProvider.Vultr && plan.AccountOrganizationId == organizationId
         && plan.BuildPlatform == "linux/amd64" && image.ProviderAccountId == plan.ProviderAccountId
+        && (!image.AllowVultrCustomIso159Snapshot || plan.ProviderType == CloudProvider.Vultr)
         && (!image.IsStockUbuntu() || ValidStockUbuntuProviderImageId(image.ProviderImageId, plan.ProviderType))
         && image.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal)
         && profile.AllowedSkus.Contains(plan.Sku, StringComparer.Ordinal)

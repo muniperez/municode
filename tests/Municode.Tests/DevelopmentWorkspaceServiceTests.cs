@@ -68,6 +68,28 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
     private static DevelopmentWorkspaceVm Primary(DevelopmentWorkspace workspace) => workspace.Vms.Single(x => x.Kind == "primary");
 
     [Theory]
+    [InlineData(CloudProvider.Vultr, "snapshot", true)]
+    [InlineData(CloudProvider.Hetzner, "snapshot", false)]
+    [InlineData(CloudProvider.DigitalOcean, "snapshot", false)]
+    [InlineData(CloudProvider.Vultr, "ubuntu", false)]
+    public async Task VultrCustomOptInIsRestrictedToVultrSnapshotRegistrations(CloudProvider provider, string source, bool allowed)
+    {
+        (await db.ProviderAccounts.SingleAsync()).ProviderType = provider;
+        await db.SaveChangesAsync();
+        var image = policy.Images["qualified"];
+        image.AllowVultrCustomIso159Snapshot = true;
+        image.Source = source;
+        if (source == "ubuntu") image.ProviderImageId = "2284";
+        var selections = await Service().GetSelectionsAsync("org", null, default);
+        Assert.Equal(allowed, selections.Options.Count > 0);
+        if (allowed)
+            Assert.NotNull(await Service().CreateAsync(Create(), "actor", default));
+        else
+            await AssertCode(source == "ubuntu" ? "workspace_image_invalid" : "workspace_plan_invalid",
+                () => Service().CreateAsync(Create(), "actor", default));
+    }
+
+    [Theory]
     [InlineData(CloudProvider.Hetzner)]
     [InlineData(CloudProvider.DigitalOcean)]
     [InlineData(CloudProvider.Vultr)]
