@@ -290,6 +290,28 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     return;
                 }
             }
+            else if (pending.Resource == "block-create")
+            {
+                var labels = VolumeLabels(workspace);
+                var volume = await cloud.GetWorkspaceVolumeAsync(pending.Id, ct);
+                var inventory = await cloud.FindWorkspaceVolumesAsync(labels, ct);
+                if (volume is null)
+                {
+                    if (inventory.Any(x => x.Id == pending.Id))
+                        throw DeleteBlocked("workspace_force_delete_volume_visibility_mismatch",
+                            "Provider volume lookup and exact-ownership inventory disagree. Preserve workspace reservations and retry after provider visibility is consistent.");
+                    evidence.ForcePreviousActions.RemoveAt(0);
+                    await SaveAsync(op, evidence, "force-discover", null, ct);
+                    return;
+                }
+                if (volume.Id != pending.Id || !WorkspaceOwnership.Matches(volume.Labels, labels) ||
+                    volume.Region != workspace.Region ||
+                    workspace.VolumeSizeGb > 0 && volume.SizeGb != workspace.VolumeSizeGb ||
+                    inventory.Count != 1 || inventory[0].Id != pending.Id ||
+                    workspace.ProviderVolumeId is not null && workspace.ProviderVolumeId != pending.Id)
+                    throw DeleteBlocked("workspace_force_delete_volume_ownership_mismatch",
+                        "A prior volume-create action points to storage that is not the unique recorded workspace volume. Preserve it and contact an operator to reconcile ownership.");
+            }
 
             var action = await cloud.GetWorkspaceActionAsync(pending.Resource, pending.Id, ct);
             if (action.Status is not ("success" or "error"))
