@@ -15,13 +15,13 @@ public sealed partial class DevelopmentWorkspaceProcessor
         status.TryGetProperty("activityAt", out var useful) && useful.ValueKind != JsonValueKind.Null &&
         useful.TryGetDouble(out var seconds) ? seconds : null;
 
-    // Records the guest's layout 2 checkpoint freshness; "Unavailable" or an unknown state keeps the
-    // last known value. Returns whether anything changed.
+    // Records the guest's layout 2 checkpoint freshness without moving the last-success time backward.
+    // Returns whether anything changed.
     private bool ApplyCheckpointStatus(DevelopmentWorkspace owner, JsonElement checkpoint)
     {
         var state = checkpoint.TryGetProperty("state", out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString() : null;
-        if (state is not ("Fresh" or "Stale" or "Failed" or "Missing")) return false;
+        if (state is not ("Fresh" or "Stale" or "Failed" or "Missing" or "Unavailable")) return false;
         var previous = (owner.LastCheckpointAt, owner.CheckpointStatus);
         if (checkpoint.TryGetProperty("completedAt", out var completed) && completed.ValueKind == JsonValueKind.Number &&
             completed.TryGetDouble(out var seconds) && seconds > 0 && seconds < 253402300799)

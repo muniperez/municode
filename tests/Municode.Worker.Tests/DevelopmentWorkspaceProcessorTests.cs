@@ -1806,10 +1806,11 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         var stored = await CurrentWorkspace(workspace.Id);
         Assert.Equal(("Failed", response.LastCheckpointAt), (stored.CheckpointStatus, stored.LastCheckpointAt));
 
-        // An unreadable store or a missing report keeps the last known status.
+        // An unavailable volume is visible without moving the last successful checkpoint time.
         runtime.CheckpointStatus = new { state = "Unavailable" };
         await Processor().MonitorVmAsync(await CurrentVm(vm.Id), default);
-        Assert.Equal("Failed", (await CurrentWorkspace(workspace.Id)).CheckpointStatus);
+        stored = await CurrentWorkspace(workspace.Id);
+        Assert.Equal(("Unavailable", response.LastCheckpointAt), (stored.CheckpointStatus, stored.LastCheckpointAt));
 
         // A guest clock slightly ahead is clamped to the worker's time.
         runtime.CheckpointStatus = new { state = "Fresh", completedAt = Seconds(TimeSpan.FromMinutes(-2)) };

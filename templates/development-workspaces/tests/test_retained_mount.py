@@ -44,7 +44,7 @@ class MountRecoveryTests(unittest.TestCase):
         self.assertEqual(1, self.adapter.mount.call_count)
         self.assertTrue(self.claim["initializeOwner"])
 
-    def test_local_checkouts_reattach_only_kept_trees_after_reboot(self):
+    def test_local_workspace_stays_mounted_when_repositories_need_bootstrap_restore(self):
         config = dict(self.config, storageLayout=2)
         self.state["configDigest"] = rt.digest(config)
         self.device.exists.return_value = True
@@ -55,7 +55,8 @@ class MountRecoveryTests(unittest.TestCase):
         self.adapter.attach_repos.side_effect = rt.Blocked("Checkout tree must be restored")
         with patch.object(rt, "run") as command, self.assertRaisesRegex(rt.Blocked, "must be restored"):
             rt.mount_for_services(config, self.state_dir)
-        command.assert_called_once_with(["umount", "/workspace"], timeout=30)
+        command.assert_not_called()
+        self.adapter.verify_local_mount.assert_called()
 
     def test_missing_device_times_out_without_mount_or_fallback(self):
         self.device.exists.return_value = False

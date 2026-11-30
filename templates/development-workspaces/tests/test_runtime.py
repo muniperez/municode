@@ -41,6 +41,9 @@ class FakeLinux:
         self.frozen = False
         self.ro = False
         self.mounted = False
+        self.local_mounted = False
+        self.retained_available = True
+        self.repos_attached = False
         self.uuid = "fixture-fs"
         self.owner = {"workspaceId": "workspace"}
         self.launches = 0
@@ -61,7 +64,23 @@ class FakeLinux:
         rt.require(not self.mounted, "Ephemeral cannot mount primary")
 
     def verify_workspace_mount(self):
-        rt.require(self.mounted, "Retained volume is not mounted")
+        rt.require(self.local_mounted if self.local_mounted else self.mounted,
+                   "Workspace mount is not mounted")
+        if self.local_mounted:
+            rt.require(self.repos_attached, "Checkout mount is missing")
+
+    def mount_local(self, create=False, readonly=False):
+        self.events.append("mount-local")
+        self.local_mounted = True
+
+    def try_mount_retained(self):
+        self.events.append("try-mount-retained")
+        self.mounted = self.retained_available
+        return dict(state="ready" if self.retained_available else "unavailable")
+
+    def attach_repos(self, restore=True, readonly=False):
+        self.events.append("attach-repos")
+        self.repos_attached = True
 
     def layout(self):
         self.events.append("layout")
@@ -136,16 +155,18 @@ class FakeLinux:
         self.events.append("scratch-resume")
 
     def migrate_layout(self, requested):
-        self.events.append("migrate-layout" if requested else "migration-check")
+        self.events.append("migration-check")
 
     def finish_layout_migration(self):
         return None
 
-    def attach_repos(self, restore=True):
+    def attach_repos(self, restore=True, readonly=False):
         self.events.append("attach-repos")
+        self.repos_attached = True
 
     def checkpoint_repos(self, operation):
         self.events.append("repos-checkpoint")
+        rt.require(self.retained_available, "Retained checkpoint volume is unavailable")
         rt.require(self.frozen and not self.ro and self.mounted, "Checkpoint needs a fenced writable volume")
         if self.checkpoint_error:
             raise rt.Blocked("Final checkout checkpoint failed: " + self.checkpoint_error)
@@ -161,6 +182,8 @@ class FakeLinux:
         self.events.append("periodic-checkpoint-stop")
 
     def checkpoint_status(self):
+        if not self.retained_available:
+            return dict(state="unavailable", reason="Retained checkpoint volume is unavailable")
         if isinstance(self.checkpoint_state, Exception):
             raise self.checkpoint_state
         return self.checkpoint_state
@@ -1073,6 +1096,28 @@ class RuntimeTests(unittest.TestCase):
         status = self.request("status")
         self.assertEqual(dict(state="Unavailable"), status["checkpoint"])
         self.assertEqual("Ready", status["phase"])
+
+    def test_missing_checkpoint_volume_keeps_local_workspace_available(self):
+        config = dict(self.primary().c, storageLayout=2, checkpointIntervalSeconds=120)
+        self.adapter.retained_available = False
+        self.runtime = rt.Runtime(config, self.root / "local-unavailable", self.adapter, self.g)
+        self.request("bootstrap")
+
+        status = self.request("status", includeWorkInventory=True)
+        self.assertEqual("Ready", status["phase"])
+        self.assertEqual("Unavailable", status["checkpoint"]["state"])
+        self.assertIn("workInventory", status)
+        self.assertTrue(self.adapter.local_mounted)
+        self.assertTrue(self.adapter.repos_attached)
+        self.assertEqual(0, self.adapter.checkpoints)
+
+        self.assertEqual("fixture-local-task.service",
+                         self.request("task-start", taskId="local-task", argv=["true"])["unit"])
+        self.adapter.live = False
+        self.assert_blocked("quiesce", "Retained checkpoint volume is unavailable")
+        self.assertEqual("Frozen", self.runtime.s["phase"])
+        self.assertTrue(self.adapter.local_mounted)
+        self.assertNotIn("unmount", self.adapter.events)
         self.runtime = self.primary()
         self.request("bootstrap")
         self.assertNotIn("checkpoint", self.request("status"))
@@ -1441,6 +1486,11 @@ class LocalCheckoutTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.workspace = self.root / "workspace"
         (self.workspace / "repos").mkdir(parents=True)
+        self.retained = self.root / "retained"
+        self.retained.mkdir()
+        retained_root = patch.object(rt, "RETAINED_ROOT", str(self.retained))
+        retained_root.start()
+        self.addCleanup(retained_root.stop)
         self.config = dict(vmId="vm-a", generation=3, kind="primary", uid=os.getuid(), gid=os.getgid(),
                            workspace=str(self.workspace), storageLayout=2,
                            volume=dict(providerVolumeId="vol-1", filesystemUuid="fs-1",
@@ -1450,7 +1500,13 @@ class LocalCheckoutTests(unittest.TestCase):
     def adapter(self, local, **changes):
         local.mkdir(exist_ok=True)
         adapter = rt.Linux(dict(self.config, **changes))
-        for name, value in (("local_root", lambda: local), ("verify_repos_mount", lambda: None)):
+        for name, value in (("local_root", lambda: local), ("verify_repos_mount", lambda **kwargs: None),
+                            ("verify_retained_mount", lambda: None),
+                            ("retained_is_verified", lambda: True),
+                            ("try_mount_retained", lambda: dict(state="ready")),
+                            ("mount_local", lambda **kwargs: None),
+                            ("mount_retained", lambda claim: None),
+                            ("verify_local_mount", lambda **kwargs: None)):
             patcher = patch.object(adapter, name, side_effect=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1461,7 +1517,7 @@ class LocalCheckoutTests(unittest.TestCase):
             return adapter.attach_repos(restore=restore)
 
     def marker(self):
-        return json.loads((self.workspace / rt.LAYOUT_MARKER).read_text())
+        return json.loads((self.retained / rt.LAYOUT_MARKER).read_text())
 
     def test_new_volume_starts_empty_and_same_vm_reboot_keeps_newer_edits(self):
         local = self.root / "vm-a"
@@ -1473,7 +1529,7 @@ class LocalCheckoutTests(unittest.TestCase):
                               filesystemUuid="fs-1"),
                          {key: value for key, value in self.marker().items() if key != "initialCheckpoint"})
         self.assertEqual([["mount", "--bind", str(local / "repos"), str(self.workspace / "repos")],
-                          ["mount", "-o", "remount,bind,nodev,nosuid", str(self.workspace / "repos")]],
+                          ["mount", "-o", "remount,bind,nodev,nosuid,rw", str(self.workspace / "repos")]],
                          self.commands)
         (local / "repos/project").mkdir()
         (local / "repos/project/edit.txt").write_text("newer than any checkpoint")
@@ -1488,7 +1544,7 @@ class LocalCheckoutTests(unittest.TestCase):
         (local / "repos/project").mkdir()
         (local / "repos/project/edit.txt").write_text("uncommitted")
         binding = adapter.repos_binding()
-        saved = rc.save(str(local / "repos"), str(self.workspace / rt.CHECKPOINT_STORE), binding,
+        saved = rc.save(str(local / "repos"), str(self.retained / rt.CHECKPOINT_STORE), binding,
                         str(local / "repos.lineage.json"), fenced=True)
         replacement = self.root / "vm-b"
         successor = self.adapter(replacement, vmId="vm-b", generation=4)
@@ -1505,159 +1561,34 @@ class LocalCheckoutTests(unittest.TestCase):
     def test_missing_checkpoint_and_unmarked_store_block_without_mounting(self):
         local = self.root / "vm-a"
         self.attach(self.adapter(local))
-        shutil.rmtree(self.workspace / rt.CHECKPOINT_STORE)
+        shutil.rmtree(self.retained / rt.CHECKPOINT_STORE)
         self.commands.clear()
         replacement = self.adapter(self.root / "vm-b", vmId="vm-b", generation=4)
         with self.assertRaisesRegex(rt.Blocked, "Checkpoint is missing"):
             self.attach(replacement)
-        (self.workspace / rt.LAYOUT_MARKER).unlink()
-        (self.workspace / rt.CHECKPOINT_STORE).mkdir()
-        (self.workspace / rt.CHECKPOINT_STORE / "objects").mkdir()
+        (self.retained / rt.LAYOUT_MARKER).unlink()
+        (self.retained / rt.CHECKPOINT_STORE).mkdir()
+        (self.retained / rt.CHECKPOINT_STORE / "objects").mkdir()
         with self.assertRaisesRegex(rt.Blocked, "without a storage layout marker"):
             self.attach(replacement)
         self.assertEqual([], self.commands)
         self.assertFalse((self.root / "vm-b/repos").exists())
 
-    def legacy_tree(self):
-        """A layout 1 volume: checkouts directly on it, with Git state, edits and ignored outputs."""
-        app = self.workspace / "repos/app"
-        app.mkdir()
-        git(app, "init", "-q", "-b", "main")
-        (app / ".gitignore").write_text("node_modules/\n")
-        (app / "package.json").write_text("{}\n")
-        git(app, "add", "-A")
-        git(app, "commit", "-qm", "initial")
-        git(app, "worktree", "add", "-q", "-b", "feature", str(self.workspace / "repos/app-feature"))
-        (app / "package.json").write_text('{"dirty": true}\n')
-        (app / "untracked.txt").write_text("uncommitted\n")
-        (app / "node_modules/pkg").mkdir(parents=True)
-        (app / "node_modules/pkg/index.js").write_text("rebuildable\n")
-        (self.workspace / "repos/notes.txt").write_text("non-Git data\n")
-        return {str(path.relative_to(self.workspace / "repos")): path.read_bytes()
-                for path in sorted((self.workspace / "repos").rglob("*")) if path.is_file()}
-
-    def migrating(self, local, **changes):
-        adapter = self.adapter(local, **changes)
-        patcher = patch.object(adapter, "scratch_detach", return_value=dict(unmounted=1, lazy=0, lazyPaths=[]))
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return adapter
+    def test_unavailable_retained_volume_keeps_local_repositories_without_mountpoint_writes(self):
+        local = self.root / "vm-a"
+        adapter = self.adapter(local)
+        sentinel = self.retained / "do-not-touch"
+        sentinel.write_text("underlying VPS disk")
+        with patch.object(adapter, "retained_is_verified", return_value=False):
+            result = self.attach(adapter)
+        self.assertEqual("checkpoint_unavailable", result["action"])
+        self.assertEqual("underlying VPS disk", sentinel.read_text())
+        self.assertFalse((self.retained / rt.CHECKPOINT_STORE).exists())
+        self.assertFalse((self.retained / rt.LAYOUT_MARKER).exists())
+        self.assertTrue((local / "repos").is_dir())
 
     def tree(self, root):
         return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
-
-    def test_layout_1_volume_migrates_through_a_proven_restore_and_keeps_uncommitted_edits(self):
-        before = self.legacy_tree()
-        local = self.root / "vm-a"
-        adapter = self.migrating(local)
-        journal = adapter.migrate_layout(True)
-        record = journal["migration"]
-        self.assertEqual("detached", journal["state"])
-        self.assertEqual(record["checkpointId"], self.marker()["initialCheckpoint"])
-        self.assertEqual(1, record["omittedCount"])
-        self.assertEqual(1, record["scratchUnmounted"])
-        for key in ("saveMs", "verifyMs", "restoreMs", "compareMs", "writersBlockedMs", "bytes",
-                    "peakStoreGrowthBytes"):
-            self.assertIsInstance(record[key], int)
-        # The old tree is moved aside unchanged until the new mount is attached.
-        self.assertEqual(before, self.tree(self.workspace / rt.MIGRATION_OLD))
-        self.assertFalse((self.workspace / "repos").exists())
-        expected = {path: data for path, data in before.items() if "node_modules" not in path}
-        self.assertEqual(expected, self.tree(local / "repos"))
-        (self.workspace / "repos").mkdir()  # layout() recreates the empty mount point.
-        self.assertEqual("kept", self.attach(adapter)["action"])
-        self.assertEqual(record, adapter.finish_layout_migration())
-        for name in (rt.MIGRATION_OLD, rt.MIGRATION_JOURNAL, rt.MIGRATION_LINEAGE):
-            self.assertFalse(os.path.lexists(self.workspace / name))
-        self.assertIsNone(adapter.migrate_layout(True))
-        self.assertIsNone(adapter.finish_layout_migration())
-        # A replacement VM restores the migrated tree, with its uncommitted edits.
-        successor = self.adapter(self.root / "vm-b", vmId="vm-b", generation=4)
-        self.assertEqual(("restored", record["checkpointId"]),
-                         (lambda result: (result["action"], result["checkpointId"]))(self.attach(successor)))
-        self.assertEqual(expected, self.tree(self.root / "vm-b/repos"))
-
-    def test_migration_failure_or_crash_before_cutover_rolls_back_to_layout_1(self):
-        before = self.legacy_tree()
-        local = self.root / "vm-a"
-        adapter = self.migrating(local)
-        with patch.object(rc, "compare_tree", side_effect=rc.Failed("Restored checkout differs from its checkpoint")), \
-                self.assertRaisesRegex(rt.Blocked, "rolled back: Restored checkout differs"):
-            adapter.migrate_layout(True)
-        with patch.object(rc, "restore", side_effect=rc.Failed("Restore destination is full")), \
-                self.assertRaisesRegex(rt.Blocked, "rolled back: Restore destination is full"):
-            adapter.migrate_layout(True)
-
-        def rolled_back():
-            self.assertEqual(before, self.tree(self.workspace / "repos"))
-            for name in (rt.LAYOUT_MARKER, rt.CHECKPOINT_STORE, rt.MIGRATION_JOURNAL, rt.MIGRATION_LINEAGE,
-                         rt.MIGRATION_OLD):
-                self.assertFalse(os.path.lexists(self.workspace / name), name)
-            for name in ("repos", "repos.lineage.json", ".restore-staging"):
-                self.assertFalse(os.path.lexists(local / name), name)
-
-        rolled_back()
-        # A crash after the proof, before the marker is written: the next bootstrap rolls back even
-        # without the request (the worker no longer asks for layout 2).
-        with patch.object(adapter, "layout_marker", side_effect=SystemExit("crash")), \
-                self.assertRaises(SystemExit):
-            adapter.migrate_layout(True)
-        self.assertEqual("cutover", adapter.migration_journal()["state"])
-        self.assertTrue((local / "repos/notes.txt").exists())
-        legacy = self.adapter(local, storageLayout=1)
-        self.assertIsNone(legacy.migrate_layout(False))
-        rolled_back()
-
-    def test_migration_resumes_after_a_crash_following_cutover(self):
-        self.legacy_tree()
-        local = self.root / "vm-a"
-        adapter = self.migrating(local)
-        real_rename = os.rename
-
-        def crash(source, target, *args, **kwargs):
-            if Path(target).name == rt.MIGRATION_OLD:
-                raise SystemExit("crash")
-            return real_rename(source, target, *args, **kwargs)
-
-        with patch.object(rt.os, "rename", side_effect=crash), self.assertRaises(SystemExit):
-            adapter.migrate_layout(True)
-        self.assertTrue(self.marker()["initialCheckpoint"])
-        self.assertEqual("cutover", adapter.migration_journal()["state"])
-        self.assertTrue((self.workspace / "repos/notes.txt").exists())  # Past cutover: never rolled back.
-        # A same-VM reboot that attached the tree hides the old one; the journal waits.
-        with patch.object(rt.os.path, "ismount", return_value=True):
-            self.assertEqual("cutover", adapter.migrate_layout(True)["state"])
-        self.assertIsNone(adapter.finish_layout_migration())
-        self.assertEqual("detached", adapter.migrate_layout(False)["state"])
-        (self.workspace / "repos").mkdir()
-        self.attach(adapter)
-        self.assertEqual(self.marker()["initialCheckpoint"], adapter.finish_layout_migration()["checkpointId"])
-        self.assertFalse((self.workspace / rt.MIGRATION_OLD).exists())
-
-    def test_migration_refuses_unresolved_scratch_or_foreign_state_without_writing(self):
-        local = self.root / "vm-a"
-        adapter = self.migrating(local)
-        self.assertIsNone(adapter.migrate_layout(True))  # Empty volume: layout 2 starts empty.
-        self.legacy_tree()
-        self.assertIsNone(adapter.migrate_layout(False))
-        (self.workspace / rt.SCRATCH_TRASH).mkdir()
-        with self.assertRaisesRegex(rt.Blocked, "relocation is unresolved"):
-            adapter.migrate_layout(True)
-        (self.workspace / rt.SCRATCH_TRASH).rmdir()
-        (local / "repos").mkdir()
-        with self.assertRaisesRegex(rt.Blocked, "already exists"):
-            adapter.migrate_layout(True)
-        (local / "repos").rmdir()
-        (self.workspace / rt.CHECKPOINT_STORE / "objects").mkdir(parents=True)
-        with self.assertRaisesRegex(rt.Blocked, "without a storage layout marker"):
-            adapter.migrate_layout(True)
-        shutil.rmtree(self.workspace / rt.CHECKPOINT_STORE)
-        rt.atomic_json(self.workspace / rt.MIGRATION_JOURNAL, dict(
-            schemaVersion=1, state="started", workspaceId="ws-1", providerVolumeId="other", filesystemUuid="fs-1"))
-        with self.assertRaisesRegex(rt.Blocked, "belongs to another volume"):
-            adapter.migrate_layout(True)
-        self.assertTrue((self.workspace / "repos/notes.txt").exists())
-        self.assertFalse((self.workspace / rt.LAYOUT_MARKER).exists())
 
     def test_offhost_backup_carries_the_final_checkpoint_and_restores_it_on_a_separate_volume(self):
         local = self.root / "vm-a"
@@ -1668,7 +1599,7 @@ class LocalCheckoutTests(unittest.TestCase):
         final = source.checkpoint_repos("stop-1")
         (self.workspace / "t3").mkdir()
         (self.workspace / "t3/state.sqlite").write_bytes(b"durable T3 state")
-        store = self.workspace / rt.CHECKPOINT_STORE
+        store = self.retained / rt.CHECKPOINT_STORE
         (store / "tmp/unfinished").write_bytes(b"partial object")
         (store / "staging/c-00000000000000000000-0000000000000000.json").write_text("{}")
         (store / "objects/ff").mkdir()
@@ -1693,8 +1624,9 @@ class LocalCheckoutTests(unittest.TestCase):
         self.assertEqual(set(rc.backup_files(str(store))["files"]),
                          {name[len(prefix):] for name in names
                           if name.startswith(prefix) and (store / name[len(prefix):]).is_file()})
-        self.assertTrue({"data/repos", "data/t3/state.sqlite", prefix + "tmp", prefix + "staging"} <= names)
-        self.assertFalse(any(name.startswith(("data/repos/", prefix + "tmp/", prefix + "staging/")) or
+        self.assertIn("data", names)
+        self.assertIn(prefix + "current.json", names)
+        self.assertFalse(any(name.startswith(("data/repos", "data/t3", prefix + "tmp/", prefix + "staging/")) or
                              "f" * 64 in name for name in names))
         self.assertNotIn("data/" + rt.LAYOUT_MARKER, names)
         self.assertNotIn(prefix + "lock", names)
@@ -1710,26 +1642,28 @@ class LocalCheckoutTests(unittest.TestCase):
                       owner=dict(workspaceId="ws-1", providerVolumeId="vol-2"))
         changes = dict(workspace=str(target), volume=volume, vmId="vm-b", generation=4)
         successor = self.adapter(self.root / "vm-b", **changes)
-        for name in ("mount", "verify_workspace_mount"):
-            patcher = patch.object(successor, name)
-            patcher.start()
-            self.addCleanup(patcher.stop)
         restoring = rt.Runtime(dict(runtime.c, **changes), self.root / "state-b", successor, git=object())
         restoring.restore(dict(operationId="restore-1", authorizedRestore=True,
                                independentRecoveryKeyConfirmed=True, backupReceipt=receipt))
+        target_retained = self.root / "retained-b"
+        target_retained.mkdir()
+        retained_root = patch.object(rt, "RETAINED_ROOT", str(target_retained))
+        retained_root.start()
+        self.addCleanup(retained_root.stop)
         with patch.object(rt.os, "chown") as chown:
             restored = restoring.restore_import("restore-1", io.BytesIO(archive.getvalue()))
         adopted = restored["checkpoint"]
         self.assertEqual(final["checkpointId"], adopted["adoptedFrom"]["checkpointId"])
         self.assertEqual(dict(schemaVersion=1, storageLayout=2, workspaceId="ws-1", providerVolumeId="vol-2",
                               filesystemUuid="fs-2", initialCheckpoint=adopted["checkpointId"]),
-                         json.loads((target / rt.LAYOUT_MARKER).read_text()))
+                         json.loads((target_retained / rt.LAYOUT_MARKER).read_text()))
         self.assertFalse(any(rt.CHECKPOINT_STORE in str(call.args[0]) or rt.LAYOUT_MARKER in str(call.args[0])
                              for call in chown.call_args_list))
         chown.assert_any_call(target / "repos", 0, 0)
-        self.assertEqual(b"durable T3 state", (target / "t3/state.sqlite").read_bytes())
-        self.assertEqual([], list((target / "repos").iterdir()))
-        self.assertEqual(0o700, (target / rt.CHECKPOINT_STORE).stat().st_mode & 0o777)
+        self.assertFalse((target / "t3/state.sqlite").exists())
+        self.assertEqual(adopted["checkpointId"],
+                         rc.status(str(target_retained / rt.CHECKPOINT_STORE))["checkpointId"])
+        self.assertEqual(0o700, (target_retained / rt.CHECKPOINT_STORE).stat().st_mode & 0o777)
         # The bootstrap of the replacement VM restores the checkout tree from the adopted checkpoint.
         attached = self.attach(successor)
         self.assertEqual(("restored", adopted["checkpointId"]), (attached["action"], attached["checkpointId"]))
@@ -1740,7 +1674,7 @@ class LocalCheckoutTests(unittest.TestCase):
         source = self.adapter(local)
         self.attach(source)
         final = source.checkpoint_repos("stop-1")
-        rc.save(str(local / "repos"), str(self.workspace / rt.CHECKPOINT_STORE), source.repos_binding(),
+        rc.save(str(local / "repos"), str(self.retained / rt.CHECKPOINT_STORE), source.repos_binding(),
                 str(local / "repos.lineage.json"), fenced=True, operation_id="later")
         runtime = rt.Runtime(dict(self.config, uid=2000, gid=2000, backup=dict(
             transport="management-ssh-stream", recipient="age1fixture", keyRecoveryId="external-key",
@@ -1767,18 +1701,41 @@ class LocalCheckoutTests(unittest.TestCase):
         with patch.object(rt.os, "chown"), self.assertRaisesRegex(rt.Blocked, "requires migration"):
             adapter.layout()
         (repos / "old-clone").rmdir()
-        (self.workspace / rt.LAYOUT_MARKER).write_text("{}")
-        old = rt.Linux(dict(self.config, storageLayout=1))
-        with patch.object(rt.os, "chown") as chown, self.assertRaisesRegex(rt.Blocked, "VM disk"):
-            old.layout()
-        chown.assert_not_called()
 
-    def test_local_root_must_not_share_the_retained_volume(self):
+    def test_local_root_is_on_the_vps_system_disk(self):
         adapter = rt.Linux(self.config)
-        with patch.object(rt, "LOCAL_ROOT", str(self.workspace / "local")), \
-                patch.object(rt, "run", return_value="ext4"), \
-                self.assertRaisesRegex(rt.Blocked, "must not use the retained volume"):
-            adapter.local_root()
+        local = self.root / "local-checkouts"
+        with patch.object(rt, "LOCAL_ROOT", str(local)), patch.object(rt, "run", return_value="ext4"):
+            self.assertEqual(local, adapter.local_root())
+
+    def test_offhost_restore_contains_only_the_repository_checkpoint(self):
+        local = self.root / "vm-a"
+        source = self.adapter(local)
+        self.attach(source)
+        (local / "repos/project").mkdir()
+        (local / "repos/project/edit.txt").write_text("repository data")
+        final = source.checkpoint_repos("stop-1")
+        (self.workspace / "t3").mkdir()
+        (self.workspace / "t3/state.sqlite").write_bytes(b"must follow VPS disk lifecycle")
+        runtime = rt.Runtime(dict(self.config, uid=2000, gid=2000, backup=dict(
+            transport="management-ssh-stream", recipient="age1fixture", keyRecoveryId="external-key",
+            retentionDays=7, destinationIdentity="operator")), self.root / "state-a", source, git=object())
+        runtime.s.update(freezeCompleted=True, reposCheckpoint=final)
+        archive = io.BytesIO()
+
+        def encrypt(path, output, recipient, scope=None):
+            rt.write_backup_archive(path, archive, scope)
+            output.write_bytes(archive.getvalue())
+
+        with patch.object(rt, "encrypt_archive", side_effect=encrypt):
+            prepared = runtime.backup("stop-1")
+
+        names = set(rt.tarfile.open(fileobj=io.BytesIO(archive.getvalue())).getnames())
+        self.assertTrue(any(name.startswith("data/" + rt.CHECKPOINT_STORE + "/") for name in names))
+        self.assertFalse(any(name.startswith(("data/t3/", "data/repos/", "data/home/")) for name in names))
+        self.assertTrue(prepared["representativeHashes"])
+        self.assertTrue(all(name.startswith(rt.CHECKPOINT_STORE + "/")
+                            for name in prepared["representativeHashes"]))
 
     def test_final_checkpoint_on_the_real_engine_restores_on_a_replacement_vm(self):
         local = self.root / "vm-a"
@@ -1792,7 +1749,7 @@ class LocalCheckoutTests(unittest.TestCase):
         adapter.verify_checkpoint(checkpoint, "stop-1")
         with self.assertRaisesRegex(rt.Blocked, "not taken by this operation"):
             adapter.verify_checkpoint(checkpoint, "stop-2")
-        rc.save(str(local / "repos"), str(self.workspace / rt.CHECKPOINT_STORE), adapter.repos_binding(),
+        rc.save(str(local / "repos"), str(self.retained / rt.CHECKPOINT_STORE), adapter.repos_binding(),
                 str(local / "repos.lineage.json"), fenced=True, operation_id="later")
         with self.assertRaisesRegex(rt.Blocked, "no longer the current checkpoint"):
             adapter.verify_checkpoint(checkpoint, "stop-1")
@@ -1810,7 +1767,7 @@ class LocalCheckoutTests(unittest.TestCase):
         verify = [patcher.start() for patcher in patchers][0]
         for patcher in patchers:
             self.addCleanup(patcher.stop)
-        store = str(self.workspace / rt.CHECKPOINT_STORE)
+        store = str(self.retained / rt.CHECKPOINT_STORE)
         state_dir = self.root / "state"
         state_dir.mkdir()
 
@@ -1881,7 +1838,7 @@ class LocalCheckoutTests(unittest.TestCase):
         self.assertIn("ExecStart=/usr/bin/python3 -B /opt/municode-workspace/runtime.py checkpoint-periodic",
                       service.splitlines())
         self.assertIn("SuccessExitStatus=%d" % rc.EX_DEFERRED, service.splitlines())
-        self.assertIn(f"ConditionPathExists=/workspace/{rt.LAYOUT_MARKER}", service.splitlines())
+        self.assertIn(f"ConditionPathExists={rt.SYSTEM_DISK_ROOT}/{rt.LAYOUT_MARKER}", service.splitlines())
         self.assertIn("OnUnitInactiveSec=60", timer.splitlines())
         self.assertEqual(rt.CHECKPOINT_UNIT, "municode-repos-checkpoint.service")
 
@@ -1889,21 +1846,25 @@ class LocalCheckoutTests(unittest.TestCase):
         adapter = rt.Linux(self.config)
         commands = []
         repos = str(self.workspace / "repos")
-        with patch.object(adapter, "probe_volume", return_value="/dev/sdb"), \
-                patch.object(adapter, "verify_owner"), patch.object(adapter, "verify_repos_mount") as verify, \
+        with patch.object(adapter, "verify_local_mount"), \
+                patch.object(adapter, "verify_repos_mount") as verify, \
+                patch.object(adapter, "try_mount_retained", return_value=dict(state="ready")), \
+                patch.object(adapter, "has_local_mount", return_value=True), \
                 patch.object(rt.os, "sync"), patch.object(rt.os.path, "ismount", return_value=True), \
                 patch.object(rt, "run", side_effect=lambda argv, **kwargs: commands.append(argv) or
-                             ("/dev/sdb" if "SOURCE" in argv else "ro" if "OPTIONS" in argv else "")):
+                             ("ro" if "OPTIONS" in argv else "")):
             adapter.readonly()
             remounts = [argv for argv in commands if argv[:2] == ["mount", "-o"]]
             self.assertEqual([["mount", "-o", "remount,bind,ro,nodev,nosuid", repos],
-                              ["mount", "-o", "remount,ro", str(self.workspace)]], remounts)
+                              ["mount", "-o", "remount,bind,ro,nodev,nosuid", str(self.workspace)]], remounts)
             self.assertEqual(False, verify.call_args.kwargs["writable"])
             del commands[:]
             with patch.object(rt, "run", side_effect=lambda argv, **kwargs: commands.append(argv) or "rw"):
                 adapter.writable()
             self.assertEqual(["mount", "-o", "remount,bind,rw,nodev,nosuid", repos], commands[-1])
-        with patch.object(adapter, "probe_volume"), patch.object(adapter, "verify_owner"), \
+        with patch.object(adapter, "verify_local_mount"), \
+                patch.object(adapter, "try_mount_retained", return_value=dict(state="ready")), \
+                patch.object(adapter, "has_local_mount", return_value=True), \
                 patch.object(rt.os.path, "ismount", return_value=False), \
                 patch.object(rt, "run", return_value="rw"), \
                 patch.object(adapter, "attach_repos") as attach:
@@ -1933,7 +1894,7 @@ class LocalCheckoutTests(unittest.TestCase):
 
     def test_runtime_bootstrap_attaches_before_ready(self):
         fake = FakeLinux()
-        config = dict(self.config, uid=2000, gid=2000,
+        config = dict(self.config, uid=2000, gid=2000, storageLayout=2,
                       volume=dict(device="/dev/disk/by-id/fake", providerDeviceId="fake",
                                   providerVolumeId="vol-1", filesystemUuid="fixture-fs",
                                   owner={"workspaceId": "workspace"}))
@@ -1941,23 +1902,15 @@ class LocalCheckoutTests(unittest.TestCase):
         request = dict(vmId="vm-a", generation=3, gatewayAdmissionsFenced=True, unobservableToolsAbsent=True,
                        t3SnapshotSequence=0)
         runtime.handle(dict(request, operationId="boot", action="bootstrap"))
-        self.assertEqual(["mount", "migration-check", "layout", "attach-repos"], fake.events)
+        self.assertEqual(["mount-local", "try-mount-retained", "layout", "attach-repos"], fake.events)
         self.assertEqual("Ready", runtime.s["phase"])
-        # Migration runs only on request, before the layout, and its record reaches the receipt.
-        fake.events.clear()
-        fake.finish_layout_migration = lambda: dict(checkpointId="c-1", saveMs=5)
-        migrating = rt.Runtime(dict(config, migrateStorageLayout=True), self.root / "migrate", fake,
-                               git=object(), clock=lambda: 1000)
-        receipt = migrating.handle(dict(request, operationId="boot", action="bootstrap"))
-        self.assertEqual(["mount", "migrate-layout", "layout", "attach-repos"], fake.events)
-        self.assertEqual(dict(checkpointId="c-1", saveMs=5), receipt["storageLayoutMigration"])
         rt.Runtime(dict(config, checkpointIntervalSeconds=60), self.root / "interval", fake, git=object())
         for change in (dict(kind="ephemeral", volume=None, ignoredDataAcknowledged=True),
                        dict(storageLayout=3), dict(storageLayout=True),
                        dict(checkpointIntervalSeconds=59), dict(checkpointIntervalSeconds=3601),
                        dict(checkpointIntervalSeconds=True), dict(checkpointIntervalSeconds=300.0),
                        dict(storageLayout=1, checkpointIntervalSeconds=300),
-                       dict(migrateStorageLayout=1), dict(storageLayout=1, migrateStorageLayout=True)):
+                       dict(migrateStorageLayout=True)):
             with self.subTest(change=change), self.assertRaises(rt.Blocked):
                 rt.Runtime(dict(config, **change), self.root / "invalid", fake, git=object())
 
@@ -1974,6 +1927,83 @@ class LinuxAdapterTests(unittest.TestCase):
                     patch.object(rt.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=str(workspace))), \
                     patch.object(rt, "run", side_effect=["rw,nodev,nosuid", str(workspace)]):
                 adapter.verify_local_mount(writable=True)
+
+    def test_retained_mount_rejects_an_unexpected_device_without_writing(self):
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
+            point = Path(directory) / "retained"
+            point.mkdir()
+            sentinel = point / "underlying-system-disk"
+            sentinel.write_text("untouched")
+            config = dict(workspace=str(Path(directory) / "workspace"), volume=dict(
+                device="/dev/disk/by-id/provider-volume", providerDeviceId="provider-volume",
+                providerVolumeId="vol-1", filesystemUuid="fs-1",
+                owner=dict(organizationId="org", workspaceId="ws", providerAccountId="account",
+                           location="region", providerVolumeId="vol-1")))
+            adapter = rt.Linux(config)
+            with patch.object(rt, "RETAINED_ROOT", str(point)), \
+                    patch.object(adapter, "probe_volume", return_value="/dev/disk/by-id/provider-volume"), \
+                    patch.object(adapter, "mount_source", return_value="/dev/disk/by-id/other-volume"), \
+                    patch.object(rt, "run") as command, \
+                    self.assertRaisesRegex(rt.Blocked, "Unexpected retained checkpoint device"):
+                adapter.mount_retained(config["volume"])
+            command.assert_not_called()
+            self.assertEqual("untouched", sentinel.read_text())
+            self.assertFalse((point / ".municode-volume.json").exists())
+
+    def test_retained_mount_verification_checks_provider_device_and_owner(self):
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
+            point = Path(directory) / "retained"
+            claim = dict(device="/dev/disk/by-id/provider-volume", providerDeviceId="provider-volume",
+                         providerVolumeId="vol-1", filesystemUuid="fs-1",
+                         owner=dict(organizationId="org", workspaceId="ws", providerAccountId="account",
+                                    location="region", providerVolumeId="vol-1"))
+            adapter = rt.Linux(dict(workspace=str(Path(directory) / "workspace"), volume=claim))
+            with patch.object(rt, "RETAINED_ROOT", str(point)), \
+                    patch.object(adapter, "mount_source", return_value="/dev/null"), \
+                    patch.object(adapter, "volume_device", return_value=Path("/dev/null")), \
+                    patch.object(adapter, "verify_owner") as verify_owner:
+                adapter.verify_retained_mount()
+            verify_owner.assert_called_once_with(claim, point)
+
+    def test_missing_retained_mountpoint_is_never_written_through(self):
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
+            point = Path(directory) / "retained"
+            point.mkdir()
+            sentinel = point / "underlying-system-disk"
+            sentinel.write_text("untouched")
+            claim = dict(device="/dev/disk/by-id/provider-volume", providerDeviceId="provider-volume",
+                         providerVolumeId="vol-1", filesystemUuid="fs-1",
+                         owner=dict(organizationId="org", workspaceId="ws", providerAccountId="account",
+                                    location="region", providerVolumeId="vol-1"))
+            adapter = rt.Linux(dict(workspace=str(Path(directory) / "workspace"), volume=claim))
+            with patch.object(rt, "RETAINED_ROOT", str(point)), \
+                    patch.object(adapter, "probe_volume", return_value="/dev/disk/by-id/provider-volume"), \
+                    patch.object(adapter, "mount_source", return_value=None), \
+                    patch.object(rt, "run") as command, \
+                    self.assertRaisesRegex(rt.Blocked, "Refuse writes to an unmounted retained mountpoint"):
+                adapter.mount_retained(claim)
+            command.assert_not_called()
+            self.assertEqual(["underlying-system-disk"], [path.name for path in point.iterdir()])
+            self.assertEqual("untouched", sentinel.read_text())
+
+    def test_missing_provider_device_reports_unavailable_without_mountpoint_writes(self):
+        with tempfile.TemporaryDirectory(dir=ARTIFACTS) as directory:
+            point = Path(directory) / "retained"
+            point.mkdir()
+            sentinel = point / "underlying-system-disk"
+            sentinel.write_text("untouched")
+            claim = dict(device="/dev/disk/by-id/provider-volume", providerDeviceId="provider-volume",
+                         providerVolumeId="vol-1", filesystemUuid="fs-1",
+                         owner=dict(organizationId="org", workspaceId="ws", providerAccountId="account",
+                                    location="region", providerVolumeId="vol-1"))
+            adapter = rt.Linux(dict(workspace=str(Path(directory) / "workspace"), volume=claim))
+            with patch.object(rt, "RETAINED_ROOT", str(point)), \
+                    patch.object(adapter, "volume_device", return_value=point / "missing-device"), \
+                    patch.object(rt, "run") as command:
+                self.assertEqual("unavailable", adapter.try_mount_retained()["state"])
+            command.assert_not_called()
+            self.assertEqual(["underlying-system-disk"], [path.name for path in point.iterdir()])
+            self.assertEqual("untouched", sentinel.read_text())
 
     def test_wrong_uuid_rejected_without_mount_or_format(self):
         adapter = rt.Linux(dict(workspace="/workspace"))

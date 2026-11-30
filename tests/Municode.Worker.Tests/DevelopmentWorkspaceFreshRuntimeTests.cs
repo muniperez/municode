@@ -61,7 +61,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task StorageLayoutIsChosenOnlyWhenTheVolumeIsCreated(bool createdLocal)
+    public async Task ExternalStorageUsesTheCheckpointedSystemDiskLayoutRegardlessOfLegacyToggle(bool createdLocal)
     {
         cloud.AllowProvisioning = true;
         runtime.VolumeFilesystemUuid = "filesystem-retained";
@@ -71,22 +71,20 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
         var vmId = workspace.PrimaryVmId;
         await lifecycle.StartAsync(workspace.Id, "org", default);
         var first = await ProcessUntilAsync(vmId, "ready");
-        var expected = createdLocal ? 2 : 1;
+        const int expected = 2;
         Assert.Equal(expected, (await CurrentWorkspace(workspace.Id)).StorageLayout);
-        Assert.Equal(createdLocal, runtime.BootstrapConfiguration!.Value.TryGetProperty("storageLayout", out _));
+        Assert.Equal(2, runtime.BootstrapConfiguration!.Value.GetProperty("storageLayout").GetInt32());
         // The default interval is never sent, so earlier layout 2 images accept the configuration.
         Assert.False(runtime.BootstrapConfiguration!.Value.TryGetProperty("checkpointIntervalSeconds", out _));
         var retained = await CurrentWorkspace(workspace.Id);
-        if (createdLocal)
-            runtime.Checkpoint = (target, operationId) =>
-                FinalCheckpoint(retained, target, operationId, target.Generation, retained.ProviderVolumeId!);
+        runtime.Checkpoint = (target, operationId) =>
+            FinalCheckpoint(retained, target, operationId, target.Generation, retained.ProviderVolumeId!);
 
         await lifecycle.StopVmAsync(workspace.Id, "org", vmId, first.Generation, default);
         var stopped = await ProcessUntilAsync(vmId, "stopped");
-        Assert.Equal(createdLocal, stopped.QuiescenceReceipt!.Contains("\"checkpoint\""));
+        Assert.Contains("\"checkpoint\"", stopped.QuiescenceReceipt!);
         var afterStop = await CurrentWorkspace(workspace.Id);
-        Assert.Equal(createdLocal ? ("Fresh", stopped.QuiescedAt) : ((string?)null, (DateTimeOffset?)null),
-            (afterStop.CheckpointStatus, afterStop.LastCheckpointAt));
+        Assert.Equal(("Fresh", stopped.QuiescedAt), (afterStop.CheckpointStatus, afterStop.LastCheckpointAt));
 
         // Flipping the option never converts a retained volume.
         workerOptions.LocalCheckouts = !createdLocal;
@@ -94,53 +92,22 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
         await lifecycle.StartVmAsync(workspace.Id, "org", vmId, stopped.Generation, default);
         await ProcessUntilAsync(vmId, "ready");
         Assert.Equal(expected, (await CurrentWorkspace(workspace.Id)).StorageLayout);
-        Assert.Equal(createdLocal, runtime.BootstrapConfiguration!.Value.TryGetProperty("storageLayout", out var layout) &&
-            layout.GetInt32() == 2);
-        Assert.Equal(createdLocal, runtime.BootstrapConfiguration!.Value.TryGetProperty("checkpointIntervalSeconds", out var interval) &&
-            interval.GetInt32() == 120);
+        Assert.Equal(2, runtime.BootstrapConfiguration!.Value.GetProperty("storageLayout").GetInt32());
+        Assert.Equal(120, runtime.BootstrapConfiguration!.Value.GetProperty("checkpointIntervalSeconds").GetInt32());
     }
 
     [Fact]
-    public async Task MigrationOptionMovesAnExistingLayout1VolumeOnlyAfterAReadyBootstrap()
+    public async Task NewCheckpointLayoutDoesNotRunStorageMigration()
     {
         cloud.AllowProvisioning = true;
         runtime.VolumeFilesystemUuid = "filesystem-retained";
-        workerOptions.MigrateExistingCheckouts = true;
+        workerOptions.LocalCheckouts = true;
         UseEnrollment();
         var workspace = await lifecycle.CreateAsync(new("org", "Migration fixture", "image", "standard", "plan", 20, "migrate", ExternalStorage: true), "actor", default);
         var vmId = workspace.PrimaryVmId;
         await lifecycle.StartAsync(workspace.Id, "org", default);
-        var first = await ProcessUntilAsync(vmId, "ready");
-        // Without LocalCheckouts the migration option does nothing.
-        Assert.Equal(1, (await CurrentWorkspace(workspace.Id)).StorageLayout);
-        Assert.False(runtime.BootstrapConfiguration!.Value.TryGetProperty("storageLayout", out _));
-        Assert.False(runtime.BootstrapConfiguration!.Value.TryGetProperty("migrateStorageLayout", out _));
-        await lifecycle.StopVmAsync(workspace.Id, "org", vmId, first.Generation, default);
-        var stopped = await ProcessUntilAsync(vmId, "stopped");
-
-        workerOptions.LocalCheckouts = true;
-        var enroll = runtime.Enroll!;
-        runtime.Enroll = (_, _) => throw new IOException("Synthetic migration rolled back before cutover.");
-        await lifecycle.StartVmAsync(workspace.Id, "org", vmId, stopped.Generation, default);
-        await ProcessUntilAsync(vmId, "blocked");
-        Assert.Equal(1, (await CurrentWorkspace(workspace.Id)).StorageLayout);
-        Assert.Equal(2, runtime.BootstrapConfiguration!.Value.GetProperty("storageLayout").GetInt32());
-        Assert.True(runtime.BootstrapConfiguration!.Value.GetProperty("migrateStorageLayout").GetBoolean());
-
-        // The retried bootstrap sends the same request; only a Ready runtime records layout 2.
-        runtime.Enroll = enroll;
-        var migrated = await ProcessUntilAsync(vmId, "ready");
-        Assert.True(runtime.BootstrapConfiguration!.Value.GetProperty("migrateStorageLayout").GetBoolean());
-        var retained = await CurrentWorkspace(workspace.Id);
-        Assert.Equal(2, retained.StorageLayout);
-
-        runtime.Checkpoint = (target, operationId) =>
-            FinalCheckpoint(retained, target, operationId, target.Generation, retained.ProviderVolumeId!);
-        await lifecycle.StopVmAsync(workspace.Id, "org", vmId, migrated.Generation, default);
-        stopped = await ProcessUntilAsync(vmId, "stopped");
-        Assert.Contains("\"checkpoint\"", stopped.QuiescenceReceipt!);
-        await lifecycle.StartVmAsync(workspace.Id, "org", vmId, stopped.Generation, default);
         await ProcessUntilAsync(vmId, "ready");
+        Assert.Equal(2, (await CurrentWorkspace(workspace.Id)).StorageLayout);
         Assert.Equal(2, runtime.BootstrapConfiguration!.Value.GetProperty("storageLayout").GetInt32());
         Assert.False(runtime.BootstrapConfiguration!.Value.TryGetProperty("migrateStorageLayout", out _));
     }

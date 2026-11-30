@@ -136,7 +136,9 @@ record the image ID and failed step, and keep the previous approved image availa
   the billed VPS/system disk; Start resumes the same server and generation. Reboot preserves
   data and the paused state. Confirmed permanent deletion destroys the local copy. Missing
   compute is a reconciliation error, never an automatic replacement. Set
-  `externalStorage: true` on creation to opt into retained storage, including the existing layout 2 feature.
+  `externalStorage: true` on creation to allocate a separate repository-checkpoint volume.
+  Workspace files stay on the VPS disk; see [storage and lifecycle](../local-primary-storage.md)
+  for checkpoint and replacement limits.
 - For volume-backed workspaces, the worker pins the retained primary volume's identity and filesystem UUID and retires just
   compute on ordinary stop. Resume allocates a new generation and remounts the same volume.
   Permanent deletion requires all generations to stop and verifies provider identity and

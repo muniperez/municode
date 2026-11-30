@@ -981,18 +981,15 @@ rejects unknown fields.
   outputs are rebuilt.
 * Limits: 512 mounts, depth 12 and 100,000 scanned directories per pass.
 
-### Repository checkpoints and local checkouts (off by default)
+### Repository checkpoints (layout 2 only)
 
-`repo_checkpoint.py` and storage layout 2 implement #105, which moves live checkouts to the
-VM disk and checkpoints them to the retained volume. The image installs both. The worker
-requests layout 2 only for primary volumes it creates while
-`DevelopmentWorkspaceWorker:LocalCheckouts` is `true` (default `false`). The layout is stored on
-the workspace, so flipping the option never converts an existing volume on its own. Existing
-layout 1 volumes move to layout 2 only through the explicit
-[migration](#migrating-layout-1-volumes) (`MigrateExistingCheckouts`, also off by default).
+`repo_checkpoint.py` stores repository snapshots on the optional external volume. New primary
+workspaces use layout 2 only when external storage is explicitly selected; the default layout 3
+is local-only. `/workspace` and all live workspace data stay on the VPS system disk. No existing
+layout is migrated during this pre-release cutover.
 
-The engine copies a source tree (by default `/workspace/repos`) to a root-owned store at
-`/workspace/.workspaces-checkpoints` (mode 0700):
+The engine copies `/workspace/repos` to a root-owned store at
+`/var/lib/municode/retained/.workspaces-checkpoints` (mode 0700):
 
 * `objects/<aa>/<sha256>`: file contents, stored once.
 * `manifests/<id>.json`: the tree, with modes, mtimes and symlink targets. Each object is
@@ -1030,7 +1027,7 @@ setuid/setgid bits are dropped. `status` reports the store as `empty`, `ready` o
 A missing pointer with retained manifests is corrupt, never empty.
 
 Every save, restore and `prepare-tree` takes a `--lineage` file kept next to the live tree on
-the same filesystem. It records the volume, the checkpoint the tree was restored from, a
+the system disk. It records the volume, the checkpoint the tree was restored from, a
 random tree token and the tree root's inode. A save is refused unless the lineage matches
 the current checkpoint and the tree root has not been replaced. A save with no lineage is
 only accepted into an empty store. So an empty tree on a replacement VM can never overwrite
@@ -1059,15 +1056,15 @@ Home, T3's existing `/workspace/t3` state, transcripts, artifacts and repository
 outputs share that disk. `storageLayout:3` requires `volume:null` (or no volume);
 `localReposRoot`, if supplied, must be `/var/lib/workspaces-local/repos`.
 No device probe, formatting, external volume, checkpoint or scratch build-output
-relocation is needed. Layouts 1 and 2 remain explicit retained-volume layouts;
-this is not an automatic migration of either.
+relocation is needed. Layout 2 is the explicit external-storage mode and checkpoints
+repositories separately; this is not an automatic conversion of either layout.
 
 Bootstrap binds an empty or already generation-claimed tree without overwriting files.
 The root-only `.workspaces-layout.json` marker binds it to the VM generation.
 Mount checks verify the exact backing directory on the system disk, safe bind options
 and absence of nested mounts. Ready status and writer admission require a writable bind;
 Frozen receipt checks separately require a read-only bind. Folder jobs use ordinary
-same-filesystem traversal, not layout 2's cross-device repository allowance.
+same-filesystem traversal.
 Cache migration is disabled.
 
 Stop fences admissions and folder jobs, freezes all work, verifies T3 idle state,
@@ -1089,44 +1086,47 @@ rebuild their read-only bind and freezer state without automatically reopening T
 Off-host retained-volume backup, export and restore are explicitly unsupported;
 loss or deletion of the VM loses its local-only workspace data.
 
-#### Storage layout 2 (local checkouts)
+#### Storage layout 2 (system disk with repository checkpoints)
 
-With `"storageLayout": 2` in the runtime configuration (primary only):
+With `"storageLayout": 2` in the primary runtime configuration, `/workspace` is a bind
+mount of `/var/lib/workspaces-local` on the VPS system disk. Repositories live under
+`/var/lib/municode-local/repos`, bind-mounted at `/workspace/repos`; home, T3 state,
+transcripts, artifacts and build outputs also remain on the system disk. The optional
+provider volume is mounted separately at `/var/lib/municode/retained` and stores only
+repository checkpoints. It is not a workspace filesystem or a whole-VM backup.
 
-* Live checkouts are in `/var/lib/municode-local/repos` on the VM disk. It is bind-mounted
-  `nodev,nosuid` at `/workspace/repos`, so T3 and linked worktrees keep the same absolute
-  paths. The rest of `/workspace`, including T3 state, stays on the retained volume. The
-  local directory must be on a separate ext4, xfs or btrfs filesystem.
-* The volume's own `repos` directory is only an empty root-owned 0555 mountpoint. If the
-  mount is ever missing, nothing can clone underneath it. Bootstrap refuses old-layout data
-  in it, except through the [migration](#migrating-layout-1-volumes).
-* The root-only `/workspace/.workspaces-layout.json` binds the volume to layout 2. An older
-  layout refuses such a volume, and the scratch relocation units exit as disabled. A new
-  marker is created only when the volume has no checkouts and no checkpoint store. It
-  records the first checkpoint, so an empty store is never treated as a new workspace again.
-* Bootstrap runs `prepare-tree` and mounts the result before Ready, so T3 never sees an
-  unrestored tree. The boot-time mount service only reattaches a kept tree. A tree that needs
-  a restore waits for bootstrap, and T3 does not start.
-* Status, tasks and folder jobs verify the checkout mount as part of the retained mount.
-  Folder size and delete jobs work on the checkout filesystem directly, with no scratch
-  preparation. Every other mount below it is still refused.
-* Stop (`quiesce`) saves a final checkpoint after T3 and the work services have stopped
-  and the final T3 proof is taken, while the volume is still writable. Only then does it
-  remount `/workspace/repos` and `/workspace` read-only and unmount. The receipt carries
-  `storageLayout: 2` and the checkpoint (ID, manifest hash, operation and binding). The
-  worker detaches the volume or deletes the VM only if that checkpoint belongs to this stop
-  operation, this VM and generation, and this volume and filesystem. It checks the receipt
-  again before deleting compute.
-* If the save fails, nothing is remounted or unmounted. The stop is refused with
-  `checkout_checkpoint_failed` and the worker resumes the VM, so its files stay usable. A
-  retry of the same stop verifies the saved checkpoint instead of saving again, and refuses
-  if a newer checkpoint replaced it. Resume and cancel forget the stop checkpoint.
-* A worker management command times out after 75 seconds, but the runtime keeps working
-  and replays the outcome to the same operation. If a layout 2 `quiesce` times out, the
-  worker keeps the VM running, reports `workspace_checkpoint_in_progress` and retries the
-  same step.
-* Off-host backup and separate-volume restore carry the final checkpoint instead of the live
-  tree. See [Storage layout 2 backups](#storage-layout-2-backups).
+The root-only layout marker on the system disk binds the local tree to its VM generation.
+The retained volume has a separate owner marker and checkpoint-layout marker. Runtime
+mounts are accepted only after the configured provider device identity and filesystem UUID
+are verified. If the configured volume is absent or fails verification, bootstrap and
+running workspace access continue on the system disk, the checkpoint status becomes
+`Unavailable`, and checkpoint writes stop. The runtime never writes into an unmounted
+`/var/lib/municode/retained` directory. A missing checkpoint on a replacement VM is not
+silently treated as an empty checkpoint store.
+
+Bootstrap restores repositories from the current checkpoint when available, before T3
+starts. A same-VM reboot keeps local edits and reattaches the existing tree. A replacement
+VM restores only repositories represented by the checkpoint manifest; home, T3 state,
+transcripts, artifacts and other VM-local data follow the VPS disk lifecycle and are not
+restored from the retained volume.
+
+* Stop fences writers, freezes T3, stops services and saves a final repository checkpoint
+  before detaching the retained volume or deleting the VPS. The receipt binds that
+  checkpoint to the stop operation, VM generation, provider volume and filesystem.
+* If checkpoint storage is unavailable or saving fails, the stop is refused and the worker
+  keeps the VPS and local files usable. Start resumes the same VPS; retrying the stop verifies
+  the checkpoint before authorizing replacement or deletion.
+* The periodic service runs outside the work slice, under the root-owned systemd controls,
+  at 300 seconds by default (configurable from 60 to 3,600 seconds). It saves only while the
+  workspace is Ready and unfenced. A missing/unverified volume never receives writes.
+* Status reports `Fresh`, `Stale`, `Failed`, `Missing` or `Unavailable` for repository
+  checkpoints. The API, CLI and dashboard report checkpoint state separately from workspace
+  availability.
+* Optional encrypted off-host backup/export for layout 2 contains the committed repository
+  checkpoint only. Restoring it adopts that checkpoint on a separately verified retained
+  volume; it does not restore T3, home, build outputs or other VPS-local state.
+* Layout migration is not supported in this pre-release cutover. Existing layout-1 volumes
+  are not converted automatically.
 
 #### Periodic checkpoints and status
 
@@ -1173,58 +1173,11 @@ TMPDIR=$PWD/.local/artifacts/tmp python3 -B -m unittest discover \
   -s templates/development-workspaces/tests -p test_repo_checkpoint.py -v
 ```
 
-#### Migrating layout 1 volumes
+#### Layout migration
 
-With both `DevelopmentWorkspaceWorker:LocalCheckouts` and
-`DevelopmentWorkspaceWorker:MigrateExistingCheckouts` set to `true` (both default `false`),
-the worker migrates an existing layout 1 primary volume on its next start. It decides this
-once, before bootstrap, and sends `"storageLayout": 2, "migrateStorageLayout": true` on
-every retry of that start. New volumes are not migrated; they start in layout 2. The image
-must include the migration; an older runtime rejects the unknown key and the start fails
-closed in layout 1.
-
-Bootstrap runs the migration after the volume is mounted and before anything can write to
-it, so T3, tasks and folder jobs never run during it:
-
-1. Preconditions: `/workspace/repos` is a non-empty directory, there is no checkpoint store
-   and no layout marker, and the VM disk has no checkout tree. Scratch mounts are detached
-   first. If an interrupted scratch relocation is still unresolved
-   (`.municode-scratch-trash`), the migration is refused. An empty volume needs no
-   migration and starts layout 2 with an empty tree.
-2. A root-only journal (`/workspace/.workspaces-layout-migration.json`) records `started`.
-3. The old tree is saved as the volume's first checkpoint, under a writer fence, with the
-   same rules as any save: scratch-allowlisted outputs are omitted and external references
-   are reported. The checkpoint is deep-verified (every hash), restored to the VM disk, and
-   the restored tree is compared with the manifest, rehashing every file.
-4. Cutover: the journal records `cutover` with the measurements, then the layout marker is
-   written with the checkpoint as the volume's first one. From here the volume is layout 2.
-5. The old tree is renamed to `.workspaces-layout-migration-old` (journal `detached`), the
-   VM-disk tree is mounted at `/workspace/repos`, and only then is the old tree deleted.
-
-Before the marker is written, the old tree is never modified. Any failure (a changing tree,
-a full disk, a restore or comparison mismatch) removes only the migration's own outputs and
-reports `Storage layout migration failed and was rolled back: …`. So does a crash: the next
-bootstrap rolls back an unfinished migration whether or not it still asks for one. After
-cutover, the migration is never rolled back. A crash then is finished by the next bootstrap,
-which detaches and deletes the old tree. The worker records layout 2 only after a Ready
-bootstrap with the request. If the option is turned off after a guest cutover, the guest
-refuses the layout 1 configuration until it is turned back on.
-
-The BootstrapReady receipt carries `storageLayoutMigration`: the checkpoint ID and manifest
-hash, files, bytes, bytes written, peak store growth, omitted, skipped and external reference
-counts, save, verify, restore and compare times, restored entries, unmounted scratch mounts,
-and `writersBlockedMs` (the time from the start of the migration to the cutover).
-
-Risks:
-
-* The volume temporarily needs room for a second copy of the checkouts (the store), minus
-  omitted outputs. A full volume fails the save and rolls back.
-* Bootstrap allows 600 s for the runtime. A large first save on a slow network volume, with
-  the deep verify and compare, can approach it. The worker's bootstrap command times out
-  after 75 s and the VM is shown blocked meanwhile, but the runtime keeps working and the
-  retried step converges.
-* Live measurements on a real retained volume are still pending; the local figures above
-  are the only ones so far.
+This pre-release storage cutover does not migrate existing layout-1 volumes or preserve
+compatibility with the old layout-2 physical placement. Provision a workspace using the
+selected storage mode; do not enable `MigrateExistingCheckouts`.
 
 ### Confirmed checkout deletion
 
@@ -1576,7 +1529,9 @@ continued billing, never deletion or a hidden filesystem backup.
 ## Primary encrypted backup / separate-volume restore
 
 A retained volume is not a backup and this runtime makes **no provider-volume encryption
-claim**. Configure primary `backup` with `transport:"management-ssh-stream"`, public age
+claim**. Layout 1 backups archive the retained workspace; layout 2 backups are checkpoint-only
+and never archive VPS-local data (see below). Configure primary `backup` with
+`transport:"management-ssh-stream"`, public age
 `recipient`, independent external `keyRecoveryId`, independent `destinationIdentity`,
 positive `retentionDays`, and optional `maxAgeSeconds` (default 86400).
 **No recovery private key is accepted or sent to VMs/T3.**
@@ -1608,7 +1563,8 @@ a full backup; opt-in fresh-backup policy blocks stop if it cannot complete.
 Restore decryption occurs **on the operator machine**:
 
 1. Authenticate `restore` to a new VM generation with a **separate**, empty, correctly owned
-   ext4 volume and `authorizedRestore:true`, `independentRecoveryKeyConfirmed:true`,
+   ext4 target (for layout 2, the retained checkpoint volume is mounted separately) and
+   `authorizedRestore:true`, `independentRecoveryKeyConfirmed:true`,
    `backupReceipt:<parent-persisted verified PrimaryBackup>`. Original-volume restore,
    nonempty targets, corrupt receipts and ephemeral kind are rejected.
 2. Verify ciphertext SHA256 off VM, then stream `age --decrypt --identity <operator-key> …`
@@ -1630,32 +1586,29 @@ target's metadata; nonempty recovery data blocks backup instead of being silentl
 
 ### Storage layout 2 backups
 
-In layout 2 the live checkouts are on the VM disk, so a backup holds the checkout tree only
-as the final checkpoint of the stop that froze the workspace:
+Layout 2 backup/export carries only the repository checkpoint from the stop that froze the
+workspace. The VPS-local workspace tree is deliberately not included:
 
 * Backup requires that stop's checkpoint and checks that it is still the current one before
   and after the archive is written. It reads the whole checkpoint back first, so a damaged
   checkpoint fails the backup instead of reaching the archive.
-* The archive keeps `repos` as an empty directory and never enters it, even if the checkout
-  tree is mounted on it. From the checkpoint store it takes only `current.json`, the current
-  manifest and the objects that manifest uses. Unfinished saves (`tmp`, `staging`), the lock,
-  the attempt status, the previous checkpoint and unused objects stay behind. The layout
-  marker names the source volume and is left out too. T3 state and the rest of `/workspace`
-  are archived as in layout 1.
+* The archive contains `current.json`, the current manifest and the objects that manifest
+  uses from `/var/lib/municode/retained/.workspaces-checkpoints`. Unfinished saves (`tmp`,
+  `staging`), the lock, attempt status, previous checkpoints and unused objects stay behind.
+  The layout marker names the source volume and is left out. T3 state, home and other local
+  files are not included.
 * The receipt adds `storageLayout: 2` and the checkpoint ID and manifest hash.
-* Restore requires a target with the same storage layout as the backup. Moving a layout 1
-  backup to layout 2 is a migration, not a restore.
+* Restore requires a new layout-2 target with a separately verified retained volume. A layout
+  1 backup is not migrated.
 * After extraction and the representative hash check, the store is made root-only again and
   its checkpoint is checked against the receipt and read back in full. It is then republished
   under a new ID, bound to the target volume, with a new tree token, and the source volume's
   manifest is removed. A tree restored from the source volume therefore never matches it. A
-  new layout marker records the new checkpoint as the volume's first one, and the receipt
+  new checkpoint-layout marker records the adopted checkpoint on the retained volume, and the receipt
   returns it as `checkpoint` with `adoptedFrom`.
-* The checkpoint store and layout marker stay root-owned and `repos` stays the empty 0555
-  mount point. The next bootstrap restores the checkout tree onto the VM disk from the
-  checkpoint, as on any replacement VM.
-Archives stay on the volume's filesystem: a nested mount (such as a scratch build-output
-mount) is recorded as an empty directory and never entered.
+* The checkpoint store and marker stay root-owned. The next bootstrap restores only the
+  repository tree onto the VPS system disk. T3 and other local state follow the new VPS disk
+  lifecycle.
 
 ## T3 session issuance / outstanding qualification
 

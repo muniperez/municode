@@ -383,8 +383,14 @@ workspace services but retains the VPS and its full ongoing compute charge;
 Start resumes that same VPS. Only separately confirmed permanent deletion
 destroys its local data. Reboot preserves files; provider-side deletion or
 replacement does not. Local primary resize/replacement is unsupported. External
-storage is an explicit creation opt-in; existing volume-backed workspaces retain
-their stop/replacement and checkpoint behavior. See the
+storage is an explicit creation opt-in. It keeps `/workspace` on the VPS disk and
+mounts the retained volume separately at `/var/lib/municode/retained` for
+repository checkpoints only. If that device is unavailable or fails identity
+verification, local workspace access continues while checkpointing reports
+`Unavailable`; no writes reach the unmounted mountpoint. Replacement restores
+only repositories covered by the checkpoint contract. T3 state, home, artifacts
+and other local files follow the VPS disk lifecycle; this is not whole-VM backup.
+See the
 [storage and lifecycle contract](local-primary-storage.md).
 Stock Ubuntu provisioning installs the current guest recipe. Prepared images
 must be rebuilt and qualified with layout 3 support before being used for new
