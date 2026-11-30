@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { Boxes, Cloud, Plus } from "lucide-react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, Navigate, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { listPlans, listProviders, type ProviderAccount, type ProviderPlan } from "../../api/providersApi";
+import { listDevelopmentWorkspaces } from "../../api/workspacesApi";
 import { useAuth } from "../../core/auth/AuthProvider";
 import { CreateWorkspaceDialog } from "../Workspaces/CreateWorkspaceDialog";
 
@@ -23,8 +24,34 @@ export function ProviderPlanGuide() {
     </section>
   );
 
-  return <WorkspaceSetup key={selectedOrganization.id} organizationId={selectedOrganization.id}
+  return <WorkspaceGuide key={selectedOrganization.id} organizationId={selectedOrganization.id}
     role={selectedOrganization.role?.toLowerCase() ?? ""} />;
+}
+
+function WorkspaceGuide({ organizationId, role }: { organizationId: string; role: string }) {
+  const [status, setStatus] = useState<"loading" | "empty" | "existing" | "unavailable">("loading");
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void listDevelopmentWorkspaces(organizationId, controller.signal).then(workspaces => {
+      if (!controller.signal.aborted) setStatus(workspaces.length ? "existing" : "empty");
+    }).catch(() => {
+      if (!controller.signal.aborted) setStatus("unavailable");
+    });
+    return () => controller.abort();
+  }, [organizationId, retry]);
+
+  if (status === "existing") return <Navigate to="/workspaces" replace />;
+  if (status === "empty") return <WorkspaceSetup organizationId={organizationId} role={role} />;
+  if (status === "loading") return <p role="status">Loading workspaces…</p>;
+  return <div role="alert" className="space-y-2">
+    <p>Couldn’t load your workspaces.</p>
+    <Button size="sm" variant="outline" onClick={() => { setStatus("loading"); setRetry(value => value + 1); }}>
+      Retry workspace check
+    </Button>
+    <Button asChild variant="link"><Link to="/workspaces">Go to Workspaces</Link></Button>
+  </div>;
 }
 
 function WorkspaceSetup({ organizationId, role }: { organizationId: string; role: string }) {

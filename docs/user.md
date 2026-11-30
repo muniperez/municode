@@ -35,6 +35,10 @@ follow a short first-run wizard: create the organization, then optionally connec
 a GitHub App. Skipping leaves GitHub setup available later in **Settings →
 GitHub**.
 
+The getting-started guide offers first-workspace setup when the selected
+organization has no workspaces. If it already has a workspace, the guide opens
+the Workspaces list instead.
+
 When an operator enables workspace maintenance during a deploy, the dashboard
 shows an accessible maintenance banner on workspace pages. Workspace changes
 are paused while the banner is active, but workspace reads and existing T3 or
