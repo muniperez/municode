@@ -136,6 +136,12 @@ public sealed class DevelopmentWorkspacesController(
         [FromBody] DevelopmentWorkspaceGenerationRequest request, CancellationToken ct) =>
         MutateAsync(organizationId, () => workspaces.StartVmAsync(id, organizationId, vmId, request.Generation, ct), ct);
 
+    [HttpPost("{id}/vms/{vmId}/reconcile-start")]
+    public Task<IResult> ReconcileStart(string id, string vmId, [FromQuery] string organizationId,
+        [FromBody] DevelopmentWorkspaceGenerationRequest request, CancellationToken ct) =>
+        MutateAsync(organizationId, () => workspaces.RequestStartReconciliationAsync(
+            id, organizationId, vmId, request.Generation, ct), ct);
+
     [HttpPost("{id}/vms/{vmId}/stop")]
     public Task<IResult> StopVm(string id, string vmId, [FromQuery] string organizationId,
         [FromBody] DevelopmentWorkspaceGenerationRequest request, CancellationToken ct) =>
