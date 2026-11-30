@@ -203,7 +203,7 @@ disable_root: false
 ssh_pwauth: false
 """;
         if (clearExpiredRootPassword)
-            config += """
+            config += "\n" + """
 runcmd:
   - 'chage -d "$(date +%F)" root'
 """;

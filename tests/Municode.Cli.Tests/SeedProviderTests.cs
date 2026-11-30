@@ -32,14 +32,24 @@ public sealed class SeedProviderTests
             ? Encoding.UTF8.GetString(Convert.FromBase64String(userData))
             : userData;
 
-        Assert.Contains("ssh_authorized_keys:\n      - ssh-ed25519 AAAAsynthetic municode-seed", cloudInit);
-        Assert.Contains("disable_root: false", cloudInit);
-        Assert.Contains("ssh_pwauth: false", cloudInit);
-        Assert.DoesNotContain("ssh_pwauth: true", cloudInit);
+        var expected = """
+#cloud-config
+users:
+  - name: root
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAsynthetic municode-seed
+disable_root: false
+ssh_pwauth: false
+""";
         if (clearExpiredRootPassword)
-            Assert.Contains("runcmd:\n  - 'chage -d \"$(date +%F)\" root'", cloudInit);
-        else
-            Assert.DoesNotContain("chage", cloudInit);
+            expected += "\n" + """
+runcmd:
+  - 'chage -d "$(date +%F)" root'
+""";
+        Assert.Equal(expected, cloudInit);
+        if (provider == "vultr")
+            Assert.Equal(Convert.ToBase64String(Encoding.UTF8.GetBytes(expected)), userData);
     }
 
     [Theory]
