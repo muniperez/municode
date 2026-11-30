@@ -76,7 +76,7 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
         using var optedIn = await owner.PostAsJsonAsync(Root, Request() with { Name = "Retained", IdempotencyKey = "retained" });
         Assert.Equal(HttpStatusCode.Created, optedIn.StatusCode);
         var retained = (await optedIn.Content.ReadFromJsonAsync<DevelopmentWorkspaceResponse>())!;
-        Assert.Equal(1, retained.StorageLayout);
+        Assert.Equal(2, retained.StorageLayout);
         Assert.Equal(2, retained.EstimatedMonthlyStorage);
         Assert.Equal(20, retained.VolumeSizeGb);
         await AssertNoCompute();

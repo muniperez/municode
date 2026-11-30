@@ -346,7 +346,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             ? new[] { "municode-t3.service", "municode-preview-static.service" }
             : ["municode-t3.service"], stops);
         Assert.Equal(!ephemeral, config.TryGetProperty("volume", out _));
-        Assert.False(config.TryGetProperty("storageLayout", out _));
+        if (ephemeral) Assert.False(config.TryGetProperty("storageLayout", out _));
+        else Assert.Equal(2, config.GetProperty("storageLayout").GetInt32());
         Assert.Equal(0, cloud.Deletes);
         Assert.Equal(0, cloud.Detaches);
     }
@@ -1823,6 +1824,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     public async Task HeartbeatIgnoresCheckpointReportsForCheckoutsOnTheRetainedVolume()
     {
         var (workspace, vm, _) = await Seed("session");
+        workspace.StorageLayout = 1;
         vm.ProviderServerId = "server-owned"; vm.IpAddress = "198.51.100.10";
         await db.SaveChangesAsync();
         runtime.CheckpointStatus = new { state = "Fresh", completedAt = clock.GetUtcNow().ToUnixTimeMilliseconds() / 1000.0 };
@@ -2068,6 +2070,9 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         db.DevelopmentWorkspaceGatewaySessions.Add(new() { Id = "t3-session", OrganizationId = "org", WorkspaceId = workspace.Id,
             VmId = vm.Id, Generation = 1, LaunchDigest = "synthetic-launch-digest", SessionDigest = "synthetic-session-digest",
             LaunchExpiresAt = clock.GetUtcNow().AddMinutes(1), SessionExpiresAt = clock.GetUtcNow().AddMinutes(30) });
+        if (!ephemeral)
+            runtime.Checkpoint = (target, operationId) =>
+                FinalCheckpoint(workspace, target, operationId, target.Generation, workspace.ProviderVolumeId!);
         await db.SaveChangesAsync();
         return (workspace, vm, stop);
     }

@@ -30,6 +30,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
         Assert.Equal(1, first.Generation);
         Assert.NotNull(first.EnrolledAt);
 
+        runtime.Checkpoint = (target, operationId) =>
+            FinalCheckpoint(retained, target, operationId, target.Generation, retained.ProviderVolumeId!);
         await lifecycle.StopVmAsync(workspace.Id, "org", vmId, first.Generation, default);
         var stopped = await ProcessUntilAsync(vmId, "stopped");
         Assert.False(stopped.ComputeReserved);
