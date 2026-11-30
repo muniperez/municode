@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using Municode.Common.Data;
 using Municode.Common.Models;
 using Municode.Common.Providers;
+using Municode.Common.Providers.Hetzner;
 using Municode.Common.Services;
 
 namespace Municode.Worker.DevelopmentWorkspaces;
@@ -31,6 +32,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public string? VolumeDeviceId { get; set; }
         public bool FirewallAttempted { get; set; }
         public bool AllocationAttempted { get; set; }
+        public string? HetznerCreateDenial { get; set; }
         public bool ReconcileRequested { get; set; }
         public DateTimeOffset? SshReadinessDeadline { get; set; }
         public DateTimeOffset? SshReadyAt { get; set; }
@@ -139,18 +141,28 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                     var recoveryError = error is DevelopmentWorkspaceException { Code:
                         "workspace_git_recovery_source_changed" or "workspace_git_recovery_source_unavailable" } recovery
                         ? recovery.Code : null;
+                    if (op.Kind == "start" && op.Step == "allocate"
+                        && error is HetznerWorkspaceCreateDeniedException denial && operationEvidence is not null)
+                    {
+                        operationEvidence.HetznerCreateDenial = denial.Reason;
+                        op.ProviderEvidenceJson = JsonSerializer.Serialize(operationEvidence, Json);
+                    }
+                    var createDenial = op.Kind == "start"
+                        ? HetznerWorkspaceCreateDeniedException.Describe(operationEvidence?.HetznerCreateDenial) : null;
                     vm.Phase = "blocked"; vm.GatewayReady = false;
                     vm.ErrorCode = recoveryError ?? "workspace_reconciliation_required";
                     vm.ErrorMessage = recoveryError is null
                         ? "Provider/runtime state is unconfirmed. Resources remain reserved and billed; inspect the operation before retrying."
                         : "The saved Git remote source changed or could not be verified. Recovery remains reserved and billed; no original-base fallback was performed.";
+                    if (createDenial is not null) vm.ErrorMessage += " " + createDenial;
                     if (operationEvidence?.LastRuntimeRejection is { } rejection)
                         vm.ErrorMessage += " Last recorded rejection: " + rejection.Summary;
                     if (error is WorkspaceProvisionException provisioning)
                         vm.ErrorMessage += " Stock VM provisioning: " + provisioning.Message;
                     op.ErrorCode = vm.ErrorCode; op.ErrorMessage = vm.ErrorMessage;
                     Release(op);
-                    if (op.Kind == "start" && (op.Step == "ssh-ready" || operationEvidence?.ReconcileRequested == true))
+                    if (op.Kind == "start" && (op.Step == "ssh-ready" || operationEvidence?.ReconcileRequested == true
+                        || op.Step == "allocate" && createDenial is not null))
                         op.Status = "failed";
                 }, ct);
             }

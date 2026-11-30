@@ -19,6 +19,7 @@ using Municode.Common.Contracts;
 using Municode.Common.Data;
 using Municode.Common.Models;
 using Municode.Common.Providers;
+using Municode.Common.Providers.Hetzner;
 using Municode.Common.Services;
 using Municode.Worker.DevelopmentWorkspaces;
 
@@ -490,6 +491,72 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
         await Hop();
         Assert.Equal(1, cloud.Creates);
+    }
+
+    [Fact]
+    public async Task HetznerDeniedCreatePreservesReasonAndRequiresExplicitVerifiedReconciliation()
+    {
+        var (workspace, vm, operation) = await Seed("allocate");
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        cloud.AllowProvisioning = true;
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "synthetic", 0, cloud.NextLabels);
+        await db.SaveChangesAsync();
+        using var http = new HttpClient(new DeniedCreateHandler());
+        var provider = new HetznerClient(http, new HetznerOptions
+            { ApiToken = "provider-secret", BaseUrl = "https://api.hetzner.cloud/v1/" });
+        cloud.BeforeCreate = async () => await provider.CreateWorkspaceServerAsync(
+            new("ws-synthetic", "standard-test", "nbg1", "501", "enrollment-secret", "601", cloud.NextLabels), default);
+
+        await Hop();
+        var denied = await CurrentOperation(operation.Id);
+        var reason = HetznerWorkspaceCreateDeniedException.Describe(HetznerWorkspaceCreateDeniedException.ResourceLimit)!;
+        Assert.Equal("failed", denied.Status);
+        Assert.Contains(reason, denied.ErrorMessage);
+        Assert.Contains(reason, (await CurrentVm(vm.Id)).ErrorMessage);
+        Assert.DoesNotContain("enrollment-secret", denied.ErrorMessage);
+        Assert.DoesNotContain("provider-secret", denied.ProviderEvidenceJson);
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal(1, cloud.Creates);
+        Assert.False(await Processor().ProcessNextAsync(default));
+
+        // Simulate a previously queued retry reaching the uncertain-allocation guard.
+        db.ChangeTracker.Clear();
+        var queued = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == operation.Id);
+        queued.Status = "pending";
+        await db.SaveChangesAsync();
+        await Hop();
+        Assert.Equal(1, cloud.Creates);
+        Assert.Equal("failed", (await CurrentOperation(operation.Id)).Status);
+        Assert.Contains(reason, (await CurrentOperation(operation.Id)).ErrorMessage);
+
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Contains(reason, (await CurrentOperation(operation.Id)).ErrorMessage);
+        Assert.Equal(0, cloud.Deletes);
+        Assert.Empty(cloud.DeletedFirewalls);
+
+        cloud.Servers.Clear();
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        Assert.Equal("reconciled-absent", (await CurrentOperation(operation.Id)).Step);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal(1, cloud.Creates);
+        Assert.Single(cloud.DeletedFirewalls);
+        Assert.DoesNotContain(diagnostics.Entries, x => x.Message.Contains("provider-secret") || x.Message.Contains("enrollment-secret"));
+    }
+
+    private sealed class DeniedCreateHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("""{"error":{"code":"resource_limit_exceeded","message":"enrollment-secret","details":{"token":"provider-secret"}}}""")
+            });
     }
 
     [Fact]
