@@ -142,6 +142,8 @@ transport errors before a result is available are reported on stderr.
 
 Use the API URL and a short-lived or scoped key issued by your installation.
 Use `workspaces:read` for inspection and `workspaces:write` only for mutations.
+Force deletion requires an organization owner/admin user session; API keys cannot
+authorize this destructive operation.
 Do not enter provider credentials on the command line where process inspection
 can expose them.
 
@@ -160,8 +162,26 @@ only copy: provider deletion or replacement loses it. Automatic replacement and
 next-start resize are not supported for local-only primary VMs (a resize change
 returns `workspace_local_resize_unsupported`). Only separately confirmed
 workspace **Delete** destroys the VPS and disk and ends its compute billing.
-The dashboard requires typing the workspace name; CLI deletion requires
-`--confirm-permanent-deletion`. Stop is not a substitute for Delete.
+Normal CLI deletion requires `--confirm-permanent-deletion`; the dashboard
+requires typing the workspace name. Stop is not a substitute for Delete.
+
+Normal deletion requires every VM to be cleanly stopped. If a stale workspace
+cannot complete a clean stop, an organization owner or admin can use the
+explicitly destructive force path:
+
+```sh
+municode workspaces delete <workspace-id> --force
+```
+
+`--force` is the confirmation. It bypasses the clean-stop precondition, destroys
+the workspace VPS (including its local disk and all local-only data) and any
+workspace-owned retained volume, and releases reserved compute/storage only
+after provider cleanup is verified. It revokes gateway routes and sessions
+before cleanup, and waits for existing folder jobs to stop before provider
+cleanup. A live worker lease must finish first. If provider identity,
+ownership or a deletion outcome is uncertain, Municode preserves the remaining
+state and quota; resolve the blocker and retry with `--force`. Normal confirmed
+delete behavior is unchanged.
 
 To opt into a separately billed retained volume, choose **Customize → Use
 external storage** in the create dialog, or pass `--external-storage --volume-gb

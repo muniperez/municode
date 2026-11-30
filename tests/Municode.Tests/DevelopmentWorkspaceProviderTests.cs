@@ -238,4 +238,18 @@ public sealed class DevelopmentWorkspaceProviderTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => Client(handler).DeleteWorkspacePrimaryIpAsync("401", Labels(), default));
         Assert.Single(handler.RecordedRequests);
     }
+
+    [Fact]
+    public async Task HetznerPrimaryIpDeletionVerifiesProviderAbsence()
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse("""{"primary_ip":{"id":401,"assignee_id":null,"labels":{"managed-by":"municode","organization":"org_test","workspace":"workspace_test","kind":"primary"}}}""");
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NotFound));
+
+        await Client(handler).DeleteWorkspacePrimaryIpAsync("401", Labels(), default);
+
+        Assert.Equal([HttpMethod.Get, HttpMethod.Delete, HttpMethod.Get],
+            handler.RecordedRequests.Select(request => request.Method));
+    }
 }

@@ -170,6 +170,60 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ForceDeleteFencesWorkspaceStateAndBypassesCleanStop()
+    {
+        var workspace = await Service().CreateAsync(Create() with { ExternalStorage = false, StartPrimaryVm = true },
+            "actor", default);
+        var vm = Primary(workspace);
+        var start = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == vm.OperationId);
+        db.DevelopmentWorkspaceGatewayRoutes.Add(new()
+        {
+            Id = "route-force", OrganizationId = "org", WorkspaceId = workspace.Id, VmId = vm.Id,
+            Generation = vm.Generation, Service = "t3", LoopbackPort = 8080, RegisteredAt = clock.GetUtcNow(),
+            ExpiresAt = clock.GetUtcNow().AddMinutes(5)
+        });
+        db.DevelopmentWorkspaceGatewaySessions.Add(new()
+        {
+            Id = "session-force", OrganizationId = "org", WorkspaceId = workspace.Id, VmId = vm.Id,
+            Generation = vm.Generation, Service = "t3", LaunchDigest = "launch-force", SessionDigest = "session-force",
+            LaunchExpiresAt = clock.GetUtcNow().AddMinutes(1), SessionExpiresAt = clock.GetUtcNow().AddMinutes(5)
+        });
+        await db.SaveChangesAsync();
+
+        var deleting = await Service().ForceDeleteAsync(workspace.Id, "org", "actor", default);
+
+        Assert.Equal("deleting", deleting.VolumeStatus);
+        Assert.Equal("deleting", Primary(deleting).Phase);
+        Assert.True(Primary(deleting).ComputeReserved);
+        Assert.Equal("superseded", (await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == start.Id)).Status);
+        Assert.Equal(deleting.PrimaryVmId, (await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Kind == "delete-workspace")).VmId);
+        Assert.NotNull((await db.DevelopmentWorkspaceGatewayRoutes.SingleAsync()).RevokedAt);
+        Assert.NotNull((await db.DevelopmentWorkspaceGatewaySessions.SingleAsync()).RevokedAt);
+        Assert.Equal(72, Service().ToResponse(deleting).EstimatedMonthlyCompute);
+    }
+
+    [Fact]
+    public async Task ForceDeleteRejectsLiveOperationLeaseWithoutFencingIt()
+    {
+        var workspace = await Service().CreateAsync(Create() with { ExternalStorage = false, StartPrimaryVm = true },
+            "actor", default);
+        var vm = Primary(workspace);
+        var start = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == vm.OperationId);
+        start.Status = "running";
+        start.LeaseToken = "live-lease";
+        start.LeaseOwner = "worker";
+        start.LeaseExpiresAt = clock.GetUtcNow().AddMinutes(1);
+        await db.SaveChangesAsync();
+
+        await AssertCode("workspace_force_delete_operation_leased",
+            () => Service().ForceDeleteAsync(workspace.Id, "org", "actor", default));
+
+        Assert.Equal("running", start.Status);
+        Assert.Equal("live-lease", start.LeaseToken);
+        Assert.Equal("local", (await Service().GetAsync(workspace.Id, "org", default))!.VolumeStatus);
+    }
+
+    [Fact]
     public async Task DiscoveryReturnsStableCompatibleSubmissionIdsAndLabelsWithoutTrackingOrMutating()
     {
         db.ChangeTracker.Clear();
