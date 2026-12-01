@@ -137,7 +137,8 @@ public sealed class WorkspaceRuntimeTransport(IOptions<WorkspaceSshOptions> opti
         string output;
         try { output = await ExecuteAsync(target, ProvisionStatusCommand(), ct); }
         // A fresh VM may still be applying its first-boot host identity; the caller enforces the deadline.
-        catch (Exception error) when (!ct.IsCancellationRequested && error is SshException or SocketException or SshOperationTimeoutException)
+        catch (Exception error) when (!ct.IsCancellationRequested && error is SshException or SocketException or SshOperationTimeoutException
+            or WorkspaceAccountPendingException)
         {
             return new("Unreachable");
         }
@@ -352,12 +353,18 @@ public sealed class WorkspaceRuntimeTransport(IOptions<WorkspaceSshOptions> opti
         using var command = client.CreateCommand(commandText);
         command.CommandTimeout = TimeSpan.FromSeconds(75);
         await command.ExecuteAsync(ct);
+        if (string.IsNullOrWhiteSpace(command.Result) && command.ExitStatus != 0 && IsPasswordChangePending(command.Error))
+            throw new WorkspaceAccountPendingException();
         if (command.Result.Length > 1024 * 1024 || string.IsNullOrWhiteSpace(command.Result))
             throw new InvalidOperationException("Workspace management returned no bounded response.");
         if (command.ExitStatus != 0 && !command.Result.TrimStart().StartsWith('{'))
             throw new InvalidOperationException("Workspace management command failed; credentials and command output were withheld.");
         return command.Result.Trim();
     }
+
+    // PAM rejects key sessions while first boot still has a provider-expired root password (cleared by cloud-init runcmd).
+    internal static bool IsPasswordChangePending(string? error) =>
+        error is not null && error.Contains("Password change required but no TTY available", StringComparison.Ordinal);
 
     private static void Upload(SftpClient client, string path, object payload)
     {
@@ -376,3 +383,6 @@ public sealed class WorkspaceRuntimeTransport(IOptions<WorkspaceSshOptions> opti
         return json.RootElement.Clone();
     }
 }
+
+internal sealed class WorkspaceAccountPendingException()
+    : InvalidOperationException("Workspace root account is still completing first-boot setup.");

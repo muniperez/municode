@@ -157,7 +157,7 @@ internal sealed partial class SeedProvider : ISeedProvider
                 region = selection.Region,
                 size = selection.Size,
                 image = long.Parse(quote.Image, CultureInfo.InvariantCulture),
-                user_data = CloudInit(publicKey, clearExpiredRootPassword: false),
+                user_data = CloudInit(publicKey, clearExpiredRootPassword: true),
                 tags = new[] { name },
                 ipv6 = false,
                 backups = false,

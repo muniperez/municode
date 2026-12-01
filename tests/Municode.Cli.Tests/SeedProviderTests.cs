@@ -14,9 +14,9 @@ public sealed class SeedProviderTests
 {
     [Theory]
     [InlineData("hetzner", true)]
-    [InlineData("digitalocean", false)]
+    [InlineData("digitalocean", true)]
     [InlineData("vultr", false)]
-    public async Task ProviderCloudInitClearsHetznerRootExpiryWithoutChangingOtherProvidersOrSshHardening(
+    public async Task ProviderCloudInitClearsVendorRootExpiryWithoutChangingOtherProvidersOrSshHardening(
         string provider, bool clearExpiredRootPassword)
     {
         var handler = new ProviderHandler(provider);
