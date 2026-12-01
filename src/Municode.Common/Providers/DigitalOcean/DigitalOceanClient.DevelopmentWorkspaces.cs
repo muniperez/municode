@@ -349,7 +349,7 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         if (response.StatusCode == HttpStatusCode.NotFound && (method == HttpMethod.Get || method == HttpMethod.Delete)) return null;
         if (tolerateUnprocessable && response.StatusCode == HttpStatusCode.UnprocessableEntity) return null;
         if (!response.IsSuccessStatusCode)
-            throw new ProviderApiException($"DigitalOcean workspace request failed with HTTP {(int)response.StatusCode}.", response.StatusCode, Provider);
+            throw await DigitalOceanWorkspaceApiException.FromResponseAsync(response, _options.ApiToken, ct);
         if (response.StatusCode == HttpStatusCode.NoContent || response.Content.Headers.ContentLength == 0) return null;
         await response.Content.LoadIntoBufferAsync(4 * 1024 * 1024, ct);
         return JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));

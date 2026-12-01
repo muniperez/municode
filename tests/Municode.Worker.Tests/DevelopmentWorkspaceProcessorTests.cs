@@ -19,6 +19,7 @@ using Municode.Common.Contracts;
 using Municode.Common.Data;
 using Municode.Common.Models;
 using Municode.Common.Providers;
+using Municode.Common.Providers.DigitalOcean;
 using Municode.Common.Providers.Hetzner;
 using Municode.Common.Services;
 using Municode.Worker.DevelopmentWorkspaces;
@@ -491,6 +492,98 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
         await Hop();
         Assert.Equal(1, cloud.Creates);
+    }
+
+    [Fact]
+    public async Task DigitalOceanCreateRejectionPreservesSafeDetailWithoutChangingReconciliation()
+    {
+        var (workspace, vm, operation) = await Seed("allocate");
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        cloud.AllowProvisioning = true;
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "synthetic", 0, cloud.NextLabels);
+        await db.SaveChangesAsync();
+        using var handler = new DigitalOceanDeniedCreateHandler(cloud.NextLabels);
+        using var http = new HttpClient(handler);
+        var provider = new DigitalOceanClient(http, new DigitalOceanOptions
+            { ApiToken = "provider-secret", BaseUrl = "https://api.digitalocean.com/v2/" });
+        cloud.BeforeCreate = async () => await provider.CreateWorkspaceServerAsync(
+            new("ws-synthetic", "standard-test", "nbg1", "501", "enrollment-secret",
+                "0d1f1c86-3e1b-4b66-9a33-7e1f6b2c0a11", cloud.NextLabels), default);
+
+        await Hop();
+        var denied = await CurrentOperation(operation.Id);
+        var reason = DigitalOceanWorkspaceApiException.Describe(422, DigitalOceanWorkspaceApiException.InvalidImage)!;
+        Assert.Equal("pending", denied.Status);
+        Assert.Equal("workspace_reconciliation_required", denied.ErrorCode);
+        Assert.Contains(reason, denied.ErrorMessage);
+        Assert.Contains(reason, (await CurrentVm(vm.Id)).ErrorMessage);
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal(1, cloud.Creates);
+        Assert.Equal(1, handler.Creates);
+        Assert.Null((await CurrentVm(vm.Id)).ProviderServerId);
+        using (var evidence = JsonDocument.Parse(denied.ProviderEvidenceJson!))
+        {
+            Assert.True(evidence.RootElement.GetProperty("allocationAttempted").GetBoolean());
+            Assert.Empty(evidence.RootElement.GetProperty("actions").EnumerateArray());
+        }
+
+        await Hop();
+        Assert.Equal("pending", (await CurrentOperation(operation.Id)).Status);
+        Assert.Contains(reason, (await CurrentOperation(operation.Id)).ErrorMessage);
+        Assert.Equal(1, cloud.Creates);
+        Assert.Equal(1, handler.Creates);
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("failed", (await CurrentOperation(operation.Id)).Status);
+        Assert.Contains(reason, (await CurrentOperation(operation.Id)).ErrorMessage);
+        Assert.Equal(0, cloud.Deletes);
+        Assert.Empty(cloud.DeletedFirewalls);
+
+        cloud.Servers.Clear();
+        await lifecycle.RequestStartReconciliationAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+        Assert.Equal("reconciled-absent", (await CurrentOperation(operation.Id)).Step);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Single(cloud.DeletedFirewalls);
+        Assert.Equal(1, handler.Creates);
+        var outputs = diagnostics.Entries.Select(x => x.Message)
+            .Concat([denied.ErrorMessage!, denied.ProviderEvidenceJson!]);
+        Assert.All(outputs, output =>
+        {
+            Assert.DoesNotContain("provider-secret", output);
+            Assert.DoesNotContain("enrollment-secret", output);
+            Assert.DoesNotContain("arbitrary-user-data", output);
+        });
+        Assert.All(diagnostics.Entries, entry => Assert.Null(entry.Exception));
+    }
+
+    private sealed class DigitalOceanDeniedCreateHandler(IReadOnlyDictionary<string, string> labels) : HttpMessageHandler
+    {
+        public int Creates { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                var digest = WorkspaceOwnership.Digest(labels);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = JsonContent.Create(new { firewall = new
+                    {
+                        id = "0d1f1c86-3e1b-4b66-9a33-7e1f6b2c0a11",
+                        name = "muw-" + digest, tags = new[] { "muw-fw-" + digest[..32] }, droplet_ids = Array.Empty<int>()
+                    } })
+                });
+            }
+            Creates++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+            {
+                Content = new StringContent("""{"id":"unprocessable_entity","message":"You specified an invalid image for Droplet creation.","detail":"provider-secret enrollment-secret arbitrary-user-data"}""")
+            });
+        }
     }
 
     [Fact]

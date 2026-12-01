@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using Municode.Common.Data;
 using Municode.Common.Models;
 using Municode.Common.Providers;
+using Municode.Common.Providers.DigitalOcean;
 using Municode.Common.Providers.Hetzner;
 using Municode.Common.Services;
 
@@ -33,6 +34,9 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public bool FirewallAttempted { get; set; }
         public bool AllocationAttempted { get; set; }
         public string? HetznerCreateDenial { get; set; }
+        public int? DigitalOceanFailureStatus { get; set; }
+        public string? DigitalOceanFailureReason { get; set; }
+        public string? DigitalOceanFailureStep { get; set; }
         public bool ReconcileRequested { get; set; }
         public DateTimeOffset? SshReadinessDeadline { get; set; }
         public DateTimeOffset? SshReadyAt { get; set; }
@@ -147,14 +151,26 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                         operationEvidence.HetznerCreateDenial = denial.Reason;
                         op.ProviderEvidenceJson = JsonSerializer.Serialize(operationEvidence, Json);
                     }
+                    if (op.Kind == "start" && error is DigitalOceanWorkspaceApiException digitalOcean
+                        && operationEvidence is not null)
+                    {
+                        operationEvidence.DigitalOceanFailureStatus = (int)digitalOcean.StatusCode!.Value;
+                        operationEvidence.DigitalOceanFailureReason = digitalOcean.Reason;
+                        operationEvidence.DigitalOceanFailureStep = op.Step;
+                        op.ProviderEvidenceJson = JsonSerializer.Serialize(operationEvidence, Json);
+                    }
                     var createDenial = op.Kind == "start"
                         ? HetznerWorkspaceCreateDeniedException.Describe(operationEvidence?.HetznerCreateDenial) : null;
+                    var digitalOceanDetail = op.Kind == "start" && operationEvidence?.DigitalOceanFailureStep == op.Step
+                        && operationEvidence.DigitalOceanFailureStatus is { } failureStatus
+                        ? DigitalOceanWorkspaceApiException.Describe(failureStatus, operationEvidence.DigitalOceanFailureReason) : null;
                     vm.Phase = "blocked"; vm.GatewayReady = false;
                     vm.ErrorCode = recoveryError ?? "workspace_reconciliation_required";
                     vm.ErrorMessage = recoveryError is null
                         ? "Provider/runtime state is unconfirmed. Resources remain reserved and billed; inspect the operation before retrying."
                         : "The saved Git remote source changed or could not be verified. Recovery remains reserved and billed; no original-base fallback was performed.";
                     if (createDenial is not null) vm.ErrorMessage += " " + createDenial;
+                    if (digitalOceanDetail is not null) vm.ErrorMessage += " " + digitalOceanDetail;
                     if (operationEvidence?.LastRuntimeRejection is { } rejection)
                         vm.ErrorMessage += " Last recorded rejection: " + rejection.Summary;
                     if (error is WorkspaceProvisionException provisioning)
