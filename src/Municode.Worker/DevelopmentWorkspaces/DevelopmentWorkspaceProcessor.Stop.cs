@@ -232,6 +232,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 var server = await cloud.GetWorkspaceServerAsync(vm.ProviderServerId!, ct);
                 if (server is not null)
                 {
+                    if (await AwaitOwnershipReadbackAsync(op, evidence, server, op.Step, ct)) break;
                     WorkspaceOwnership.Require(server.Labels, ComputeLabels(workspace, vm));
                     if (server.Status != "deleting")
                     {
@@ -242,7 +243,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 }
                 await SaveAsync(op, evidence, "cleanup", null, ct); break;
             case "delete-confirm":
-                if (!await WaitActionsAsync(cloud, evidence, ct)) { await SaveAsync(op, evidence, op.Step, null, ct); break; }
+                if (!await WaitActionsAsync(cloud, evidence, ct, ComputeLabels(workspace, vm))) { await SaveAsync(op, evidence, op.Step, null, ct); break; }
                 await SaveAsync(op, evidence, "delete", null, ct); break;
             case "cleanup":
                 if (await cloud.GetWorkspaceServerAsync(vm.ProviderServerId!, ct) is not null)

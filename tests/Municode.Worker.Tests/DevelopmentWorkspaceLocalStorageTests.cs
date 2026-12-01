@@ -230,6 +230,38 @@ public sealed partial class DevelopmentWorkspaceProcessorTests
         Assert.Equal(0, cloud.VolumeApiCalls);
     }
 
+    [Fact]
+    public async Task LocalDeletePollsItsAcceptedDropletDeletionBeforeRecheckingOwnership()
+    {
+        var (workspace, ready) = await FreshLocalPrimary();
+        await lifecycle.StopVmAsync(workspace.Id, "org", ready.Id, ready.Generation, default);
+        await ProcessUntilAsync(ready.Id, "stopped");
+        await lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default);
+        var operationId = (await CurrentVm(ready.Id)).OperationId!;
+        await Hop();
+        cloud.StripTagsOnDelete = true;
+        await Hop();
+        Assert.Equal(1, cloud.DeleteServerAttempts);
+        Assert.Empty(cloud.Servers[ready.ProviderServerId!].Labels);
+
+        await Hop();
+        await Hop();
+        cloud.Servers.Remove(ready.ProviderServerId!);
+        await Hop();
+        clock.Advance(TimeSpan.FromSeconds(10));
+        await Hop();
+        var waiting = await CurrentOperation(operationId);
+        Assert.Equal(("pending", "delete-local-server"), (waiting.Status, waiting.Step));
+        Assert.Empty(secrets.Deleted);
+        Assert.True((await CurrentVm(ready.Id)).ComputeReserved);
+
+        clock.Advance(TimeSpan.FromSeconds(10));
+        var deleted = await ProcessUntilAsync(ready.Id, "deleted");
+        Assert.False(deleted.ComputeReserved);
+        Assert.Equal(1, cloud.DeleteServerAttempts);
+        Assert.Equal(ready.ProviderFirewallId, Assert.Single(cloud.DeletedFirewalls));
+    }
+
     [Theory]
     [InlineData("absent")]
     [InlineData("present")]

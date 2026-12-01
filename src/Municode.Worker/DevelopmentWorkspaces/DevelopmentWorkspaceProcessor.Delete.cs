@@ -129,9 +129,22 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 throw DeleteBlocked("workspace_delete_intent_missing", "Local VPS deletion has no matching durable ownership intent.");
             if (op.Step == "delete-local-server")
             {
+                if (evidence.Actions.Count > 0 && IsAbsenceInferredDelete(evidence.Actions[0].Resource))
+                {
+                    // Poll our own accepted deletion before re-reading ownership: DigitalOcean strips its tags at once.
+                    var deletion = evidence.Actions[0];
+                    if (deletion.Id != vm.ProviderServerId)
+                        throw DeleteBlocked("workspace_delete_action_mismatch", "The recorded provider action does not match the recorded VPS.");
+                    var status = await PollProviderActionAsync(cloud, evidence, deletion, [(labels, true)], ct);
+                    if (status is not ("success" or "error"))
+                    { await SaveAsync(op, evidence, op.Step, null, ct); return; }
+                    evidence.Actions.RemoveAt(0);
+                    await SaveAsync(op, evidence, op.Step, null, ct, release: false);
+                }
                 var server = await cloud.GetWorkspaceServerAsync(vm.ProviderServerId, ct);
                 if (server is not null)
                 {
+                    if (await AwaitOwnershipReadbackAsync(op, evidence, server, op.Step, ct)) return;
                     WorkspaceOwnership.Require(server.Labels, labels);
                     var failedAction = false;
                     if (evidence.Actions.Count > 0)
@@ -313,8 +326,11 @@ public sealed partial class DevelopmentWorkspaceProcessor
                         "A prior volume-create action points to storage that is not the unique recorded workspace volume. Preserve it and contact an operator to reconcile ownership.");
             }
 
-            var action = await cloud.GetWorkspaceActionAsync(pending.Resource, pending.Id, ct);
-            if (action.Status is not ("success" or "error"))
+            var status = await PollProviderActionAsync(cloud, evidence, pending, evidence.ForceTargets
+                .Where(target => target.AllocationOperationId is not null)
+                .Select(target => ((IReadOnlyDictionary<string, string>)ForceComputeLabels(workspace, target), target.ServerId == pending.Id))
+                .ToArray(), ct);
+            if (status is not ("success" or "error"))
             {
                 await SaveAsync(op, evidence, "force-discover", null, ct);
                 return;
@@ -351,15 +367,14 @@ public sealed partial class DevelopmentWorkspaceProcessor
                         && evidence.ForceAction.Id != target.ServerId))
                         throw DeleteBlocked("workspace_force_delete_action_mismatch",
                             "The recorded provider action does not match the recorded VPS. Preserve state and contact an operator.");
-                    var action = await cloud.GetWorkspaceActionAsync(
-                        evidence.ForceAction.Resource, evidence.ForceAction.Id, ct);
-                    if (action.Status is not ("success" or "error"))
+                    var status = await PollProviderActionAsync(cloud, evidence, evidence.ForceAction, [(labels, true)], ct);
+                    if (status is not ("success" or "error"))
                     {
                         await SaveAsync(op, evidence, "force-vm", null, ct);
                         return;
                     }
                     evidence.ForceAction = null;
-                    if (action.Status == "error")
+                    if (status == "error")
                     {
                         await SaveAsync(op, evidence, "force-vm", null, ct);
                         return;
@@ -371,6 +386,9 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     throw DeleteBlocked("workspace_force_delete_server_ambiguous",
                         "Provider inventory contains multiple exact-owned VM candidates. No candidate was deleted; contact an operator to reconcile ownership.");
                 var recorded = target.ServerId is null ? null : await cloud.GetWorkspaceServerAsync(target.ServerId, ct);
+                if (recorded is not null && recorded.Id == target.ServerId &&
+                    await AwaitOwnershipReadbackAsync(op, evidence, recorded, "force-vm", ct))
+                    return;
                 if (recorded is not null)
                 {
                     if (recorded.Id != target.ServerId || !WorkspaceOwnership.Matches(recorded.Labels, labels))

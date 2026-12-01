@@ -61,6 +61,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public int ForceVmIndex { get; set; }
         public int ForceVmPhase { get; set; }
         public WorkspaceCloudAction? ForceAction { get; set; }
+        public AbsenceObservation? DeleteAbsence { get; set; }
+        public OwnershipReadback? OwnershipReadback { get; set; }
         public string? ForceVolumeId { get; set; }
         public bool ForceVolumeDone { get; set; }
         public bool RepositoryCredentialRevoked { get; set; }
@@ -235,13 +237,15 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         return response.GetProperty("result").Clone();
     }
 
-    private async Task<bool> WaitActionsAsync(IDevelopmentWorkspaceProvider cloud, Evidence evidence, CancellationToken ct)
+    private async Task<bool> WaitActionsAsync(IDevelopmentWorkspaceProvider cloud, Evidence evidence, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? serverLabels = null)
     {
         if (evidence.Actions.Count == 0) return true;
         var pending = evidence.Actions[0];
-        var current = await cloud.GetWorkspaceActionAsync(pending.Resource, pending.Id, ct);
-        if (current.Status == "error") throw new InvalidOperationException("Workspace provider action failed.");
-        if (current.Status == "success") evidence.Actions.RemoveAt(0);
+        var status = await PollProviderActionAsync(cloud, evidence, pending,
+            serverLabels is null ? [] : [(serverLabels, true)], ct);
+        if (status == "error") throw new InvalidOperationException("Workspace provider action failed.");
+        if (status == "success") evidence.Actions.RemoveAt(0);
         return evidence.Actions.Count == 0;
     }
 

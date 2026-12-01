@@ -121,10 +121,25 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
                 return new(resource, id, "success");
             case DeleteResource:
                 using (var doc = await DoRequestAsync(HttpMethod.Get, "droplets/" + DoNumericId(id), null, ct))
-                    return new(resource, id, doc is null ? "success" : "running");
+                    if (doc is not null) return new(resource, id, "running");
+                return new(resource, id, await DestroyActionStatusAsync(id, ct));
             default:
                 throw new ArgumentException("Unsupported workspace action resource.");
         }
+    }
+
+    // The droplet's action history stays readable after it disappears. Without a destroy action, completion still
+    // rests on absence, which the worker confirms with repeated spaced observations and an exact-label inventory.
+    private async Task<string> DestroyActionStatusAsync(string id, CancellationToken ct)
+    {
+        using var doc = await DoRequestAsync(HttpMethod.Get, "droplets/" + DoNumericId(id) + "/actions?per_page=200", null, ct);
+        if (doc is null || !doc.RootElement.TryGetProperty("actions", out var actions) || actions.ValueKind != JsonValueKind.Array)
+            return "success";
+        var destroy = actions.EnumerateArray()
+            .Where(a => a.TryGetProperty("type", out var type) && type.GetString() == "destroy")
+            .Select(a => a.TryGetProperty("status", out var status) ? status.GetString() : null)
+            .FirstOrDefault();
+        return destroy switch { null or "completed" => "success", "errored" => "error", _ => "running" };
     }
 
     public async Task<IReadOnlyList<WorkspaceCloudVolume>> FindWorkspaceVolumesAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
