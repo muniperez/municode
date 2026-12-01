@@ -17,38 +17,46 @@ fi
 
 git check-ignore .local/artifacts/probe
 results_dir="$repo_root/.local/artifacts/postgres-tests"
-database_dir="$repo_root/.local/artifacts/postgres-data"
-container="municode-postgres-ci-$$"
-rm -rf "$results_dir" "$database_dir"
-mkdir -p "$results_dir/api" "$results_dir/worker" "$database_dir/data"
+cidfile="$repo_root/.local/artifacts/postgres-container-$$.cid"
+rm -rf "$results_dir"
+mkdir -p "$results_dir/api" "$results_dir/worker"
+if [[ -e "$cidfile" ]]; then
+  printf 'Refusing to overwrite container ID file %s.\n' "$cidfile" >&2
+  exit 1
+fi
 
 cleanup() {
   local exit_status=$?
-  docker rm -f "$container" >/dev/null 2>&1 || true
-  if [[ -d "$database_dir/data" ]]; then
-    docker run --rm --user 0:0 \
-      --volume "$database_dir/data:/data" \
-      --entrypoint /bin/sh postgres:16 \
-      -c 'find /data -mindepth 1 -delete' >/dev/null 2>&1 || exit_status=1
+  trap - EXIT
+  if [[ -s "$cidfile" ]]; then
+    if docker rm -fv "$(cat "$cidfile")" >/dev/null; then
+      rm -f "$cidfile" || exit_status=1
+    else
+      printf 'Failed to remove disposable PostgreSQL container; ID retained in %s.\n' "$cidfile" >&2
+      exit_status=1
+    fi
   fi
-  rm -rf "$database_dir" || exit_status=1
   exit "$exit_status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 docker run --detach \
-  --name "$container" \
+  --cidfile "$cidfile" \
   --publish 127.0.0.1::5432 \
   --env POSTGRES_USER=postgres \
   --env POSTGRES_DB=municode_ci \
   --env POSTGRES_HOST_AUTH_METHOD=trust \
-  --volume "$database_dir/data:/var/lib/postgresql/data" \
+  --mount type=volume,destination=/var/lib/postgresql/data \
   --health-cmd 'pg_isready -U postgres -d municode_ci' \
   --health-interval 2s \
   --health-timeout 2s \
   --health-retries 30 \
   postgres:16 >/dev/null
 
+container="$(cat "$cidfile")"
 for attempt in $(seq 1 60); do
   status="$(docker inspect --format '{{.State.Health.Status}}' "$container" 2>/dev/null || true)"
   if [[ "$status" == healthy ]]; then
