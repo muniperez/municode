@@ -344,12 +344,24 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
         handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
         handler.QueueJsonResponse($$$"""{"droplet":{{{Droplet(ComputeLabels(), "archive")}}} }""");
 
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NotFound));
+        handler.QueueJsonResponse("""{"actions":[{"id":902,"type":"destroy","status":"in-progress"},{"id":901,"type":"create","status":"completed"}]}""");
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NotFound));
+        handler.QueueJsonResponse("""{"actions":[{"id":902,"type":"destroy","status":"errored"}]}""");
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NotFound));
+        handler.QueueJsonResponse("""{"actions":[{"id":902,"type":"destroy","status":"completed"}]}""");
+
         var client = Do(handler);
         var action = await client.DeleteWorkspaceServerAsync("301", ComputeLabels(), default);
         Assert.Equal("running", (await client.GetWorkspaceActionAsync(action!.Resource, action.Id, default)).Status);
-        // The handler returns 404 once its queue is empty.
+        // A 404 alone is not completion while DigitalOcean still reports the destroy action as running or failed.
+        Assert.Equal("running", (await client.GetWorkspaceActionAsync(action.Resource, action.Id, default)).Status);
+        Assert.Equal("error", (await client.GetWorkspaceActionAsync(action.Resource, action.Id, default)).Status);
+        Assert.Equal("success", (await client.GetWorkspaceActionAsync(action.Resource, action.Id, default)).Status);
+        // Without an action history the worker confirms absence itself; the handler returns 404 once its queue is empty.
         Assert.Equal("success", (await client.GetWorkspaceActionAsync(action.Resource, action.Id, default)).Status);
         Assert.Equal(HttpMethod.Delete, handler.RecordedRequests[1].Method);
+        Assert.Equal("/v2/droplets/301/actions", new Uri(handler.RecordedRequests[4].Uri).AbsolutePath);
     }
 
     [Fact]

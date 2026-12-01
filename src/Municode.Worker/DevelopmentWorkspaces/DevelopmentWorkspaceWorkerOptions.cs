@@ -17,6 +17,11 @@ public sealed class DevelopmentWorkspaceWorkerOptions
     public int IdleShutdownDelaySeconds { get; set; } = 60;
     public int GatewayDrainSeconds { get; set; } = 75;
     public int SessionLifetimeSeconds { get; set; } = 1800;
+    // DigitalOcean and Vultr deletions complete only after this many spaced absence observations.
+    public int DeleteAbsenceObservations { get; set; } = 3;
+    public int DeleteAbsenceIntervalSeconds { get; set; } = 10;
+    // How long a recorded server may stay visible without ownership tags before deletion blocks for an operator.
+    public int OwnershipReadbackTimeoutSeconds { get; set; } = 600;
     public string? BackupRecipient { get; set; }
     public string? BackupRecoveryId { get; set; }
     public string? BackupDestinationIdentity { get; set; }
@@ -56,6 +61,9 @@ public sealed class DevelopmentWorkspaceWorkerOptions
             throw new InvalidOperationException("Workspace relays require an absolute lock path, private bind address and a port range within the gateway range.");
         if (CheckpointIntervalSeconds is < 60 or > 3600)
             throw new InvalidOperationException("Workspace checkpoint intervals must be between 60 and 3600 seconds.");
+        if (DeleteAbsenceObservations is < 2 or > 20 || DeleteAbsenceIntervalSeconds is < 1 or > 600 ||
+            OwnershipReadbackTimeoutSeconds is < 60 or > 86400)
+            throw new InvalidOperationException("Workspace deletion requires 2-20 absence observations 1-600 seconds apart and an ownership read-back timeout of 60-86400 seconds.");
         if (MigrateExistingCheckouts)
             throw new InvalidOperationException("Workspace storage migration is not supported by this pre-release layout.");
         foreach (var (service, preview) in PreviewServices)
