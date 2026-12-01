@@ -38,20 +38,18 @@ public sealed partial class DevelopmentWorkspaceProcessor
             case "pending":
             case "wait-for-tasks":
             case "wait-for-save":
-                if (vm.EnrolledAt is null && vm.AllocationOperationId is not null &&
+                var unenrolled = vm.EnrolledAt is null && vm.AllocationOperationId is not null &&
                     await db.DevelopmentWorkspaceOperations.AsNoTracking().AnyAsync(x =>
                         x.Id == vm.AllocationOperationId && x.VmId == vm.Id && x.Generation == vm.Generation &&
                         x.Kind == "start" && x.Step == "bootstrap" &&
-                        (x.Status == "superseded" || x.Status == "failed"), ct))
+                        (x.Status == "superseded" || x.Status == "failed"), ct);
+                if (unenrolled && (LocalOnly(workspace, vm) || vm.Kind != DevelopmentWorkspaceVmKinds.Primary))
                 {
                     // Even a Ready guest does not prove a timed-out bootstrap cannot later restart services.
-                    await SaveAsync(op, evidence, op.Step, (operation, fresh, _) =>
-                    {
-                        operation.Status = "blocked";
-                        operation.LeaseToken = null; operation.LeaseOwner = null; operation.LeaseExpiresAt = null;
-                        fresh.Phase = "blocked"; fresh.GatewayReady = false;
-                    }, ct, release: false, blocker: new DrainBlocker("workspace_unenrolled_data_unconfirmed",
-                        "Bootstrap did not enroll this VM. Its data and provider resources remain reserved; reconcile them before destructive cleanup."));
+                    // A local-only stop must keep the VPS disk that holds the workspace data, and an ephemeral
+                    // stop without a Git-save receipt would break its saved-source recovery chain.
+                    await BlockStopAsync(op, evidence, "workspace_unenrolled_data_unconfirmed",
+                        "Bootstrap did not enroll this VM. Its data and provider resources remain reserved; reconcile them before destructive cleanup.", ct);
                     break;
                 }
                 if (vm.Phase == "blocked")
@@ -65,6 +63,11 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     var discovered = found[0];
                     await SaveAsync(op, evidence, op.Step, (_, fresh, _) =>
                     { fresh.ProviderServerId = discovered.Id; fresh.ProviderIpId = discovered.PrimaryIpId; fresh.IpAddress = discovered.Ipv4; }, ct);
+                    break;
+                }
+                if (unenrolled)
+                {
+                    await FenceUnenrolledComputeAsync(cloud, workspace, vm, op, evidence, ct);
                     break;
                 }
                 var publishRoute = !await db.DevelopmentWorkspaceGatewayRoutes.AnyAsync(x =>
@@ -213,17 +216,21 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 db.ChangeTracker.Clear();
                 var guardedVm = await db.DevelopmentWorkspaceVms.AsNoTracking().SingleAsync(x => x.Id == vm.Id, ct);
                 var guardedOp = await db.DevelopmentWorkspaceOperations.AsNoTracking().SingleAsync(x => x.Id == op.Id, ct);
-                if (!await lifecycle.CanDeleteComputeAsync(guardedVm, guardedOp, ct))
+                if (!(evidence.ComputeFence == UnenrolledBootstrapFence
+                        ? await lifecycle.CanFenceUnenrolledComputeAsync(guardedVm, guardedOp, ct)
+                        : await lifecycle.CanDeleteComputeAsync(guardedVm, guardedOp, ct)))
                     throw new InvalidOperationException("The generation-bound deletion gate refused compute destruction.");
                 evidence.DeleteCommitted = true;
                 await SaveAsync(op, evidence, "delete", (_, fresh, _) => fresh.Phase = "deleting", ct);
                 break;
             case "delete":
-                if (!evidence.DeleteCommitted || !evidence.RepositoryCredentialRevoked ||
-                    vm.QuiescedOperationId != op.Id || vm.QuiescedGeneration != vm.Generation ||
-                    string.IsNullOrEmpty(vm.QuiescenceReceipt))
+                var fenced = evidence.ComputeFence == UnenrolledBootstrapFence && vm.EnrolledAt is null &&
+                    vm.Kind == DevelopmentWorkspaceVmKinds.Primary && !LocalOnly(workspace, vm);
+                if (!evidence.DeleteCommitted || !evidence.RepositoryCredentialRevoked || (!fenced &&
+                    (vm.QuiescedOperationId != op.Id || vm.QuiescedGeneration != vm.Generation ||
+                    string.IsNullOrEmpty(vm.QuiescenceReceipt))))
                     throw new InvalidOperationException("There is no durable deletion intent and quiescence proof for this generation.");
-                if (vm.Kind == "primary" && workspace.StorageLayout == 2)
+                if (!fenced && vm.Kind == "primary" && workspace.StorageLayout == 2)
                 {
                     using var quiesced = JsonDocument.Parse(vm.QuiescenceReceipt);
                     if (!HasFinalCheckpoint(quiesced.RootElement, vm, op, workspace))
@@ -253,6 +260,13 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     var preserved = await cloud.GetWorkspaceVolumeAsync(workspace.ProviderVolumeId!, ct)
                         ?? throw new InvalidOperationException("Retained volume absence must never be treated as a successful stop.");
                     WorkspaceOwnership.Require(preserved.Labels, VolumeLabels(workspace));
+                    if (evidence.ComputeFence == UnenrolledBootstrapFence && preserved.ServerId is not null &&
+                        preserved.ServerId == vm.ProviderServerId)
+                    {
+                        // The provider releases the attachment of a deleted server asynchronously.
+                        await SaveAsync(op, evidence, op.Step, null, ct);
+                        break;
+                    }
                     if (preserved.ServerId is not null) throw new InvalidOperationException("The retained volume still has an attached writer.");
                 }
                 if (vm.ProviderIpId is not null) await cloud.DeleteWorkspacePrimaryIpAsync(vm.ProviderIpId, ComputeLabels(workspace, vm), ct);
@@ -275,6 +289,60 @@ public sealed partial class DevelopmentWorkspaceProcessor
             default: throw new InvalidOperationException("Unknown workspace stop stage.");
         }
     }
+
+    private const string UnenrolledBootstrapFence = "unenrolled_bootstrap_failure_fenced_by_server_delete";
+
+    // Never-enrolled, non-local primary generation: the guest may still be running a stale bootstrap, so no runtime
+    // call can prove quiescence. Deleting the exact-owned server is the fence; its retained volume is never
+    // live-detached and is released by the provider when the server is gone.
+    private async Task FenceUnenrolledComputeAsync(IDevelopmentWorkspaceProvider cloud, DevelopmentWorkspace workspace,
+        DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op, Evidence evidence, CancellationToken ct)
+    {
+        static bool Owns(IReadOnlyDictionary<string, string> actual, IReadOnlyDictionary<string, string> expected) =>
+            expected.All(pair => actual.TryGetValue(pair.Key, out var value) && value == pair.Value);
+        var server = await cloud.GetWorkspaceServerAsync(vm.ProviderServerId!, ct);
+        var owned = server is null || (server.Id == vm.ProviderServerId && Owns(server.Labels, ComputeLabels(workspace, vm)));
+        if (owned)
+        {
+            var volume = workspace.ProviderVolumeId is { } volumeId ? await cloud.GetWorkspaceVolumeAsync(volumeId, ct) : null;
+            owned = volume is not null && Owns(volume.Labels, VolumeLabels(workspace)) &&
+                (volume.ServerId is null || volume.ServerId == vm.ProviderServerId);
+        }
+        if (!owned)
+        {
+            await BlockStopAsync(op, evidence, "workspace_unenrolled_ownership_unconfirmed",
+                "Bootstrap did not enroll this VM and its provider resources do not match the recorded ownership. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+            return;
+        }
+        if (await lifecycle.HasUnresolvedTasksAsync(vm, ct))
+        {
+            await SaveDrainHoldAsync(op, evidence, new("workspace_drain_task_leases",
+                "The control plane still has unresolved workspace tasks. Wait for them to finish or stop them cleanly."), false, ct);
+            return;
+        }
+        await RevokeRepositoryCredentialAsync(vm, ct);
+        evidence.RepositoryCredentialRevoked = true;
+        evidence.ComputeFence = UnenrolledBootstrapFence;
+        evidence.GatewayRevokedAt = Now;
+        logger?.LogInformation("Workspace operation {OperationId} fences unenrolled VM {VmId} by provider deletion: {Fence}",
+            op.Id, vm.Id, UnenrolledBootstrapFence);
+        await SaveAsync(op, evidence, "commit-delete", (_, fresh, _) =>
+        {
+            fresh.GatewayReady = false; fresh.Phase = "draining"; fresh.LastHeartbeatAt = Now;
+            foreach (var route in db.DevelopmentWorkspaceGatewayRoutes.Where(x => x.VmId == fresh.Id && x.Generation == fresh.Generation))
+                route.RevokedAt ??= Now;
+            foreach (var session in db.DevelopmentWorkspaceGatewaySessions.Where(x => x.VmId == fresh.Id && x.Generation == fresh.Generation))
+                session.RevokedAt ??= Now;
+        }, ct);
+    }
+
+    private Task BlockStopAsync(DevelopmentWorkspaceOperation op, Evidence evidence, string code, string message, CancellationToken ct) =>
+        SaveAsync(op, evidence, op.Step, (operation, fresh, _) =>
+        {
+            operation.Status = "blocked";
+            operation.LeaseToken = null; operation.LeaseOwner = null; operation.LeaseExpiresAt = null;
+            fresh.Phase = "blocked"; fresh.GatewayReady = false;
+        }, ct, release: false, blocker: new DrainBlocker(code, message));
 
     private async Task<DrainBlocker?> GetDrainBlockerAsync(DevelopmentWorkspaceVm vm, string operationId, CancellationToken ct) =>
         await lifecycle.HasUnresolvedTasksAsync(vm, ct)

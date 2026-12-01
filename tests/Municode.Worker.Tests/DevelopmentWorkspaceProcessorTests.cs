@@ -1441,41 +1441,80 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Equal(new WorkspaceMaintenanceStatus(false, 1), await WorkspaceMaintenanceMode.GetStatusAsync(db));
     }
 
+    private const string UnenrolledFence = "unenrolled_bootstrap_failure_fenced_by_server_delete";
+
+    private async Task<DevelopmentWorkspaceOperation> StopUntilSettled(string vmId)
+    {
+        for (var hop = 0; hop < 20; hop++)
+        {
+            var current = await CurrentOperation((await CurrentVm(vmId)).OperationId!);
+            if (current.Status is "completed" or "blocked") return current;
+            await Hop();
+        }
+        return await CurrentOperation((await CurrentVm(vmId)).OperationId!);
+    }
+
     [Fact]
-    public async Task FailedBootstrapStopPreservesUnenrolledVmAndItsRetainedDataWithoutRuntimeCalls()
+    public async Task FailedBootstrapStopFencesUnenrolledPrimaryByDeletingOwnedServerWithoutRuntimeCalls()
     {
         var (workspace, vm, start) = await Seed("bootstrap");
         vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
         vm.EnrollmentTokenExpiresAt = clock.GetUtcNow().AddMinutes(30);
         cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        cloud.KeepVolumeAttachmentOnServerDelete = true;
         runtime.Enroll = (_, _) => throw new InvalidOperationException("synthetic-secret");
         await db.SaveChangesAsync();
 
         await Hop("bootstrap");
         Assert.Equal("workspace_reconciliation_required", (await CurrentOperation(start.Id)).ErrorCode);
+        runtime.Actions.Clear();
         await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        var stopId = (await CurrentVm(vm.Id)).OperationId!;
+        foreach (var expected in new[] { "commit-delete", "delete", "delete-confirm", "delete", "cleanup", "cleanup" })
+        {
+            await Hop();
+            Assert.Equal(expected, (await CurrentOperation(stopId)).Step);
+            Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        }
+        Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
+        // The deleted server's attachment is released by the provider, never by a live detach.
+        cloud.Volume = cloud.Volume! with { ServerId = null };
         await Hop();
 
         var stopped = await CurrentVm(vm.Id);
         var operation = await CurrentOperation(stopped.OperationId!);
-        Assert.Equal(("blocked", "workspace_unenrolled_data_unconfirmed"), (operation.Status, operation.ErrorCode));
-        Assert.Equal("blocked", stopped.Phase);
-        Assert.True(stopped.ComputeReserved);
+        Assert.Equal(("completed", null), (operation.Status, operation.ErrorCode));
+        Assert.Contains(UnenrolledFence, operation.ProviderEvidenceJson);
+        Assert.DoesNotContain("synthetic-secret", operation.ProviderEvidenceJson);
+        Assert.Equal("stopped", stopped.Phase);
+        Assert.False(stopped.ComputeReserved);
+        Assert.Null(stopped.ProviderServerId);
+        Assert.Null(stopped.QuiescenceReceipt);
+        Assert.Null(stopped.EnrolledAt);
         Assert.Empty(runtime.Actions);
-        Assert.Empty(cloud.DeletedServers);
         Assert.Empty(cloud.DetachedVolumes);
         Assert.Empty(cloud.DeletedVolumes);
-        Assert.Empty(cloud.DeletedIps);
-        Assert.Empty(cloud.DeletedFirewalls);
-        Assert.Equal("server-owned", cloud.Volume!.ServerId);
+        Assert.Equal("ip-owned", Assert.Single(cloud.DeletedIps));
+        Assert.Equal("firewall-owned", Assert.Single(cloud.DeletedFirewalls));
+        Assert.Null(cloud.Volume!.ServerId);
+        var retained = await CurrentWorkspace(workspace.Id);
+        Assert.Equal(("retained", null), (retained.VolumeStatus, retained.VolumeAttachedVmId));
+        Assert.Equal("volume-retained", retained.ProviderVolumeId);
+        Assert.False(await db.DevelopmentWorkspaceGatewayRoutes.AnyAsync(x => x.VmId == vm.Id && x.RevokedAt == null));
+
+        await lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default);
+        Assert.Equal("deleting", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
     }
 
     [Theory]
-    [InlineData(1, 1, true)]
-    [InlineData(2, 1, false)]
-    [InlineData(2, 2, false)]
-    [InlineData(3, 1, false)]
-    public async Task UnenrolledBootstrapStopDoesNotInferSafeDeletionFromMissingEnrollment(int layout, int generation, bool wrongOwner)
+    [InlineData(1, 1, "server", "workspace_unenrolled_ownership_unconfirmed")]
+    [InlineData(2, 1, "volume", "workspace_unenrolled_ownership_unconfirmed")]
+    [InlineData(1, 1, null, null)]
+    [InlineData(2, 1, null, null)]
+    [InlineData(2, 2, null, null)]
+    [InlineData(3, 1, null, "workspace_unenrolled_data_unconfirmed")]
+    [InlineData(3, 2, null, "workspace_unenrolled_data_unconfirmed")]
+    public async Task UnenrolledBootstrapStopFencesOnlyExactlyOwnedNonLocalPrimaries(int layout, int generation, string? mismatch, string? blocker)
     {
         var (workspace, vm, start) = await Seed("bootstrap");
         workspace.StorageLayout = layout;
@@ -1499,31 +1538,65 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             db.DevelopmentWorkspaceOperations.Add(start);
             vm.Generation = generation; vm.SshHostKeyGeneration = generation;
             vm.OperationId = vm.AllocationOperationId = start.Id;
+            // An earlier generation enrolled and served this workspace.
             vm.LastReadyAt = clock.GetUtcNow().AddDays(-1);
             cloud.NextLabels["operation"] = start.Id;
         }
         cloud.NextLabels["generation"] = generation.ToString();
         vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
         cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
-        if (wrongOwner)
-            cloud.Servers["server-owned"] = cloud.Servers["server-owned"] with { Labels = new Dictionary<string, string>() };
+        if (mismatch == "server")
+            cloud.Servers["server-owned"] = cloud.Servers["server-owned"] with { Labels = new Dictionary<string, string>(cloud.NextLabels) { ["workspace"] = "other" } };
+        if (mismatch == "volume")
+            cloud.Volume = cloud.Volume! with { Labels = new Dictionary<string, string>(cloud.Volume.Labels) { ["workspace"] = "other" } };
         start.Status = "failed";
         vm.Phase = "blocked";
         await db.SaveChangesAsync();
         await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
-        await Hop();
+        var stop = await StopUntilSettled(vm.Id);
 
         var stopped = await CurrentVm(vm.Id);
-        Assert.True(stopped.ComputeReserved);
-        Assert.Equal("workspace_unenrolled_data_unconfirmed", (await CurrentOperation(stopped.OperationId!)).ErrorCode);
         Assert.Empty(runtime.Actions);
-        Assert.Empty(cloud.DeletedServers);
         Assert.Empty(cloud.DetachedVolumes);
         Assert.Empty(cloud.DeletedVolumes);
+        if (blocker is not null)
+        {
+            Assert.Equal(("blocked", blocker), (stop.Status, stop.ErrorCode));
+            Assert.DoesNotContain("other", stop.ErrorMessage);
+            Assert.True(stopped.ComputeReserved);
+            Assert.Empty(cloud.DeletedServers);
+            Assert.Empty(cloud.DeletedIps);
+            Assert.Empty(cloud.DeletedFirewalls);
+            return;
+        }
+        Assert.Equal("completed", stop.Status);
+        Assert.Contains(UnenrolledFence, stop.ProviderEvidenceJson);
+        Assert.False(stopped.ComputeReserved);
+        Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
+        Assert.Equal("volume-retained", cloud.Volume!.Id);
+        Assert.Null(cloud.Volume.ServerId);
+        Assert.Equal("retained", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
     }
 
     [Fact]
-    public async Task ReadyUnenrolledGuestCannotProveBootstrapHasFinishedBeforeStop()
+    public async Task UnenrolledEphemeralStopStaysBlockedWithoutRuntimeCalls()
+    {
+        var (workspace, vm, start) = await Seed("bootstrap", ephemeral: true);
+        vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        start.Status = "failed"; vm.Phase = "blocked";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        var stop = await StopUntilSettled(vm.Id);
+
+        Assert.Equal(("blocked", "workspace_unenrolled_data_unconfirmed"), (stop.Status, stop.ErrorCode));
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Empty(runtime.Actions);
+        Assert.Empty(cloud.DeletedServers);
+    }
+
+    [Fact]
+    public async Task ReadyUnenrolledGuestIsFencedByServerDeletionWithoutCheckpointOrDetach()
     {
         var (workspace, vm, start) = await Seed("bootstrap");
         workspace.StorageLayout = 2;
@@ -1536,17 +1609,18 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         await db.SaveChangesAsync();
 
         await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
-        await Hop();
+        var stop = await StopUntilSettled(vm.Id);
 
         var machine = await CurrentVm(vm.Id);
-        var stop = await CurrentOperation(machine.OperationId!);
-        Assert.Equal(("blocked", "workspace_unenrolled_data_unconfirmed"), (stop.Status, stop.ErrorCode));
-        Assert.True(machine.ComputeReserved);
+        Assert.Equal(("completed", null), (stop.Status, stop.ErrorCode));
+        Assert.False(machine.ComputeReserved);
         Assert.Null(machine.QuiescenceReceipt);
         Assert.Empty(runtime.Actions);
-        Assert.Empty(cloud.DeletedServers);
+        Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
         Assert.Empty(cloud.DetachedVolumes);
-        Assert.Equal("server-owned", cloud.Volume!.ServerId);
+        Assert.Null(cloud.Volume!.ServerId);
+        var retained = await CurrentWorkspace(workspace.Id);
+        Assert.Equal((2, "retained"), (retained.StorageLayout, retained.VolumeStatus));
     }
 
     [Fact]
@@ -1574,6 +1648,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Null(stopped.ProviderIpId);
         Assert.Null(stopped.ProviderFirewallId);
         Assert.Equal("completed", (await CurrentOperation(operation.Id)).Status);
+        Assert.DoesNotContain(UnenrolledFence, (await CurrentOperation(operation.Id)).ProviderEvidenceJson);
         var retained = await db.DevelopmentWorkspaces.AsNoTracking().SingleAsync(x => x.Id == workspace.Id);
         Assert.Equal("volume-retained", retained.ProviderVolumeId);
         Assert.Equal("filesystem-retained", retained.VolumeFilesystemUuid);
@@ -3357,6 +3432,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public bool KeepServerOnNextDelete { get; set; }
         // Mirrors DigitalOcean: an accepted deletion strips every tag while the droplet stays readable by ID.
         public bool StripTagsOnDelete { get; set; }
+        public bool KeepVolumeAttachmentOnServerDelete { get; set; }
         public WorkspaceCloudAction? DeleteActionOverride { get; set; }
         public bool FailDeleteAction { get; set; }
         public Dictionary<string, string> ActionStatuses { get; } = [];
@@ -3414,6 +3490,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
                 return Task.FromResult<WorkspaceCloudAction?>(DeleteActionOverride ?? new("servers", "deleted", "running"));
             }
             DeletedServers.Add(id); Servers.Remove(id);
+            // Providers release a deleted server's volume attachment themselves.
+            if (Volume?.ServerId == id && !KeepVolumeAttachmentOnServerDelete) Volume = Volume with { ServerId = null };
             if (LoseDeleteServerResponse)
             {
                 LoseDeleteServerResponse = false;

@@ -177,4 +177,23 @@ public sealed partial class DevelopmentWorkspaceService
             && vm.VerifiedRemoteRef == $"refs/heads/{vm.WorkBranch}" && vm.GitStatus == "saved";
         return discard || gitSaved;
     }
+
+    // Provider deletion fences a never-enrolled generation: it never had a gateway route, session or task.
+    public async Task<bool> CanFenceUnenrolledComputeAsync(DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation operation, CancellationToken ct)
+    {
+        if (operation.VmId != vm.Id || operation.Generation != vm.Generation || vm.OperationId != operation.Id
+            || operation.Status != "running" || operation.LeaseExpiresAt is null || operation.LeaseExpiresAt <= Now
+            || operation.Kind != "stop" || vm.DesiredState != "stopped" || vm.EnrolledAt is not null
+            || vm.Kind != DevelopmentWorkspaceVmKinds.Primary
+            || vm.AllocationOperationId is null || vm.GatewayReady || await HasUnresolvedTasksAsync(vm, ct))
+            return false;
+        if (await db.DevelopmentWorkspaces.AnyAsync(x => x.Id == vm.WorkspaceId && x.StorageLayout == 3, ct))
+            return false;
+        if (await db.DevelopmentWorkspaceGatewayRoutes.AnyAsync(x => x.VmId == vm.Id && x.Generation == vm.Generation && x.RevokedAt == null, ct)
+            || await db.DevelopmentWorkspaceGatewaySessions.AnyAsync(x => x.VmId == vm.Id && x.Generation == vm.Generation && x.RevokedAt == null, ct))
+            return false;
+        return await db.DevelopmentWorkspaceOperations.AnyAsync(x => x.Id == vm.AllocationOperationId && x.VmId == vm.Id
+            && x.Generation == vm.Generation && x.Kind == "start" && x.Step == "bootstrap"
+            && (x.Status == "superseded" || x.Status == "failed"), ct);
+    }
 }

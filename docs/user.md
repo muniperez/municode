@@ -197,7 +197,15 @@ pass exact ownership checks, and provider absence must still be confirmed.
 DigitalOcean and Vultr report deletion completion here by VPS absence, not by
 an independently tracked provider action.
 
-If bootstrap fails before enrollment, a normal stop may report
+If bootstrap fails before enrollment on a workspace with external storage, a
+normal stop skips the unreachable runtime and fences the guest by deleting its
+exactly owned VPS. The retained volume is kept, compute quota is released, and
+the stop records `unenrolled_bootstrap_failure_fenced_by_server_delete`. The
+workspace can then restart or be deleted normally. If the VPS or volume lacks
+exact ownership proof, the stop reports `workspace_unenrolled_ownership_unconfirmed`
+and deletes nothing.
+
+For a local-disk workspace or an ephemeral VM, the stop still reports
 `workspace_unenrolled_data_unconfirmed`: the VPS and any data remain reserved
 and billed because missing enrollment does not prove that the disk is empty.
 An operator must reconcile the data and provider resources; force deletion is

@@ -48,6 +48,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public string? ReceiptId { get; set; }
         public string? EnvironmentId { get; set; }
         public bool DeleteCommitted { get; set; }
+        // Bounded category only; set when provider deletion replaces runtime quiescence as the stop fence.
+        public string? ComputeFence { get; set; }
         public string? RequestedBy { get; set; }
         public DateTimeOffset? RequestedAt { get; set; }
         public string? LocalDeleteServerId { get; set; }
