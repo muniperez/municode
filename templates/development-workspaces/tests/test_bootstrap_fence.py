@@ -156,6 +156,37 @@ class BootstrapFenceTests(unittest.TestCase):
             self.gate.fence()
         self.assertFalse(lock.exists())
 
+    def test_initialization_does_not_replace_unlinked_inflight_lock(self):
+        context = multiprocessing.get_context("fork")
+        entered = context.Event()
+        release = context.Event()
+        process = context.Process(target=hold_writer, args=(self.directory, entered, release))
+        process.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            lock = self.directory / "lock"
+            lock.unlink()
+            with self.assertRaises(FenceError):
+                self.gate.initialize()
+            self.assertFalse(lock.exists())
+            with self.assertRaises(FenceError):
+                self.gate.fence()
+        finally:
+            release.set()
+            process.join(5)
+        self.assertEqual(0, process.exitcode)
+        with self.assertRaises(FenceError):
+            self.gate.initialize()
+
+    def test_initialization_marker_blocks_retry_after_lock_and_state_loss(self):
+        (self.directory / "lock").unlink()
+        (self.directory / "state.json").unlink()
+        with self.assertRaises(FenceError):
+            self.gate.initialize()
+        self.assertFalse((self.directory / "lock").exists())
+        with self.assertRaises(FenceError):
+            self.gate.fence()
+
 
 if __name__ == "__main__":
     unittest.main()

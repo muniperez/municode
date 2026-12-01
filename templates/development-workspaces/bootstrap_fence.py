@@ -42,8 +42,8 @@ class BootstrapFence:
     """Non-authoritative until every writer and this directory have an enforced access boundary.
 
     Initialization must be authorized exactly once by durable external state; deletion of
-    both lock and state cannot be distinguished from a new directory here. A false result
-    from fence means writes may have escaped the caller, including detached descendants.
+    the marker, lock and state cannot be distinguished from a new directory here. A false
+    result from fence means writes may have escaped the caller, including detached descendants.
     """
 
     def __init__(self, directory, vm_id, generation, operation_id):
@@ -58,6 +58,37 @@ class BootstrapFence:
             info = os.fstat(directory)
             if info.st_uid != os.geteuid() or info.st_mode & 0o077:
                 raise FenceError("Unsafe fence directory")
+            if create:
+                # The durable marker must precede the lock. Otherwise an initialization
+                # retry can replace a missing lock while a writer holds its old inode.
+                try:
+                    os.stat("state.json", dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FenceError("Fence already initialized")
+                try:
+                    marker = os.open("initialized", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o600, dir_fd=directory)
+                except FileExistsError as error:
+                    raise FenceError("Fence initialization already attempted") from error
+                try:
+                    os.fsync(marker)
+                    os.fsync(directory)
+                finally:
+                    os.close(marker)
+            else:
+                try:
+                    marker = os.open("initialized", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                except FileNotFoundError as error:
+                    raise FenceError("Fence initialization marker is missing") from error
+                try:
+                    info = os.fstat(marker)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                            or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size != 0):
+                        raise FenceError("Unsafe fence initialization marker")
+                finally:
+                    os.close(marker)
             flags = os.O_RDWR | os.O_NOFOLLOW
             if create:
                 flags |= os.O_CREAT | os.O_EXCL
