@@ -57,7 +57,12 @@ public sealed partial class DevelopmentWorkspaceService
                 || await db.DevelopmentWorkspaceOperations.AnyAsync(x => x.WorkspaceId == workspaceId
                     && (x.Status == "running" || x.Status == "pending"), ct))
                 throw Conflict("workspace_delete_requires_stop", "Stop all workspace VMs and wait for cleanup to finish before permanently deleting the workspace.");
-            if (workspace.StorageLayout == 3 && primary.Generation > 0 && !fence
+            // A local primary whose starts all stopped before requesting a server has no VPS or local data.
+            var neverAllocated = workspace.StorageLayout == 3 && primary.Generation > 0 && !fence
+                && primary.ProviderServerId is null && !primary.ComputeReserved && primary.ProviderIpId is null
+                && primary.ProviderFirewallId is null && primary.QuiescenceReceipt is null
+                && await NeverRequestedProviderResourceAsync(primary, volume: false, ct);
+            if (workspace.StorageLayout == 3 && primary.Generation > 0 && !fence && !neverAllocated
                 && (primary.ProviderServerId is null || !primary.ComputeReserved
                     || primary.QuiescedGeneration != primary.Generation || primary.QuiescedOperationId is null
                     || string.IsNullOrWhiteSpace(primary.QuiescenceReceipt)))
