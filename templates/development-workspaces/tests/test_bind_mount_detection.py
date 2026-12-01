@@ -108,3 +108,88 @@ class CheckoutMountTests(unittest.TestCase):
                     self.assertRaises(rt.Blocked):
                 rt.rollback_bind(self.repos, self.backing / "repos")
             command.assert_not_called()
+
+
+class LayoutTwoFenceTests(unittest.TestCase):
+    """Real readonly/verify_fence/unmount option checks over a synthetic layout 2 mount table."""
+    def setUp(self):
+        ARTIFACTS.mkdir(parents=True, exist_ok=True)
+        directory = tempfile.TemporaryDirectory(dir=ARTIFACTS)
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.workspace = root / "workspace"
+        self.repos = self.workspace / "repos"
+        self.repos.mkdir(parents=True)
+        self.adapter = rt.Linux(dict(workspace=str(self.workspace), storageLayout=2))
+        self.mounts = {str(self.workspace): ("8:1", "/var/lib/workspaces-local", "rw,nodev,nosuid"),
+                       str(self.repos): ("8:1", "/var/lib/municode-local/repos", "rw,nodev,nosuid")}
+        self.commands = []
+        original_read = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if str(path) == "/sys/fs/cgroup/municodework.slice/cgroup.events":
+                return "populated 1\nfrozen 1\n"
+            return original_read(path, *args, **kwargs)
+
+        def command(argv, **kwargs):
+            self.commands.append(argv)
+            if argv[:2] == ["mount", "-o"]:
+                options = [o for o in argv[2].split(",") if o not in ("remount", "bind")]
+                device, source, _ = self.mounts[argv[3]]
+                self.mounts[argv[3]] = (device, source, ",".join(options))
+            elif argv[0] == "umount":
+                self.mounts.pop(argv[1])
+            return ""
+
+        # The system-disk tree and checkout tree are the live directories themselves, so identity
+        # checks pass and only mount presence and options decide each verification.
+        for patcher in (patch.object(rt, "mount_entries", side_effect=lambda: [
+                            (device, source, point, options)
+                            for point, (device, source, options) in self.mounts.items()]),
+                        patch.object(rt, "run", side_effect=command),
+                        patch.object(rt, "LOCAL_ROOT", str(self.workspace)),
+                        patch.object(rt.os, "sync"),
+                        patch.object(rt.os.path, "ismount", return_value=False),
+                        patch.object(Path, "read_text", read_text),
+                        patch.object(self.adapter, "system_disk_root", return_value=self.workspace),
+                        patch.object(self.adapter, "local_marker"),
+                        patch.object(self.adapter, "scratch_helper", return_value=None),
+                        patch.object(self.adapter, "verify_retained_mount"),
+                        patch.object(self.adapter, "mount_source", return_value=None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_mounted_fence_accepts_read_only_binds_after_readonly(self):
+        self.adapter.readonly()
+        self.assertIn("ro", self.mounts[str(self.workspace)][2].split(","))
+        self.assertIn("ro", self.mounts[str(self.repos)][2].split(","))
+        self.adapter.verify_fence()
+        self.adapter.verify_retained_mount.assert_called_once_with()
+
+    def test_mounted_fence_rejects_writable_or_missing_binds(self):
+        with self.assertRaisesRegex(rt.Blocked, "Local workspace mount options are unsafe"):
+            self.adapter.verify_fence()
+        self.adapter.readonly()
+        self.mounts[str(self.repos)] = self.mounts[str(self.repos)][:2] + ("rw,nodev,nosuid",)
+        with self.assertRaisesRegex(rt.Blocked, "Checkout mount options are unsafe"):
+            self.adapter.verify_fence()
+        del self.mounts[str(self.repos)]
+        with self.assertRaisesRegex(rt.Blocked, "Checkout mount is missing"):
+            self.adapter.verify_fence()
+
+    def test_unmounted_fence_requires_read_only_workspace_and_detached_checkout(self):
+        self.adapter.readonly()
+        self.adapter.unmount()
+        self.assertNotIn(str(self.repos), self.mounts)
+        self.adapter.verify_fence(unmounted=True)
+        self.adapter.mount_source.return_value = "/dev/retained"
+        with self.assertRaisesRegex(rt.Blocked, "Retained checkpoint volume is still mounted"):
+            self.adapter.verify_fence(unmounted=True)
+        self.adapter.mount_source.return_value = None
+        self.mounts[str(self.repos)] = ("8:1", "/var/lib/municode-local/repos", "ro,nodev,nosuid")
+        with self.assertRaisesRegex(rt.Blocked, "Checkout remounted after quiescence"):
+            self.adapter.verify_fence(unmounted=True)
+        del self.mounts[str(self.repos)]
+        self.mounts[str(self.workspace)] = self.mounts[str(self.workspace)][:2] + ("rw,nodev,nosuid",)
+        with self.assertRaisesRegex(rt.Blocked, "Local workspace mount options are unsafe"):
+            self.adapter.verify_fence(unmounted=True)
