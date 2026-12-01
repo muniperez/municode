@@ -182,9 +182,12 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                         vm.ErrorMessage += " Last recorded rejection: " + bootstrapRejection.Summary;
                     if (error is WorkspaceProvisionException provisioning)
                         vm.ErrorMessage += " Stock VM provisioning: " + provisioning.Message;
+                    if (error is WorkspaceVolumeRefusedException volumeRefusal)
+                        vm.ErrorMessage += " Retained volume refused: " + volumeRefusal.Message + " No data was formatted; delete or reconcile the workspace.";
                     op.ErrorCode = vm.ErrorCode; op.ErrorMessage = vm.ErrorMessage;
                     Release(op);
                     if (op.Kind == "start" && (op.Step == "ssh-ready" || operationEvidence?.ReconcileRequested == true
+                        || error is WorkspaceVolumeRefusedException
                         || op.Step == "allocate" && createDenial is not null))
                         op.Status = "failed";
                 }, ct);
@@ -238,6 +241,27 @@ public sealed partial class DevelopmentWorkspaceProcessor(
             throw new InvalidOperationException("Workspace supervisor refused the action.");
         return response.GetProperty("result").Clone();
     }
+
+    // Deterministic guest refusals end the start; anything else (for example a format still running) stays retryable.
+    private static readonly IReadOnlyDictionary<string, string> VolumeRefusals = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["Existing ext4 required"] = "the attached volume has no ext4 filesystem and was not formatted.",
+        ["Refusing to format a volume that already has a signature"] = "the new volume already has a non-ext4 signature and was not formatted.",
+        ["Refusing to format a mounted device"] = "the volume is already mounted in the guest and was not formatted.",
+        ["Expected provider device identity required"] = "the guest device does not match the provider volume identity.",
+    };
+
+    private static JsonElement VolumeResult(JsonElement response)
+    {
+        if (response.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False &&
+            response.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String &&
+            VolumeRefusals.TryGetValue(reason.GetString()!, out var summary))
+            throw new WorkspaceVolumeRefusedException(summary);
+        return Result(response);
+    }
+
+    // Messages are fixed worker text; guest output is never copied into them.
+    private sealed class WorkspaceVolumeRefusedException(string message) : Exception(message);
 
     private async Task<bool> WaitActionsAsync(IDevelopmentWorkspaceProvider cloud, Evidence evidence, CancellationToken ct,
         IReadOnlyDictionary<string, string>? serverLabels = null)
@@ -429,17 +453,19 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 WorkspaceOwnership.Require(attached.Labels, VolumeLabels(workspace));
                 // Raw block storage carries no provider-side filesystem record; the guest probe verifies ext4 and its UUID.
                 var guestFilesystem = cloud.WorkspaceVolumesFormatInGuest && attached.Filesystem is null;
-                if (attached.ServerId != vm.ProviderServerId || attached.Filesystem != "ext4" && !guestFilesystem)
-                    throw new InvalidOperationException("Retained volume attachment or filesystem is unconfirmed.");
+                if (attached.ServerId != vm.ProviderServerId)
+                    throw new InvalidOperationException("Retained volume attachment is unconfirmed.");
+                if (attached.Filesystem != "ext4" && !guestFilesystem)
+                    throw new WorkspaceVolumeRefusedException("the provider reports no ext4 filesystem and this provider does not format in the guest.");
                 var deviceId = cloud.GetWorkspaceVolumeDeviceId(attached);
                 // Only a volume this operation created may be formatted, and the guest refuses any existing signature.
                 var guestFormat = guestFilesystem && evidence.NewVolume && workspace.VolumeFilesystemUuid is null;
-                var probe = Result(guestFormat
+                var probe = VolumeResult(guestFormat
                     ? await runtime.VolumeFormatAsync(Target(vm), deviceId, ct)
                     : await runtime.VolumeProbeAsync(Target(vm), deviceId, ct));
                 var uuid = probe.GetProperty("filesystemUuid").GetString()!;
                 if (string.IsNullOrWhiteSpace(uuid) || workspace.VolumeFilesystemUuid is not null && workspace.VolumeFilesystemUuid != uuid)
-                    throw new InvalidOperationException("Retained volume filesystem UUID differs from its recorded identity.");
+                    throw new WorkspaceVolumeRefusedException("the filesystem UUID differs from its recorded identity.");
                 evidence.VolumeDeviceId = deviceId;
                 evidence.MigrateStorageLayout = workspace.StorageLayout == 1 && !evidence.NewVolume &&
                     options.Value.LocalCheckouts && options.Value.MigrateExistingCheckouts;

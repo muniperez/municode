@@ -267,23 +267,24 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
     }
 
     [Fact]
-    public async Task DigitalOceanVolumeUsesProviderExt4AndItsByIdDevice()
+    public async Task DigitalOceanVolumeIsFormattedInTheGuestAndUsesItsByIdDevice()
     {
         var created = new Dictionary<string, string>(Labels()) { ["created-for"] = "op_test" };
         var handler = new TestHttpMessageHandler();
         handler.QueueJsonResponse($$$"""
             {"volume":{"id":"{{{VolumeId}}}","name":"mc-workspace-test","size_gigabytes":20,"region":{"slug":"fra1"},
-             "droplet_ids":[],"filesystem_type":"ext4","tags":{{{Tags(created)}}} }}
+             "droplet_ids":[],"filesystem_type":"","tags":{{{Tags(created)}}} }}
             """, HttpStatusCode.Created);
 
         var client = Do(handler);
         var allocation = await client.CreateWorkspaceVolumeAsync("mc-workspace-test", 20, "fra1", created, default);
 
         Assert.Null(allocation.Action);
-        Assert.Equal("ext4", allocation.Volume.Filesystem);
+        // DigitalOcean reads filesystem_type back empty, so the worker's guarded guest format path owns ext4.
+        Assert.Null(allocation.Volume.Filesystem);
         Assert.Equal("scsi-0DO_Volume_mc-workspace-test", ((IDevelopmentWorkspaceProvider)client).GetWorkspaceVolumeDeviceId(allocation.Volume));
-        Assert.False(((IDevelopmentWorkspaceProvider)client).WorkspaceVolumesFormatInGuest);
-        Assert.Equal("ext4", JsonDocument.Parse(handler.RecordedRequests[0].Body!).RootElement.GetProperty("filesystem_type").GetString());
+        Assert.True(((IDevelopmentWorkspaceProvider)client).WorkspaceVolumesFormatInGuest);
+        Assert.False(JsonDocument.Parse(handler.RecordedRequests[0].Body!).RootElement.TryGetProperty("filesystem_type", out _));
         await Assert.ThrowsAsync<ArgumentException>(() => client.CreateWorkspaceVolumeAsync("Bad_Name", 20, "fra1", created, default));
     }
 
