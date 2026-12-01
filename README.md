@@ -13,6 +13,9 @@ required.
 
 ## Seed a control plane
 
+Beta testers seeding from a local build of `main` can follow the
+[beta quickstart](docs/setup/beta-quickstart.md).
+
 From a released standalone CLI on an operator workstation:
 
 ```sh
