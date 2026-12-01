@@ -180,12 +180,18 @@ public sealed partial class DevelopmentWorkspaceService
 
     public const string UnenrolledBootstrapFence = "unenrolled_bootstrap_failure_fenced_by_server_delete";
 
+    // Start steps at which a failed or superseded allocation may own a server but cannot have enrolled: enrollment
+    // needs a recorded server and is only requested by the bootstrap step. Earlier steps never create a server, and
+    // the session step runs only after enrollment.
+    public static readonly string[] PreEnrollmentStartSteps =
+        ["allocate", "server-ready", "provision", "ssh-ready", "attach", "mount", "bootstrap"];
+
     // A local-only primary keeps all workspace data on its VPS disk. The disk can hold no user data only when
-    // the VM's single (first) start failed at bootstrap and nothing ever admitted, ran or wrote work on it.
+    // the VM's single (first) start failed before enrollment and nothing ever admitted, ran or wrote work on it.
     public async Task<bool> IsNeverEnrolledLocalPrimaryAsync(DevelopmentWorkspaceVm vm, CancellationToken ct)
     {
         if (vm.Kind != DevelopmentWorkspaceVmKinds.Primary || vm.Generation != 1 || vm.EnrolledAt is not null
-            || vm.AllocationOperationId is null || vm.GatewayReady || vm.RuntimeTokenHash is not null
+            || vm.AllocationOperationId is null || vm.ProviderServerId is null || vm.GatewayReady || vm.RuntimeTokenHash is not null
             || vm.QuiescedGeneration is not null || vm.QuiescenceReceipt is not null || vm.GitSavedGeneration is not null)
             return false;
         if (!await db.DevelopmentWorkspaces.AnyAsync(x => x.Id == vm.WorkspaceId && x.PrimaryVmId == vm.Id
@@ -198,7 +204,7 @@ public sealed partial class DevelopmentWorkspaceService
                 || x.Kind == "stop" && x.Status == "completed"))
             return false;
         if (!operations.Any(x => x.Id == vm.AllocationOperationId && x.Kind == "start" && x.Generation == 1
-                && x.Step == "bootstrap" && x.Status is "failed" or "superseded"))
+                && PreEnrollmentStartSteps.Contains(x.Step) && x.Status is "failed" or "superseded"))
             return false;
         return !await db.DevelopmentWorkspaceGatewayRoutes.AnyAsync(x => x.VmId == vm.Id, ct)
             && !await db.DevelopmentWorkspaceGatewaySessions.AnyAsync(x => x.VmId == vm.Id, ct)
@@ -221,7 +227,7 @@ public sealed partial class DevelopmentWorkspaceService
             || await db.DevelopmentWorkspaceGatewaySessions.AnyAsync(x => x.VmId == vm.Id && x.Generation == vm.Generation && x.RevokedAt == null, ct))
             return false;
         return await db.DevelopmentWorkspaceOperations.AnyAsync(x => x.Id == vm.AllocationOperationId && x.VmId == vm.Id
-            && x.Generation == vm.Generation && x.Kind == "start" && x.Step == "bootstrap"
+            && x.Generation == vm.Generation && x.Kind == "start" && PreEnrollmentStartSteps.Contains(x.Step)
             && (x.Status == "superseded" || x.Status == "failed"), ct);
     }
 }
