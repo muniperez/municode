@@ -41,19 +41,21 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 var unenrolled = vm.EnrolledAt is null && vm.AllocationOperationId is not null &&
                     await db.DevelopmentWorkspaceOperations.AsNoTracking().AnyAsync(x =>
                         x.Id == vm.AllocationOperationId && x.VmId == vm.Id && x.Generation == vm.Generation &&
-                        x.Kind == "start" && x.Step == "bootstrap" &&
+                        x.Kind == "start" && DevelopmentWorkspaceService.PreEnrollmentStartSteps.Contains(x.Step) &&
                         (x.Status == "superseded" || x.Status == "failed"), ct);
-                if (unenrolled && (LocalOnly(workspace, vm) || vm.Kind != DevelopmentWorkspaceVmKinds.Primary))
+                // An allocation that failed before recording its server first records the discovered server below.
+                if (unenrolled && vm.ProviderServerId is not null &&
+                    (LocalOnly(workspace, vm) || vm.Kind != DevelopmentWorkspaceVmKinds.Primary))
                 {
                     // Even a Ready guest does not prove a timed-out bootstrap cannot later restart services.
                     // A local-only stop must keep the VPS disk that holds the workspace data, and an ephemeral
                     // stop without a Git-save receipt would break its saved-source recovery chain.
                     if (LocalOnly(workspace, vm) && await lifecycle.IsNeverEnrolledLocalPrimaryAsync(vm, ct))
                         await BlockStopAsync(op, evidence, "workspace_unenrolled_delete_required",
-                            "Bootstrap did not enroll this workspace's first VPS, so its local disk holds no workspace data. Stop keeps that disk; delete the workspace to remove the VPS and release its quota.", ct);
+                            "Startup did not enroll this workspace's first VPS, so its local disk holds no workspace data. Stop keeps that disk; delete the workspace to remove the VPS and release its quota.", ct);
                     else
                         await BlockStopAsync(op, evidence, "workspace_unenrolled_data_unconfirmed",
-                            "Bootstrap did not enroll this VM. Its data and provider resources remain reserved; reconcile them before destructive cleanup.", ct);
+                            "Startup did not enroll this VM. Its data and provider resources remain reserved; reconcile them before destructive cleanup.", ct);
                     break;
                 }
                 if (vm.Phase == "blocked")
@@ -62,6 +64,12 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 if (vm.ProviderServerId is null)
                 {
                     var found = await cloud.FindWorkspaceServersAsync(ComputeLabels(workspace, vm), ct);
+                    if (found.Count != 1 && unenrolled)
+                    {
+                        await BlockStopAsync(op, evidence, "workspace_unenrolled_allocation_unconfirmed",
+                            "The first start of this VM failed before enrollment and its provider server could not be identified. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+                        break;
+                    }
                     if (found.Count != 1)
                         throw new InvalidOperationException("An interrupted allocation needs explicit ownership reconciliation before releasing its reservation.");
                     var discovered = found[0];
@@ -308,7 +316,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
         if (workspace.ProviderVolumeId is null)
         {
             await BlockStopAsync(op, evidence, "workspace_unenrolled_volume_unrecorded",
-                "Bootstrap did not enroll this VM and the workspace has no recorded retained volume. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+                "Startup did not enroll this VM and the workspace has no recorded retained volume. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
             return;
         }
         var server = await cloud.GetWorkspaceServerAsync(vm.ProviderServerId!, ct);
@@ -322,7 +330,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
         if (!owned)
         {
             await BlockStopAsync(op, evidence, "workspace_unenrolled_ownership_unconfirmed",
-                "Bootstrap did not enroll this VM and its provider resources do not match the recorded ownership. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+                "Startup did not enroll this VM and its provider resources do not match the recorded ownership. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
             return;
         }
         if (await lifecycle.HasUnresolvedTasksAsync(vm, ct))
