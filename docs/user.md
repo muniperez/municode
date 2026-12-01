@@ -222,6 +222,14 @@ start, it reports `workspace_allocation_unconfirmed`. For an ephemeral VM, it
 reports `workspace_unallocated_saved_source_unconfirmed`. In both cases it
 deletes nothing and keeps the reservation.
 
+A normal `municode workspaces delete` also works on a workspace like that. This
+applies only if every start stopped before it sent a create request for the
+workspace's storage volume, or for its VPS with local-disk storage, and the
+provider lists no matching resource. If a start may have sent that request
+without recording the resource, the delete still stops before changing
+anything. With external storage it reports `workspace_delete_volume_unrecorded`;
+with local-disk storage it reports `workspace_local_compute_required`.
+
 A local-disk workspace (the default) keeps its data on the VPS disk, so stop
 never deletes that VPS. If the workspace's first VPS never enrolled, the
 workspace never had a gateway route, session, task, folder job, resumed run, or

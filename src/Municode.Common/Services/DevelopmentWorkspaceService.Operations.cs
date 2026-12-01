@@ -191,6 +191,40 @@ public sealed partial class DevelopmentWorkspaceService
     public static readonly string[] PreAllocationStartSteps =
         ["pending", "git-recovery-pending", "bootstrap-secret", "volume", "volume-ready", "firewall"];
 
+    // Start steps that run before the volume step, so a start that stopped at one of them never requested a volume.
+    private static readonly string[] PreVolumeStartSteps = ["pending", "git-recovery-pending", "bootstrap-secret"];
+
+    // Durable proof that no start of this VM ever sent a create request for a provider volume (or a server). Every
+    // started generation must have a single start that failed or was superseded before that step sent its request;
+    // the step records volumeAttempted or allocationAttempted before sending, and a superseded start cannot save again.
+    public async Task<bool> NeverRequestedProviderResourceAsync(DevelopmentWorkspaceVm vm, bool volume, CancellationToken ct)
+    {
+        if (vm.Generation == 0) return true;
+        var operations = await db.DevelopmentWorkspaceOperations.AsNoTracking().Where(x => x.VmId == vm.Id)
+            .Select(x => new { x.Kind, x.Step, x.Status, x.Generation, x.ProviderEvidenceJson }).ToListAsync(ct);
+        if (operations.Any(x => x.Kind == "resume-local")) return false;
+        var starts = operations.Where(x => x.Kind == "start").ToList();
+        if (starts.Count != vm.Generation || starts.Select(x => x.Generation).Distinct().Count() != starts.Count
+            || starts.Any(x => x.Generation < 1 || x.Generation > vm.Generation))
+            return false;
+        foreach (var start in starts)
+        {
+            if (start.Status is not ("failed" or "superseded")) return false;
+            JsonObject? evidence;
+            try { evidence = JsonNode.Parse(start.ProviderEvidenceJson ?? "{}") as JsonObject; }
+            catch (JsonException) { return false; }
+            if (evidence is null || Flag(evidence, "reconcileRequested")) return false;
+            var safe = volume
+                ? PreVolumeStartSteps.Contains(start.Step) || start.Step == "volume" && !Flag(evidence, "volumeAttempted")
+                : PreAllocationStartSteps.Contains(start.Step) || start.Step == "allocate" && !Flag(evidence, "allocationAttempted");
+            if (!safe) return false;
+        }
+        return true;
+
+        static bool Flag(JsonObject evidence, string name) =>
+            evidence[name] is not JsonValue value || !value.TryGetValue<bool>(out var flag) ? evidence[name] is not null : flag;
+    }
+
     // A local-only primary keeps all workspace data on its VPS disk. The disk can hold no user data only when
     // the VM's single (first) start failed before enrollment and nothing ever admitted, ran or wrote work on it.
     public async Task<bool> IsNeverEnrolledLocalPrimaryAsync(DevelopmentWorkspaceVm vm, CancellationToken ct)

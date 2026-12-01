@@ -26,7 +26,9 @@ public sealed partial class DevelopmentWorkspaceProcessor
         var labels = VolumeLabels(workspace);
         if (op.ProviderResourceId is not { } id)
         {
-            if (vm.Generation != 0 || (await cloud.FindWorkspaceVolumesAsync(labels, ct)).Count != 0)
+            // Every start stopped before its volume step could request storage; inventory must confirm none exists.
+            if (!await lifecycle.NeverRequestedProviderResourceAsync(vm, volume: true, ct)
+                || (await cloud.FindWorkspaceVolumesAsync(labels, ct)).Count != 0)
                 throw DeleteBlocked("workspace_delete_volume_unrecorded", "The workspace may have storage but has no recorded volume ID. Contact an operator to reconcile the retained volume.");
         }
         else
@@ -82,6 +84,25 @@ public sealed partial class DevelopmentWorkspaceProcessor
         {
             if (vm.ComputeReserved || vm.ProviderServerId is not null || vm.ProviderIpId is not null || vm.ProviderFirewallId is not null)
                 throw DeleteBlocked("workspace_delete_identity_mismatch", "A never-started local workspace unexpectedly owns compute.");
+        }
+        else if (vm.ProviderServerId is null && !vm.ComputeReserved && vm.ProviderIpId is null && vm.ProviderFirewallId is null
+            && evidence.ComputeFence is null && await lifecycle.NeverRequestedProviderResourceAsync(vm, volume: false, ct))
+        {
+            // Every start stopped before requesting a VPS. Each generation's exact-label inventory must be empty.
+            var starts = await db.DevelopmentWorkspaceOperations.AsNoTracking().Where(x => x.VmId == vm.Id && x.Kind == "start")
+                .Select(x => new { x.Id, x.Generation }).ToListAsync(ct);
+            foreach (var start in starts)
+            {
+                var labels = new Dictionary<string, string>(VolumeLabels(workspace))
+                {
+                    ["kind"] = vm.Kind, ["vm"] = vm.Id, ["generation"] = WorkspaceBootstrap.Generation(start.Generation),
+                    ["operation"] = start.Id
+                };
+                if ((await cloud.FindWorkspaceServersAsync(labels, ct)).Count != 0 ||
+                    (await cloud.FindWorkspaceFirewallsAsync(labels, ct)).Count != 0)
+                    throw DeleteBlocked("workspace_delete_compute_present",
+                        "Provider inventory contains compute for a local workspace that never recorded a VPS. Nothing was deleted; contact an operator to reconcile it.");
+            }
         }
         else
         {

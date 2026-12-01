@@ -1703,6 +1703,67 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NormalDeleteCompletesAfterAStopReleasedTheFirstStartBeforeAllocation(bool externalStorage)
+    {
+        var workspace = await lifecycle.CreateAsync(new("org", "Worker fixture", "image", "standard", "plan", 20, "create", ExternalStorage: externalStorage), "actor", default);
+        workspace = await lifecycle.StartAsync(workspace.Id, "org", default);
+        var vm = workspace.Vms.Single(x => x.Kind == "primary");
+        cloud.Volume = null; cloud.AllowProvisioning = true; cloud.RejectVolumeApis = !externalStorage;
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        Assert.Equal("completed", (await StopUntilSettled(vm.Id)).Status);
+        Assert.Equal(1, (await CurrentVm(vm.Id)).Generation);
+
+        await lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default);
+        var deleteId = (await CurrentVm(vm.Id)).OperationId!;
+        for (var hop = 0; hop < 5 && (await CurrentOperation(deleteId)).Status is "pending" or "running"; hop++)
+            await Hop();
+
+        Assert.Equal(("deleted", "deleted"), ((await CurrentWorkspace(workspace.Id)).VolumeStatus, (await CurrentVm(vm.Id)).Phase));
+        Assert.Equal(0, cloud.Creates);
+        Assert.Equal(0, cloud.VolumeCreates);
+        Assert.Empty(cloud.DeletedServers);
+        Assert.Empty(cloud.DeletedVolumes);
+    }
+
+    [Theory]
+    [InlineData(true, "volume", "{\"volumeAttempted\":true}")]
+    [InlineData(false, "allocate", "{\"allocationAttempted\":true}")]
+    public async Task NormalDeleteStaysBlockedWhenAnInterruptedStartMayHaveRequestedStorage(bool externalStorage, string step, string startEvidence)
+    {
+        var workspace = await lifecycle.CreateAsync(new("org", "Worker fixture", "image", "standard", "plan", 20, "create", ExternalStorage: externalStorage), "actor", default);
+        workspace = await lifecycle.StartAsync(workspace.Id, "org", default);
+        var vm = workspace.Vms.Single(x => x.Kind == "primary");
+        cloud.Volume = null; cloud.AllowProvisioning = true; cloud.RejectVolumeApis = !externalStorage;
+        var start = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == vm.OperationId);
+        start.Step = step; start.ProviderEvidenceJson = startEvidence;
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        var stopId = (await CurrentVm(vm.Id)).OperationId!;
+        for (var hop = 0; hop < 6 && (await CurrentOperation(stopId)).Status is "pending" or "running"; hop++)
+        {
+            await Hop();
+            clock.Advance(TimeSpan.FromSeconds(workerOptions.DeleteAbsenceIntervalSeconds));
+        }
+        Assert.Equal("completed", (await CurrentOperation(stopId)).Status);
+
+        if (!externalStorage)
+        {
+            var refused = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() => lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default));
+            Assert.Equal("workspace_local_compute_required", refused.Code);
+            return;
+        }
+        await lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default);
+        var deleteId = (await CurrentVm(vm.Id)).OperationId!;
+        await Hop();
+
+        var deletion = await CurrentOperation(deleteId);
+        Assert.Equal(("failed", "workspace_delete_volume_unrecorded"), (deletion.Status, deletion.ErrorCode));
+        Assert.NotEqual("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
+    }
+
+    [Theory]
     [InlineData("bootstrap-secret", false, false)]
     [InlineData("volume", false, false)]
     [InlineData("volume-ready", false, false)]
