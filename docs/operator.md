@@ -337,12 +337,12 @@ provider credentials or bootstrap data into support reports.
 
 Register any deploy-capable control plane reachable over SSH as root or as a
 user with passwordless `sudo -n`. Use a host, `user@host`, `host:port`, or an
-SSH config alias. Verify the SHA256 fingerprint independently before confirming
-it; non-interactive use requires the flag.
+SSH config alias. Registration automatically pins the first observed host key
+and later connections reject a changed key. This is trust on first use, so use
+a trusted network when registering a new host.
 
 ```sh
-municode instance add production --ssh ops@control.example.com \
-  --confirm-host-fingerprint "$verified_fingerprint"
+municode instance add production --ssh ops@control.example.com
 municode instance list
 municode instance show production
 municode instance remove production
@@ -383,18 +383,16 @@ external storage or replace local data.
 ### Quick path: register and deploy
 
 ```sh
-municode instance add production --ssh ops@control.example.com \
-  --confirm-host-fingerprint SHA256:...
+municode instance add production --ssh ops@control.example.com
 municode deploy plan --instance production --release latest
 municode deploy apply <operation> --approve <digest>
 ```
 
 This registers any deploy-capable host you can reach over SSH, including one
-installed with `install.sh` rather than `seed`. Verify the host fingerprint
-independently before confirming it. For a non-root SSH user, the host must allow
-passwordless `sudo -n`. Review the plan and use its exact operation and approval
-digest. `latest` selects the newest eligible published signed release; drafts
-and prereleases are excluded unless `--prerelease` is used.
+installed with `install.sh` rather than `seed`. For a non-root SSH user, the
+host must allow passwordless `sudo -n`. Review the plan and use its exact
+operation and approval digest. `latest` selects the newest eligible published
+signed release; drafts and prereleases are excluded unless `--prerelease` is used.
 
 ### Plan, apply and inspect
 

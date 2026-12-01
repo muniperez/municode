@@ -125,9 +125,9 @@ without the owner's explicit approval.
 
 - [ ] Prepare a disposable host using a release with deploy support and
       `install.sh`. Create a non-root SSH account with passwordless `sudo -n`.
-- [ ] Independently verify its SSH host fingerprint and register it with
-      `municode instance add <name> --ssh <alias> --confirm-host-fingerprint
-      SHA256:...`.
+- [ ] Register it with `municode instance add <name> --ssh <alias>` without a
+      fingerprint handoff. Confirm the observed host key is pinned, and a
+      later changed key is rejected.
 - [ ] Repeat plan and apply from the older signed release to latest. Confirm
       pinned SSH works as the non-root user, the deploy succeeds, and
       `/health/version` reports the target.

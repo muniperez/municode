@@ -48,14 +48,14 @@ For the common upgrade, register any existing control plane you can reach over
 SSH (including hosts not created with seed), then plan and approve the release:
 
 ```sh
-municode instance add production --ssh ops@control.example.com \
-  --confirm-host-fingerprint SHA256:...
+municode instance add production --ssh ops@control.example.com
 municode deploy plan --instance production --release latest
 municode deploy apply <operation> --approve <digest>
 ```
 
-Verify the SSH fingerprint independently; non-root users need passwordless
-`sudo -n`. Use `municode deploy status <operation>` to inspect progress and
+Registration pins the first SSH host key it sees, so use a trusted network.
+Non-root users need passwordless `sudo -n`. Use
+`municode deploy status <operation>` to inspect progress and
 `municode deploy resume <operation>` after interruption. See the
 [operator guide](docs/operator.md#operate-and-upgrade) and
 [deploy command reference](docs/user.md#cli) for local builds, backups and
