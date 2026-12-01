@@ -20,6 +20,8 @@ internal static class WorkspaceBootstrap
         exec {CodexBinary} "$@"
         """;
 
+    internal const string ClearExpiredRootPassword = "passwd -l root && chage -d \"$(date +%F)\" root";
+
     public static WorkspaceBootstrapSecret Generate()
     {
         using var rsa = RSA.Create(3072);
@@ -69,6 +71,9 @@ internal static class WorkspaceBootstrap
             },
             runcmd = new[]
             {
+                // Provider vendor-data (DigitalOcean) can expire root's password, which makes PAM reject
+                // non-interactive key sessions. runcmd runs after vendor scripts and chpasswd; root stays key-only.
+                new[] { "/bin/sh", "-c", ClearExpiredRootPassword },
                 // Only replace the launcher installed by the managed workspace image.
                 new[] { "/bin/sh", "-c", $"if [ -x {CodexBinary} ] && [ \"$(readlink /usr/local/bin/codex)\" = {CodexBinary} ]; then ln -sfnT {CodexWrapperPath} /usr/local/bin/codex; fi" },
                 new[] { "systemctl", "restart", "ssh" }

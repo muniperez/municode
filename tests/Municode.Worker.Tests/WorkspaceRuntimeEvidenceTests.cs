@@ -201,6 +201,19 @@ public sealed class WorkspaceRuntimeEvidenceTests
         Assert.Contains("KbdInteractiveAuthentication no\n", sshPolicy);
         Assert.Contains("PermitRootLogin prohibit-password\n", sshPolicy);
         Assert.DoesNotContain("UsePAM no", sshPolicy);
+        var first = payload.GetProperty("runcmd")[0];
+        Assert.Equal(["/bin/sh", "-c", "passwd -l root && chage -d \"$(date +%F)\" root"],
+            first.EnumerateArray().Select(x => x.GetString()).ToArray());
+        Assert.False(payload.TryGetProperty("bootcmd", out _));
+    }
+
+    [Theory]
+    [InlineData("You are required to change your password immediately (administrator enforced).\nWARNING: Your password has expired.\nPassword change required but no TTY available.\n", true)]
+    [InlineData("Permission denied\n", false)]
+    [InlineData(null, false)]
+    public void ProvisionProbeTreatsPendingRootPasswordChangeAsTransient(string? error, bool pending)
+    {
+        Assert.Equal(pending, WorkspaceRuntimeTransport.IsPasswordChangePending(error));
     }
 
     [Theory]
@@ -238,7 +251,7 @@ public sealed class WorkspaceRuntimeEvidenceTests
         Assert.Equal("root:root", launcher.GetProperty("owner").GetString());
         Assert.Equal("0755", launcher.GetProperty("permissions").GetString());
         Assert.Contains("set -- login --device-auth", launcher.GetProperty("content").GetString());
-        Assert.Contains("readlink /usr/local/bin/codex", payload.GetProperty("runcmd")[0][2].GetString());
+        Assert.Contains("readlink /usr/local/bin/codex", payload.GetProperty("runcmd")[1][2].GetString());
     }
 
     [Theory]
