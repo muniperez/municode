@@ -1646,11 +1646,11 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
 
     [Theory]
     [InlineData("allocate", 1, null)]
-    [InlineData("allocate", 0, "workspace_unenrolled_allocation_unconfirmed")]
     [InlineData("allocate", 2, "workspace_unenrolled_allocation_unconfirmed")]
     public async Task UnenrolledAllocationStopRecordsTheDiscoveredServerBeforeFencing(string step, int servers, string? blocker)
     {
         var (workspace, vm, start) = await Seed(step);
+        start.ProviderEvidenceJson = JsonSerializer.Serialize(new { allocationAttempted = true }, Json);
         workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
         cloud.Volume = cloud.Volume! with { ServerId = null };
         for (var index = 0; index < servers; index++)
@@ -1678,6 +1678,122 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Contains(UnenrolledFence, stop.ProviderEvidenceJson);
         Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
         Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
+    [Fact]
+    public async Task StopBeforeTheWorkerRunsTheFirstStartReleasesTheReservation()
+    {
+        var workspace = await lifecycle.CreateAsync(new("org", "Worker fixture", "image", "standard", "plan", 20, "create", ExternalStorage: true), "actor", default);
+        workspace = await lifecycle.StartAsync(workspace.Id, "org", default);
+        var vm = workspace.Vms.Single(x => x.Kind == "primary");
+        var startId = vm.OperationId!;
+        Assert.Equal(("pending", 0), ((await CurrentOperation(startId)).Step, (await CurrentOperation(startId)).Attempts));
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        Assert.Equal(("superseded", "pending"), ((await CurrentOperation(startId)).Status, (await CurrentOperation(startId)).Step));
+
+        var stop = await StopUntilSettled(vm.Id);
+
+        Assert.Equal(("completed", "stopped", null), (stop.Status, stop.Step, stop.ErrorCode));
+        var stopped = await CurrentVm(vm.Id);
+        Assert.Equal(("stopped", false, null), (stopped.Phase, stopped.ComputeReserved, stopped.ErrorCode));
+        Assert.Equal(0, cloud.Creates);
+        Assert.Empty(cloud.DeletedServers);
+        Assert.Empty(cloud.DeletedFirewalls);
+        Assert.Empty(runtime.Actions);
+    }
+
+    [Theory]
+    [InlineData("bootstrap-secret", false, false)]
+    [InlineData("volume", false, false)]
+    [InlineData("volume-ready", false, false)]
+    [InlineData("firewall", false, false)]
+    [InlineData("firewall", true, false)]
+    [InlineData("allocate", false, false)]
+    [InlineData("allocate", false, true)]
+    public async Task StopReleasesAStartInterruptedBeforeItRequestedAServer(string step, bool firewallCreated, bool allocationAttempted)
+    {
+        var (workspace, vm, start) = await Seed(step);
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        cloud.AllowProvisioning = true;
+        if (step != "allocate") vm.ProviderFirewallId = null;
+        if (firewallCreated)
+            cloud.Firewalls["firewall-owned"] = new("firewall-owned", "synthetic", 0, cloud.NextLabels);
+        start.ProviderEvidenceJson = JsonSerializer.Serialize(new { firewallAttempted = firewallCreated, allocationAttempted }, Json);
+        start.Status = "failed"; vm.Phase = "blocked"; vm.ErrorCode = "workspace_reconciliation_required";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        var stopId = (await CurrentVm(vm.Id)).OperationId!;
+
+        // A create request that may have been sent must stay absent across spaced inventories before release.
+        var settles = firewallCreated || allocationAttempted;
+        for (var hop = 0; hop < 6 && (await CurrentOperation(stopId)).Status is "pending" or "running"; hop++)
+        {
+            await Hop();
+            var current = await CurrentOperation(stopId);
+            if (settles && hop < 2) Assert.Equal(("pending", "workspace_allocation_settling"), (current.Status, current.ErrorCode));
+            clock.Advance(TimeSpan.FromSeconds(workerOptions.DeleteAbsenceIntervalSeconds));
+        }
+
+        var stop = await CurrentOperation(stopId);
+        Assert.Equal(("completed", "stopped", null), (stop.Status, stop.Step, stop.ErrorCode));
+        var stopped = await CurrentVm(vm.Id);
+        Assert.Equal(("stopped", false, null, null), (stopped.Phase, stopped.ComputeReserved, stopped.ProviderFirewallId, stopped.ProviderServerId));
+        Assert.Empty(cloud.DeletedServers);
+        Assert.Empty(cloud.DeletedVolumes);
+        Assert.Equal(step == "allocate" || firewallCreated ? ["firewall-owned"] : [], cloud.DeletedFirewalls);
+        Assert.Empty(runtime.Actions);
+        Assert.Equal("volume-retained", (await CurrentWorkspace(workspace.Id)).ProviderVolumeId);
+    }
+
+    [Fact]
+    public async Task StopFencesAServerThatAppearsWhileAnAttemptedAllocationSettles()
+    {
+        var (workspace, vm, start) = await Seed("allocate");
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        start.ProviderEvidenceJson = JsonSerializer.Serialize(new { allocationAttempted = true }, Json);
+        start.Status = "failed"; vm.Phase = "blocked";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        var stopId = (await CurrentVm(vm.Id)).OperationId!;
+        await Hop();
+        Assert.Equal("workspace_allocation_settling", (await CurrentOperation(stopId)).ErrorCode);
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+
+        var stop = await StopUntilSettled(vm.Id);
+
+        Assert.Equal("completed", stop.Status);
+        Assert.Contains(UnenrolledFence, stop.ProviderEvidenceJson);
+        Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
+    [Theory]
+    [InlineData("pending", false)]
+    [InlineData("firewall", true)]
+    public async Task StopBlocksInsteadOfLoopingWhenAnInterruptedStartCannotBeReleased(string step, bool ephemeral)
+    {
+        var (workspace, vm, start) = await Seed(step, ephemeral);
+        if (!ephemeral)
+        {
+            workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+            cloud.Volume = cloud.Volume! with { ServerId = null };
+            // No create request could have been sent, so a matching server is unexplained.
+            cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        }
+        vm.ProviderFirewallId = null;
+        start.Status = "failed"; vm.Phase = "blocked";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+
+        var stop = await StopUntilSettled(vm.Id);
+
+        Assert.Equal(("blocked", ephemeral ? "workspace_unallocated_saved_source_unconfirmed" : "workspace_allocation_unconfirmed"),
+            (stop.Status, stop.ErrorCode));
+        Assert.Equal(1, stop.Attempts);
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Empty(cloud.DeletedServers);
     }
 
     [Theory]

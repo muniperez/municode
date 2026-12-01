@@ -186,6 +186,11 @@ public sealed partial class DevelopmentWorkspaceService
     public static readonly string[] PreEnrollmentStartSteps =
         ["allocate", "server-ready", "provision", "ssh-ready", "attach", "mount", "bootstrap"];
 
+    // Start steps that run before the allocate step, so a start that stopped at one of them never requested a server.
+    // A superseded start cannot advance: every claimed save is fenced by the VM's current operation.
+    public static readonly string[] PreAllocationStartSteps =
+        ["pending", "git-recovery-pending", "bootstrap-secret", "volume", "volume-ready", "firewall"];
+
     // A local-only primary keeps all workspace data on its VPS disk. The disk can hold no user data only when
     // the VM's single (first) start failed before enrollment and nothing ever admitted, ran or wrote work on it.
     public async Task<bool> IsNeverEnrolledLocalPrimaryAsync(DevelopmentWorkspaceVm vm, CancellationToken ct)

@@ -208,8 +208,19 @@ exact ownership proof, the stop reports `workspace_unenrolled_ownership_unconfir
 and deletes nothing. If no volume is recorded, it reports
 `workspace_unenrolled_volume_unrecorded`. A start records the volume before it
 creates the VPS, so this indicates a reconciliation gap. If the start failed
-during allocation and exactly one owned VPS cannot be found, the stop reports
+during allocation and more than one owned VPS is found, the stop reports
 `workspace_unenrolled_allocation_unconfirmed` and deletes nothing.
+
+If you stop a workspace before its start sent the request to create the VPS, for
+example right after creating it, the stop deletes any firewall that start
+created, releases the VM reservation, and finishes as `stopped`. When the create
+request may already have been sent, the stop first confirms over a short settle
+period that no owned VPS appeared. While it waits, it reports
+`workspace_allocation_settling`. If a VPS does appear, the stop deletes it as
+described above. If the stop can't match provider state to the interrupted
+start, it reports `workspace_allocation_unconfirmed`. For an ephemeral VM, it
+reports `workspace_unallocated_saved_source_unconfirmed`. In both cases it
+deletes nothing and keeps the reservation.
 
 A local-disk workspace (the default) keeps its data on the VPS disk, so stop
 never deletes that VPS. If the workspace's first VPS never enrolled, the

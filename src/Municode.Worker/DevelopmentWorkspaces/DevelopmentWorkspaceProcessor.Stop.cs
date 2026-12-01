@@ -38,11 +38,13 @@ public sealed partial class DevelopmentWorkspaceProcessor
             case "pending":
             case "wait-for-tasks":
             case "wait-for-save":
-                var unenrolled = vm.EnrolledAt is null && vm.AllocationOperationId is not null &&
-                    await db.DevelopmentWorkspaceOperations.AsNoTracking().AnyAsync(x =>
+                var interrupted = vm.EnrolledAt is null && vm.AllocationOperationId is not null
+                    ? await db.DevelopmentWorkspaceOperations.AsNoTracking().SingleOrDefaultAsync(x =>
                         x.Id == vm.AllocationOperationId && x.VmId == vm.Id && x.Generation == vm.Generation &&
-                        x.Kind == "start" && DevelopmentWorkspaceService.PreEnrollmentStartSteps.Contains(x.Step) &&
-                        (x.Status == "superseded" || x.Status == "failed"), ct);
+                        x.Kind == "start" && (x.Status == "superseded" || x.Status == "failed"), ct)
+                    : null;
+                var unenrolled = interrupted is not null &&
+                    DevelopmentWorkspaceService.PreEnrollmentStartSteps.Contains(interrupted.Step);
                 // An allocation that failed before recording its server first records the discovered server below.
                 if (unenrolled && vm.ProviderServerId is not null &&
                     (LocalOnly(workspace, vm) || vm.Kind != DevelopmentWorkspaceVmKinds.Primary))
@@ -64,14 +66,35 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 if (vm.ProviderServerId is null)
                 {
                     var found = await cloud.FindWorkspaceServersAsync(ComputeLabels(workspace, vm), ct);
-                    if (found.Count != 1 && unenrolled)
+                    var startEvidence = interrupted is null ? null
+                        : JsonSerializer.Deserialize<Evidence>(interrupted.ProviderEvidenceJson ?? "{}", Json)!;
+                    var serverRequested = startEvidence is not null && MayHaveRequestedServer(interrupted!, startEvidence);
+                    if (found.Count > 0) evidence.DeleteAbsence = null;
+                    if (found.Count == 0 && startEvidence is not null && vm.Kind == DevelopmentWorkspaceVmKinds.Primary &&
+                        (!serverRequested || interrupted!.Step == "allocate"))
                     {
-                        await BlockStopAsync(op, evidence, "workspace_unenrolled_allocation_unconfirmed",
-                            "The first start of this VM failed before enrollment and its provider server could not be identified. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+                        // A create request that may still be in flight must stay absent for the bounded settle.
+                        var settle = serverRequested || startEvidence.FirewallAttempted && vm.ProviderFirewallId is null;
+                        if (!settle || await AllocationAbsenceSettledAsync(op, evidence, interrupted!.Id, ct))
+                            await ReleaseUnallocatedComputeAsync(cloud, workspace, vm, op, evidence, startEvidence, ct);
                         break;
                     }
-                    if (found.Count != 1)
-                        throw new InvalidOperationException("An interrupted allocation needs explicit ownership reconciliation before releasing its reservation.");
+                    if (found.Count == 0 && startEvidence is not null && !serverRequested)
+                    {
+                        await BlockStopAsync(op, evidence, "workspace_unallocated_saved_source_unconfirmed",
+                            "Startup stopped before this VM was created, so this generation has no Git-save receipt. Nothing was deleted; the reservation remains for operator reconciliation.", ct);
+                        break;
+                    }
+                    if (found.Count != 1 || interrupted is not null && !(unenrolled && serverRequested))
+                    {
+                        if (unenrolled)
+                            await BlockStopAsync(op, evidence, "workspace_unenrolled_allocation_unconfirmed",
+                                "The first start of this VM failed before enrollment and its provider server could not be identified. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+                        else
+                            await BlockStopAsync(op, evidence, "workspace_allocation_unconfirmed",
+                                "This VM's provider server could not be matched to its recorded allocation. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+                        break;
+                    }
                     var discovered = found[0];
                     await SaveAsync(op, evidence, op.Step, (_, fresh, _) =>
                     { fresh.ProviderServerId = discovered.Id; fresh.ProviderIpId = discovered.PrimaryIpId; fresh.IpAddress = discovered.Ipv4; }, ct);
@@ -354,6 +377,80 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 route.RevokedAt ??= Now;
             foreach (var session in db.DevelopmentWorkspaceGatewaySessions.Where(x => x.VmId == fresh.Id && x.Generation == fresh.Generation))
                 session.RevokedAt ??= Now;
+        }, ct);
+    }
+
+    // The allocate step durably records AllocationAttempted before it sends the create-server request, and a superseded
+    // or failed start can no longer save, so only a later step or that receipt means a server may have been requested.
+    private static bool MayHaveRequestedServer(DevelopmentWorkspaceOperation start, Evidence startEvidence) =>
+        !DevelopmentWorkspaceService.PreAllocationStartSteps.Contains(start.Step) &&
+        (start.Step != "allocate" || startEvidence.AllocationAttempted);
+
+    private const string AllocationAbsence = "allocation-absence";
+
+    // Requires the configured number of spaced exact-label inventories without a server before an interrupted
+    // allocation that may have sent its create request is treated as never allocated.
+    private async Task<bool> AllocationAbsenceSettledAsync(DevelopmentWorkspaceOperation op, Evidence evidence,
+        string allocationId, CancellationToken ct)
+    {
+        var settings = options.Value;
+        var observed = evidence.DeleteAbsence;
+        if (observed is null || observed.Resource != AllocationAbsence || observed.Id != allocationId)
+            observed = evidence.DeleteAbsence = new() { Resource = AllocationAbsence, Id = allocationId };
+        if (observed.Count == 0 || Now - observed.LastObservedAt >= TimeSpan.FromSeconds(settings.DeleteAbsenceIntervalSeconds))
+        {
+            observed.Count++;
+            observed.LastObservedAt = Now;
+        }
+        if (observed.Count >= settings.DeleteAbsenceObservations)
+        {
+            evidence.DeleteAbsence = null;
+            return true;
+        }
+        await SaveAsync(op, evidence, op.Step, null, ct, blocker: new DrainBlocker("workspace_allocation_settling",
+            "Confirming that the interrupted start created no provider server. Nothing was deleted."));
+        return false;
+    }
+
+    // The interrupted start never created a server. Only a firewall it created needs guarded cleanup; a retained
+    // volume belongs to the workspace and stays on the normal retained-volume path.
+    private async Task ReleaseUnallocatedComputeAsync(IDevelopmentWorkspaceProvider cloud, DevelopmentWorkspace workspace,
+        DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op, Evidence evidence, Evidence startEvidence, CancellationToken ct)
+    {
+        var labels = ComputeLabels(workspace, vm);
+        var firewallId = vm.ProviderFirewallId;
+        if (firewallId is null && startEvidence.FirewallAttempted)
+        {
+            var firewalls = await cloud.FindWorkspaceFirewallsAsync(labels, ct);
+            if (firewalls.Count > 1)
+            {
+                await BlockStopAsync(op, evidence, "workspace_unallocated_firewall_unconfirmed",
+                    "The interrupted start left more than one candidate provider firewall. Nothing was deleted; the reservation remains for operator reconciliation.", ct);
+                return;
+            }
+            firewallId = firewalls.SingleOrDefault()?.Id;
+        }
+        if (vm.ProviderIpId is not null || vm.GatewayReady || await lifecycle.HasUnresolvedTasksAsync(vm, ct))
+        {
+            await BlockStopAsync(op, evidence, "workspace_allocation_unconfirmed",
+                "This VM's provider server could not be matched to its recorded allocation. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+            return;
+        }
+        if (firewallId is not null && !await DeleteWorkspaceFirewallAsync(cloud, op, evidence, firewallId, labels, op.Step, ct))
+            return;
+        logger?.LogInformation("Workspace operation {OperationId} releases VM {VmId}: its interrupted start {StartId} created no server",
+            op.Id, vm.Id, vm.AllocationOperationId);
+        await SaveAsync(op, evidence, "stopped", (fresh, machine, _) =>
+        {
+            machine.Phase = "stopped"; machine.ComputeReserved = false; machine.GatewayReady = false;
+            machine.ProviderServerId = null; machine.ProviderIpId = null; machine.ProviderFirewallId = null;
+            machine.ProviderActionId = null; machine.IpAddress = null;
+            machine.RuntimeCredentialRef = null; machine.RuntimeTokenExpiresAt = null;
+            foreach (var route in db.DevelopmentWorkspaceGatewayRoutes.Where(x => x.VmId == machine.Id && x.Generation == machine.Generation))
+                route.RevokedAt ??= Now;
+            foreach (var session in db.DevelopmentWorkspaceGatewaySessions.Where(x => x.VmId == machine.Id && x.Generation == machine.Generation))
+                session.RevokedAt ??= Now;
+            fresh.Status = "completed"; fresh.LeaseToken = null; fresh.LeaseOwner = null; fresh.LeaseExpiresAt = null;
         }, ct);
     }
 
