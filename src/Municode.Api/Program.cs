@@ -30,8 +30,9 @@ if (maintenance)
 if (migrate || app.Configuration.GetValue<bool>("Database:RunMigrationsOnStartup"))
 {
     await using var scope = app.Services.CreateAsyncScope();
-    await DatabaseMigrationCommand.RunAsync(scope.ServiceProvider.GetRequiredService<WorkspaceDbContext>());
-    if (migrate) return 0;
+    var exitCode = await DatabaseMigrationCommand.ExecuteAsync(
+        scope.ServiceProvider.GetRequiredService<WorkspaceDbContext>(), Console.Error);
+    if (migrate || exitCode != 0) return exitCode;
 }
 
 if (app.Configuration["Http:PathBase"] is { Length: > 0 } pathBase)
