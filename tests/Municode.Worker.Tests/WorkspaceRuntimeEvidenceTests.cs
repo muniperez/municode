@@ -26,6 +26,38 @@ public sealed class WorkspaceRuntimeEvidenceTests
     }
 
     [Theory]
+    [InlineData("Checkout mount is missing", "checkout_mount_missing")]
+    [InlineData("Checkout mount options are unsafe", "checkout_mount_unsafe")]
+    [InlineData("Tool unavailable or failed: findmnt", "findmnt_failed")]
+    public void BootstrapSupervisorReasonUsesExistingRuntimeTaxonomy(string reason, string code)
+    {
+        using var runtime = JsonDocument.Parse(JsonSerializer.Serialize(new { reason }));
+        Assert.Equal(code, WorkspaceRuntimeRejection.ReadReasonCode(runtime.RootElement));
+        using var bootstrap = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            diagnostic = new { stage = "supervisor-action", supervisor = new { reasonCode = code } }
+        }));
+        var result = WorkspaceBootstrapRejection.Capture(bootstrap.RootElement, DateTimeOffset.UtcNow);
+        Assert.Equal(code, result.Supervisor?.ReasonCode);
+        Assert.Contains(code, result.Summary);
+    }
+
+    [Theory]
+    [InlineData("""{"reasonCode":"secret-token"}""")]
+    [InlineData("""{"reasonCode":"checkout_mount_missing:secret-token"}""")]
+    [InlineData("""{"reasonCode":"checkout_mount_missing","reasonCode":"secret-token"}""")]
+    [InlineData("""{"reasonCode":{"secret":"secret-token"}}""")]
+    [InlineData("{}")]
+    public void BootstrapSupervisorReasonRejectsUnknownOrAmbiguousCodes(string supervisor)
+    {
+        using var document = JsonDocument.Parse("{\"diagnostic\":{\"supervisor\":" + supervisor + "}}");
+        var result = WorkspaceBootstrapRejection.Capture(document.RootElement, DateTimeOffset.UtcNow);
+        Assert.Equal("unrecognized_runtime_rejection", result.Supervisor?.ReasonCode);
+        Assert.DoesNotContain("secret", JsonSerializer.Serialize(result));
+        Assert.DoesNotContain("secret", result.Summary);
+    }
+
+    [Theory]
     [InlineData("""{"reason":"secret","diagnostic":{"stage":"secret","failureType":"enrollment_ambiguous","tool":"secret","toolAction":"secret","exitCode":999,"errno":-1,"supervisor":{"stage":"secret","failureType":"secret","tool":"secret","exitCode":true}}}""")]
     [InlineData("""{"diagnostic":{"stage":"enrollment","stage":"secret","failureType":"secret","supervisor":"secret"}}""")]
     [InlineData("null")]

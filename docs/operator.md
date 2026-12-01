@@ -335,8 +335,9 @@ provider credentials or bootstrap data into support reports.
 
 Workspace bootstrap refusals record an allowlisted stage and failure category in
 operation evidence and logs, including bounded supervisor diagnostics when
-available. Unknown guest details are withheld. An ambiguous enrollment still
-requires control-plane reconciliation; do not replay it.
+available. Recognized supervisor refusals include fixed reason codes, such as
+`checkout_mount_missing`; unknown guest details are withheld. An ambiguous
+enrollment still requires control-plane reconciliation; do not replay it.
 
 ## Register a control plane
 

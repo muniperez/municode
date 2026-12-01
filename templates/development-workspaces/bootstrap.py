@@ -25,6 +25,26 @@ FAILURE_TYPES = frozenset({"blocked", "tool_exit", "tool_timeout", "permission_d
 TOOLS = frozenset({"systemctl", "mount", "findmnt", "umount", "git", "runuser", "age"})
 TOOL_ACTIONS = frozenset({"show", "stop", "start", "freeze", "thaw"})
 
+# Codes match the worker's existing runtime rejection taxonomy. Never forward the reason.
+SUPERVISOR_REASONS = {
+    "Checkout mount is missing": "checkout_mount_missing",
+    "Checkout mount options are unsafe": "checkout_mount_unsafe",
+    "Workspace did not become read-only": "filesystem_readonly_failed",
+    "No registered checkouts": "git_no_registered_checkouts",
+    "Checkout outside workspace": "git_checkout_outside_workspace",
+    "Symlink checkout is unsupported": "git_checkout_symlink",
+    "Repository origin changed": "git_origin_changed",
+    "Work branch changed": "git_branch_changed",
+    "Stale VM/generation": "runtime_identity_stale",
+    "Tool unavailable or failed: systemctl": "systemctl_failed",
+    "Tool unavailable or failed: mount": "mount_failed",
+    "Tool unavailable or failed: findmnt": "findmnt_failed",
+    "Tool unavailable or failed: umount": "umount_failed",
+    "Tool unavailable or failed: git": "git_failed",
+    "Tool unavailable or failed: runuser": "runuser_failed",
+    "Invalid request or adapter failure": "runtime_adapter_failed",
+}
+
 
 def sanitize_detail(value, stages):
     value = value if isinstance(value, dict) else {}
@@ -48,6 +68,10 @@ class SupervisorRefusal(Blocked):
         super().__init__("Runtime supervisor refused bootstrap")
         detail = response.get("diagnostic") if isinstance(response, dict) else None
         self.diagnostic = sanitize_detail(detail, DIAGNOSTIC_STAGES)
+        reason = response.get("reason") if isinstance(response, dict) else None
+        self.diagnostic["reasonCode"] = (
+            SUPERVISOR_REASONS.get(reason, "unrecognized_runtime_rejection")
+            if isinstance(reason, str) and len(reason) <= 256 else "unrecognized_runtime_rejection")
 
 
 class BootstrapFailure(Blocked):

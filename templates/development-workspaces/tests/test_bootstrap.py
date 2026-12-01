@@ -109,11 +109,14 @@ class ControlSocketTests(unittest.TestCase):
                 ({"stage": "request", "failureType": "tool_exit", "tool": "systemctl",
                   "toolAction": "start", "exitCode": 1, "errno": 13},
                  {"stage": "request", "failureType": "tool_exit", "tool": "systemctl",
-                  "toolAction": "start", "exitCode": 1, "errno": 13}),
+                  "toolAction": "start", "exitCode": 1, "errno": 13,
+                  "reasonCode": "unrecognized_runtime_rejection"}),
                 ({"stage": "secret", "failureType": "/secret", "tool": "secret",
                   "toolAction": "secret", "exitCode": True, "errno": 4096},
-                 {"stage": "unknown", "failureType": "unknown"}),
-                ("secret", {"stage": "unknown", "failureType": "unknown"})):
+                 {"stage": "unknown", "failureType": "unknown",
+                  "reasonCode": "unrecognized_runtime_rejection"}),
+                ("secret", {"stage": "unknown", "failureType": "unknown",
+                            "reasonCode": "unrecognized_runtime_rejection"})):
             client = self.client()
             client.recv.return_value = (json.dumps({"ok": False, "reason": "secret",
                                                      "diagnostic": detail}) + "\n").encode()
@@ -123,6 +126,27 @@ class ControlSocketTests(unittest.TestCase):
             response = bootstrap.BootstrapFailure(failure.exception, "supervisor-action").response()
             self.assertEqual(expected, response["diagnostic"]["supervisor"])
             self.assertNotIn("secret", json.dumps(response))
+
+    def test_supervisor_reason_codes_are_exact_and_never_expose_untrusted_text(self):
+        for reason, expected in (
+                ("Checkout mount is missing", "checkout_mount_missing"),
+                ("Checkout mount options are unsafe", "checkout_mount_unsafe"),
+                ("Tool unavailable or failed: findmnt", "findmnt_failed"),
+                ("Checkout mount is missing: secret", "unrecognized_runtime_rejection"),
+                ("secret", "unrecognized_runtime_rejection"),
+                ("secret" * 100, "unrecognized_runtime_rejection"),
+                ({"secret": "secret"}, "unrecognized_runtime_rejection"),
+                (None, "unrecognized_runtime_rejection")):
+            with self.subTest(reason=reason):
+                client = self.client()
+                client.recv.return_value = (json.dumps({"ok": False, "reason": reason,
+                    "diagnostic": {"stage": "request", "failureType": "blocked"}}) + "\n").encode()
+                with patch.object(bootstrap.socket, "socket", return_value=client):
+                    with self.assertRaises(bootstrap.SupervisorRefusal) as failure:
+                        bootstrap.call({"action": "bootstrap"})
+                response = bootstrap.BootstrapFailure(failure.exception, "supervisor-action").response()
+                self.assertEqual(expected, response["diagnostic"]["supervisor"]["reasonCode"])
+                self.assertNotIn("secret", json.dumps(response))
 
     def test_duplicate_supervisor_response_fields_fail_closed(self):
         client = self.client()

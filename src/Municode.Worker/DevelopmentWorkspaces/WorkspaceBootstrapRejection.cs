@@ -3,14 +3,16 @@ using System.Text.Json;
 namespace Municode.Worker.DevelopmentWorkspaces;
 
 internal sealed record WorkspaceBootstrapDiagnostic(
-    string Stage, string FailureType, string? Tool, string? ToolAction, int? ExitCode, int? Errno);
+    string Stage, string FailureType, string? Tool, string? ToolAction, int? ExitCode, int? Errno,
+    string? ReasonCode);
 
 internal sealed record WorkspaceBootstrapRejection(
     WorkspaceBootstrapDiagnostic Diagnostic, WorkspaceBootstrapDiagnostic? Supervisor, DateTimeOffset CapturedAt)
 {
     public string Summary => $"Bootstrap refused: stage {Diagnostic.Stage}; failure {Diagnostic.FailureType}" +
         Format(Diagnostic) + (Supervisor is null ? "" :
-            $"; supervisor stage {Supervisor.Stage}; failure {Supervisor.FailureType}" + Format(Supervisor)) + ".";
+            $"; supervisor stage {Supervisor.Stage}; failure {Supervisor.FailureType}" +
+            $"; reason {Supervisor.ReasonCode ?? "unrecognized_runtime_rejection"}" + Format(Supervisor)) + ".";
 
     private static string Format(WorkspaceBootstrapDiagnostic detail) =>
         (detail.Tool is null ? "" : $"; tool {detail.Tool}") +
@@ -29,6 +31,11 @@ internal sealed record WorkspaceBootstrapRejection(
         "invalid_type", "invalid_value", "missing_attribute", "adapter_error"];
     private static readonly string[] Tools = ["systemctl", "mount", "findmnt", "umount", "git", "runuser", "age"];
     private static readonly string[] Actions = ["show", "stop", "start", "freeze", "thaw"];
+    private static readonly string[] SupervisorReasons = ["checkout_mount_missing", "checkout_mount_unsafe",
+        "filesystem_readonly_failed", "git_no_registered_checkouts", "git_checkout_outside_workspace",
+        "git_checkout_symlink", "git_origin_changed", "git_branch_changed", "runtime_identity_stale",
+        "systemctl_failed", "mount_failed", "findmnt_failed", "umount_failed", "git_failed",
+        "runuser_failed", "runtime_adapter_failed", "unrecognized_runtime_rejection"];
 
     internal static bool IsSuccess(JsonElement response) => Property(response, "ok").ValueKind == JsonValueKind.True;
 
@@ -48,7 +55,8 @@ internal sealed record WorkspaceBootstrapRejection(
             (bootstrap && stage == "enrollment" && Text(value, "failureType") == "enrollment_ambiguous"
                 ? "enrollment_ambiguous" : "unknown");
         return new(stage, failure, Allowed(value, "tool", Tools), Allowed(value, "toolAction", Actions),
-            Number(value, "exitCode", -255, 255), Number(value, "errno", 1, 4095));
+            Number(value, "exitCode", -255, 255), Number(value, "errno", 1, 4095),
+            bootstrap ? null : Allowed(value, "reasonCode", SupervisorReasons) ?? "unrecognized_runtime_rejection");
     }
 
     private static JsonElement Property(JsonElement value, string name)

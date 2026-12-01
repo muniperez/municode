@@ -158,7 +158,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         using var response = JsonDocument.Parse("""
             {"ok":false,"reason":"secret-token","diagnostic":{"stage":"supervisor-action","failureType":"blocked",
              "supervisor":{"stage":"request","failureType":"tool_exit","tool":"systemctl",
-             "toolAction":"start","exitCode":3,"private":"secret-token"}}}
+             "toolAction":"start","exitCode":3,"reasonCode":"checkout_mount_missing","private":"secret-token"}}}
             """);
         runtime.BootstrapResponse = response.RootElement.Clone();
 
@@ -171,8 +171,11 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Null(machine.EnrolledAt);
         Assert.Contains("supervisor-action", saved.ProviderEvidenceJson);
         Assert.Contains("tool_exit", saved.ProviderEvidenceJson);
+        Assert.Contains("checkout_mount_missing", saved.ProviderEvidenceJson);
         Assert.Contains("supervisor stage request", machine.ErrorMessage);
-        Assert.Contains(diagnostics.Entries, x => x.Message.Contains("supervisor-action") && x.Message.Contains("tool_exit"));
+        Assert.Contains("checkout_mount_missing", machine.ErrorMessage);
+        Assert.Contains(diagnostics.Entries, x => x.Message.Contains("supervisor-action") &&
+            x.Message.Contains("tool_exit") && x.Message.Contains("checkout_mount_missing"));
         Assert.DoesNotContain("secret-token", saved.ProviderEvidenceJson);
         Assert.DoesNotContain("secret-token", machine.ErrorMessage);
         Assert.DoesNotContain(diagnostics.Entries, x => x.Message.Contains("secret-token"));
