@@ -83,10 +83,13 @@ node scripts/workspace-image-release-acceptance.mjs \
   --profile TEST_PROFILE_ID --plan TEST_PLAN_ID
 ```
 
-The runner creates one disposable workspace, writes a known file as the coding user over the
-normal T3 gateway, closes the terminal and session, stops the VM, starts a new generation
-on the same volume, compares the file byte for byte through a fresh T3 session, then stops
-and permanently deletes the workspace. Its sanitized JSON report is in
+The runner creates one disposable external-storage (layout 2) workspace, writes a known file
+under `/workspace/repos/` as the coding user over the normal T3 gateway, closes the terminal
+and session, and stops the VM, which checkpoints the repository tree to the retained volume.
+It then starts a new generation, compares the restored file byte for byte through a fresh T3
+session, then stops and permanently deletes the workspace. Only `/workspace/repos` is expected
+to survive Stop and Start; home, T3 state and other local files follow the VPS disk lifecycle
+(see [Local primary storage](../local-primary-storage.md)). Its sanitized JSON report is in
 `.local/artifacts/workspace-image-release/`. The provider snapshot ID is operator-supplied;
 the API exposes the workspace's registered image key, not the underlying snapshot ID.
 The runner checks that key on both generations. On failure it records the failed step and

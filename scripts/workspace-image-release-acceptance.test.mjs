@@ -192,10 +192,12 @@ async function fixture(t, failure, timeouts = deadlines) {
           break;
         case "terminal.write": {
           const command = request.payload.data;
-          const path = `/workspace/home/.image-release-${report.workspaceName}`;
+          const path = `/workspace/repos/.image-release-${report.workspaceName}`;
           assert.ok(command.includes(path));
           assert.ok(command.includes('id -u)" = 2000'));
-          assert.ok(command.includes("mountpoint -q /workspace"));
+          assert.ok(command.includes("mountpoint -q /workspace &&"));
+          assert.ok(command.includes("mountpoint -q /workspace/repos &&"));
+          assert.ok(!command.includes("/workspace/home"));
           const [, markerA, markerB] = command.match(/then printf '\\n%s%s\\n' '([^']+)' '([^']+)'/);
           const content = command.match(/printf '%s\\n' '([^']+)'/)[1] + "\n";
           exit(null);

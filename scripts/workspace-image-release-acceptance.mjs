@@ -182,7 +182,8 @@ async function t3File(api, workspace, apiOrigin, gatewayDomain, contents, writin
   socketUrl.searchParams.set("orchestrationProtocol", "2");
   await withSocket(socketUrl, receipt, signal, async rpc => {
     const terminal = { threadId: `image-release-${randomUUID()}`, terminalId: "image-release" };
-    const file = `/workspace/home/.image-release-${contents}`;
+    // Layout 2 restores only the checkpointed /workspace/repos tree; home and T3 state are VM-local.
+    const file = `/workspace/repos/.image-release-${contents}`;
     const nonce = randomUUID().replaceAll("-", "");
     const result = `image-release-${nonce}`;
     const resultLine = new RegExp(`\\n${result}(-failed)?\\r?\\n`);
@@ -191,7 +192,7 @@ async function t3File(api, workspace, apiOrigin, gatewayDomain, contents, writin
     const expected = `printf '%s\\n' '${contents}'`;
     const fileCheck = writing ? `(umask 077; set -C; ${expected} > '${file}')` :
       `${expected} | cmp -s -- - '${file}'`;
-    const command = `if [ "$(id -u)" = 2000 ] && mountpoint -q /workspace && ${fileCheck};` +
+    const command = `if [ "$(id -u)" = 2000 ] && mountpoint -q /workspace && mountpoint -q /workspace/repos && ${fileCheck};` +
       ` then ${print}; else ${print}-failed; fi\n`;
     let startWrite;
     const snapshot = new Promise(done => { startWrite = done; });
