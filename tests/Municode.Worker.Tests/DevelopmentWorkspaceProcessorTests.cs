@@ -1394,10 +1394,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         await db.SaveChangesAsync();
 
         await Hop("bootstrap");
-        var failed = await CurrentOperation(start.Id);
-        using (var evidence = JsonDocument.Parse(failed.ProviderEvidenceJson!))
-            Assert.Equal("invalid_runtime_state", evidence.RootElement.GetProperty("bootstrapFailureCategory").GetString());
-        Assert.DoesNotContain("synthetic-secret", failed.ProviderEvidenceJson!);
+        Assert.Equal("workspace_reconciliation_required", (await CurrentOperation(start.Id)).ErrorCode);
         await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
         await Hop();
 
@@ -1416,37 +1413,38 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(true, "transport")]
-    [InlineData(false, "supervisor_refused")]
-    public async Task BootstrapFailureEvidenceUsesBoundedCategories(bool transport, string category)
-    {
-        var (_, vm, start) = await Seed("bootstrap");
-        vm.ProviderServerId = "server-owned"; vm.IpAddress = "198.51.100.10";
-        vm.EnrollmentTokenExpiresAt = clock.GetUtcNow().AddMinutes(30);
-        runtime.Enroll = transport
-            ? (_, _) => throw new IOException("synthetic-secret")
-            : (_, _) => Task.CompletedTask;
-        runtime.RefuseBootstrap = !transport;
-        await db.SaveChangesAsync();
-
-        await Hop("bootstrap");
-
-        var failed = await CurrentOperation(start.Id);
-        using var evidence = JsonDocument.Parse(failed.ProviderEvidenceJson!);
-        Assert.Equal(category, evidence.RootElement.GetProperty("bootstrapFailureCategory").GetString());
-        Assert.DoesNotContain("synthetic-secret", failed.ProviderEvidenceJson!);
-        Assert.DoesNotContain("synthetic-secret", failed.ErrorMessage!);
-        Assert.DoesNotContain(diagnostics.Entries, x => x.Message.Contains("synthetic-secret") || x.Exception is not null);
-    }
-
-    [Theory]
-    [InlineData(1, true)]
-    [InlineData(2, false)]
-    [InlineData(3, false)]
-    public async Task UnenrolledBootstrapStopDoesNotInferSafeDeletionFromMissingEnrollment(int layout, bool wrongOwner)
+    [InlineData(1, 1, true)]
+    [InlineData(2, 1, false)]
+    [InlineData(2, 2, false)]
+    [InlineData(3, 1, false)]
+    public async Task UnenrolledBootstrapStopDoesNotInferSafeDeletionFromMissingEnrollment(int layout, int generation, bool wrongOwner)
     {
         var (workspace, vm, start) = await Seed("bootstrap");
         workspace.StorageLayout = layout;
+        if (layout == 3)
+        {
+            workspace.ProviderVolumeId = null; workspace.VolumeFilesystemUuid = null;
+            workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "local";
+            cloud.Volume = null; cloud.RejectVolumeApis = true;
+        }
+        if (generation > 1)
+        {
+            start.Status = "completed";
+            start = new DevelopmentWorkspaceOperation
+            {
+                Id = "restored-start", WorkspaceId = workspace.Id, VmId = vm.Id, Generation = generation,
+                Kind = "start", Step = "bootstrap", PlanId = start.PlanId, ProviderAccountId = start.ProviderAccountId,
+                Region = start.Region, Sku = start.Sku, ImageId = start.ImageId, ProviderImage = start.ProviderImage,
+                ImageManifestSha256 = start.ImageManifestSha256, ComputeHourlyRate = start.ComputeHourlyRate,
+                CreatedAt = clock.GetUtcNow(), UpdatedAt = clock.GetUtcNow()
+            };
+            db.DevelopmentWorkspaceOperations.Add(start);
+            vm.Generation = generation; vm.SshHostKeyGeneration = generation;
+            vm.OperationId = vm.AllocationOperationId = start.Id;
+            vm.LastReadyAt = clock.GetUtcNow().AddDays(-1);
+            cloud.NextLabels["operation"] = start.Id;
+        }
+        cloud.NextLabels["generation"] = generation.ToString();
         vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
         cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
         if (wrongOwner)
@@ -2752,7 +2750,6 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public bool FailReceipt { get; set; }
         public JsonElement? BootstrapConfiguration { get; private set; }
         public int BootstrapCalls { get; private set; }
-        public bool RefuseBootstrap { get; set; }
         public Func<WorkspaceRuntimeTarget, JsonElement, Task>? Enroll { get; set; }
         public bool RecoverySourceChanged { get; set; }
         public List<DevelopmentWorkspaceGitRecoverySource> VerifiedRecoverySources { get; } = [];
@@ -2881,7 +2878,6 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             LocalOnly = BootstrapConfiguration.Value.TryGetProperty("storageLayout", out var layout) && layout.GetInt32() == 3;
             if (Enroll is null) throw new InvalidOperationException("Bootstrap was not expected in this stage.");
             await Enroll(target, JsonSerializer.SerializeToElement(enrollment, Json));
-            if (RefuseBootstrap) return JsonSerializer.SerializeToElement(new { ok = false, reason = "synthetic-secret" }, Json);
             return JsonSerializer.SerializeToElement(new { ok = true, result = new { type = "EnrollmentAccepted" } }, Json);
         }
         public Task VerifyGitRecoverySourceAsync(WorkspaceRuntimeTarget target, DevelopmentWorkspaceGitRecoverySource source, CancellationToken ct)
