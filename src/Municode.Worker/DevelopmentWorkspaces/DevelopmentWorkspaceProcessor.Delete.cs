@@ -341,6 +341,31 @@ public sealed partial class DevelopmentWorkspaceProcessor
             var labels = ForceComputeLabels(workspace, target);
             if (evidence.ForceVmPhase == 0)
             {
+                if (evidence.ForceAction is not null)
+                {
+                    if (evidence.ForceAction.Resource != "servers" && evidence.ForceAction.Resource != "instance-delete"
+                        && evidence.ForceAction.Resource != "droplet-delete")
+                        throw DeleteBlocked("workspace_force_delete_action_mismatch",
+                            "The recorded provider action does not match VPS deletion. Preserve state and contact an operator.");
+                    if (target.ServerId is null || (evidence.ForceAction.Resource is "instance-delete" or "droplet-delete"
+                        && evidence.ForceAction.Id != target.ServerId))
+                        throw DeleteBlocked("workspace_force_delete_action_mismatch",
+                            "The recorded provider action does not match the recorded VPS. Preserve state and contact an operator.");
+                    var action = await cloud.GetWorkspaceActionAsync(
+                        evidence.ForceAction.Resource, evidence.ForceAction.Id, ct);
+                    if (action.Status is not ("success" or "error"))
+                    {
+                        await SaveAsync(op, evidence, "force-vm", null, ct);
+                        return;
+                    }
+                    evidence.ForceAction = null;
+                    if (action.Status == "error")
+                    {
+                        await SaveAsync(op, evidence, "force-vm", null, ct);
+                        return;
+                    }
+                }
+
                 var inventory = await cloud.FindWorkspaceServersAsync(labels, ct);
                 if (inventory.Count > 1)
                     throw DeleteBlocked("workspace_force_delete_server_ambiguous",
@@ -350,7 +375,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 {
                     if (recorded.Id != target.ServerId || !WorkspaceOwnership.Matches(recorded.Labels, labels))
                         throw DeleteBlocked("workspace_force_delete_ownership_mismatch",
-                            "The recorded VPS ID is not owned by this workspace. No provider resource was deleted.");
+                            "The recorded VPS ownership could not be verified. No further provider resources were deleted; contact an operator to reconcile ownership.");
                     ValidateForceServer(recorded, target);
                     if (inventory.Count != 1 || inventory[0].Id != recorded.Id)
                         throw DeleteBlocked("workspace_force_delete_inventory_mismatch",
@@ -376,26 +401,6 @@ public sealed partial class DevelopmentWorkspaceProcessor
                         await SaveAsync(op, evidence, "force-vm", null, ct);
                         return;
                     }
-                    if (evidence.ForceAction is not null)
-                    {
-                        if (evidence.ForceAction.Resource != "servers" && evidence.ForceAction.Resource != "instance-delete"
-                            && evidence.ForceAction.Resource != "droplet-delete")
-                            throw DeleteBlocked("workspace_force_delete_action_mismatch",
-                                "The recorded provider action does not match VPS deletion. Preserve state and contact an operator.");
-                        var action = await cloud.GetWorkspaceActionAsync(
-                            evidence.ForceAction.Resource, evidence.ForceAction.Id, ct);
-                        if (action.Status is not ("success" or "error"))
-                        {
-                            await SaveAsync(op, evidence, "force-vm", null, ct);
-                            return;
-                        }
-                        evidence.ForceAction = null;
-                        if (action.Status == "error")
-                        {
-                            await SaveAsync(op, evidence, "force-vm", null, ct);
-                            return;
-                        }
-                    }
                     if (server.Status != "deleting")
                     {
                         await lifecycle.RenewOperationLeaseAsync(op.Id, op.LeaseToken!, ct);
@@ -406,7 +411,6 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     await SaveAsync(op, evidence, "force-vm", null, ct);
                     return;
                 }
-                if (evidence.ForceAction is not null) evidence.ForceAction = null;
                 evidence.ForceVmPhase = 1;
                 await SaveAsync(op, evidence, "force-vm", null, ct);
                 return;

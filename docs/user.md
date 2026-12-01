@@ -191,7 +191,11 @@ before cleanup, and waits for existing folder jobs to stop before provider
 cleanup. A live worker lease must finish first. If provider identity,
 ownership or a deletion outcome is uncertain, Municode preserves the remaining
 state and quota; resolve the blocker and retry with `--force`. Normal confirmed
-delete behavior is unchanged.
+delete behavior is unchanged. Force deletion waits for a recorded provider
+deletion action before reconciling the VPS again; a surviving VPS must still
+pass exact ownership checks, and provider absence must still be confirmed.
+DigitalOcean and Vultr report deletion completion here by VPS absence, not by
+an independently tracked provider action.
 
 If bootstrap fails before enrollment, a normal stop may report
 `workspace_unenrolled_data_unconfirmed`: the VPS and any data remain reserved
