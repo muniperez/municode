@@ -26,6 +26,10 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
 
     public string GetWorkspaceVolumeDeviceId(WorkspaceCloudVolume volume) => "scsi-0DO_Volume_" + volume.Name;
 
+    // DigitalOcean echoes a requested filesystem_type on create but reads it back empty, so new volumes stay
+    // raw and the guest creates ext4 once, as on Vultr.
+    public bool WorkspaceVolumesFormatInGuest => true;
+
     public async Task<IReadOnlyList<WorkspaceCloudServer>> FindWorkspaceServersAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
     {
         var tag = Uri.EscapeDataString(WorkspaceTags(labels).Single(t => t.StartsWith(TagPrefix + "workspace:", StringComparison.Ordinal)));
@@ -174,7 +178,7 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         if (!VolumeName.IsMatch(name)) throw new ArgumentException("Workspace volume name is invalid.");
         using var doc = await DoRequestAsync(HttpMethod.Post, "volumes", new
         {
-            name, size_gigabytes = sizeGb, region, filesystem_type = "ext4", tags,
+            name, size_gigabytes = sizeGb, region, tags,
             description = "Workspaces dev environment storage"
         }, ct);
         var volume = ReadVolume(doc!.RootElement.GetProperty("volume"));

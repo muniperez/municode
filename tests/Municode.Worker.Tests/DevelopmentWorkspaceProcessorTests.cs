@@ -2917,8 +2917,37 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.True(await Processor().ProcessNextAsync(default));
 
         Assert.Empty(runtime.VolumeCalls);
-        Assert.Equal("workspace_reconciliation_required", (await CurrentVm(vm.Id)).ErrorCode);
-        Assert.Equal("mount", (await db.DevelopmentWorkspaceOperations.AsNoTracking().SingleAsync(x => x.Id == operation.Id)).Step);
+        var blocked = await CurrentVm(vm.Id);
+        Assert.Equal("workspace_reconciliation_required", blocked.ErrorCode);
+        Assert.Contains("Retained volume refused: the provider reports no ext4 filesystem", blocked.ErrorMessage);
+        var saved = await db.DevelopmentWorkspaceOperations.AsNoTracking().SingleAsync(x => x.Id == operation.Id);
+        Assert.Equal(("mount", "failed"), (saved.Step, saved.Status));
+    }
+
+    [Theory]
+    [InlineData(false, "Existing ext4 required", "probe:virtio-volume-retained", "failed")]
+    [InlineData(true, "Refusing to format a volume that already has a signature", "format:virtio-volume-retained", "failed")]
+    [InlineData(true, "A volume format is still in progress; retry later", "format:virtio-volume-retained", "pending")]
+    public async Task MountEndsTheStartOnlyForADeterministicGuestVolumeRefusal(bool newVolume, string reason, string call, string status)
+    {
+        var (workspace, vm, operation) = await Seed("mount");
+        vm.ProviderServerId = "server-owned"; vm.IpAddress = "198.51.100.10";
+        if (newVolume) workspace.VolumeFilesystemUuid = null;
+        operation.ProviderEvidenceJson = JsonSerializer.Serialize(new { newVolume }, Json);
+        await db.SaveChangesAsync();
+        cloud.FormatInGuest = true;
+        cloud.Volume = cloud.Volume! with { Filesystem = null };
+        runtime.VolumeFilesystemUuid = "filesystem-retained";
+        runtime.VolumeRefusal = reason;
+
+        Assert.True(await Processor().ProcessNextAsync(default));
+
+        Assert.Equal([call], runtime.VolumeCalls);
+        var saved = await db.DevelopmentWorkspaceOperations.AsNoTracking().SingleAsync(x => x.Id == operation.Id);
+        Assert.Equal(("mount", status), (saved.Step, saved.Status));
+        var message = (await CurrentVm(vm.Id)).ErrorMessage!;
+        Assert.Equal(status == "failed", message.Contains("Retained volume refused:"));
+        Assert.DoesNotContain(reason, message);
     }
 
     [Fact]
@@ -3441,6 +3470,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result = new { receiptId = new string('a', 64) } }, Json));
         }
         public string? VolumeFilesystemUuid { get; set; }
+        public string? VolumeRefusal { get; set; }
         public List<string> VolumeCalls { get; } = [];
         public Task<JsonElement> VolumeProbeAsync(WorkspaceRuntimeTarget target, string volumeId, CancellationToken ct) =>
             Volume("probe", volumeId);
@@ -3450,6 +3480,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         {
             if (VolumeFilesystemUuid is null) throw new InvalidOperationException("Volume access was not expected in this stage.");
             VolumeCalls.Add(action + ":" + volumeId);
+            if (VolumeRefusal is not null)
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = false, state = "Blocked", reason = VolumeRefusal }, Json));
             return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result = new { filesystemUuid = VolumeFilesystemUuid } }, Json));
         }
         public async Task<JsonElement> BootstrapAsync(WorkspaceRuntimeTarget target, object config, object enrollment, CancellationToken ct)
