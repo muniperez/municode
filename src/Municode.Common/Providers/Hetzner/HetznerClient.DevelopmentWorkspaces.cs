@@ -204,7 +204,7 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
         if (doc is null) return;
         var firewall = ReadWorkspaceFirewall(doc.RootElement.GetProperty("firewall"));
         RequireWorkspaceOwnership(firewall.Labels, labels);
-        if (firewall.AttachedServers != 0) throw new InvalidOperationException("Workspace firewall still protects a server.");
+        if (firewall.AttachedServers != 0) throw new WorkspaceFirewallAttachedException(firewall.AttachedServerIds);
         using var deleted = await WorkspaceRequestAsync(HttpMethod.Delete, path, null, ct);
     }
 
@@ -289,7 +289,15 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
             value.TryGetProperty("format", out var format) ? format.GetString() : null,
             value.GetProperty("linux_device").GetString()!, WorkspaceLabels(value));
 
-    private static WorkspaceCloudFirewall ReadWorkspaceFirewall(JsonElement value) =>
-        new(NumericJsonId(value.GetProperty("id")), value.GetProperty("name").GetString()!,
-            value.TryGetProperty("applied_to", out var servers) ? servers.GetArrayLength() : 0, WorkspaceLabels(value));
+    private static WorkspaceCloudFirewall ReadWorkspaceFirewall(JsonElement value)
+    {
+        var applied = value.TryGetProperty("applied_to", out var entries) && entries.ValueKind == JsonValueKind.Array
+            ? entries.EnumerateArray().ToArray() : [];
+        var serverIds = applied.Select(entry =>
+            entry.TryGetProperty("type", out var type) && type.GetString() == "server" &&
+            entry.TryGetProperty("server", out var server) && server.TryGetProperty("id", out var id) &&
+            id.ValueKind == JsonValueKind.Number ? NumericJsonId(id) : null).ToArray();
+        return new(NumericJsonId(value.GetProperty("id")), value.GetProperty("name").GetString()!, applied.Length,
+            WorkspaceLabels(value), serverIds.Any(id => id is null) ? null : serverIds.OfType<string>().ToArray());
+    }
 }

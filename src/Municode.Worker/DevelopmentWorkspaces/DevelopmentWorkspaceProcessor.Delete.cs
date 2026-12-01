@@ -198,7 +198,9 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 throw DeleteBlocked("workspace_delete_compute_present", "Local VPS absence is not confirmed.");
             await lifecycle.RenewOperationLeaseAsync(op.Id, op.LeaseToken!, ct);
             if (vm.ProviderIpId is not null) await cloud.DeleteWorkspacePrimaryIpAsync(vm.ProviderIpId, labels, ct);
-            if (vm.ProviderFirewallId is not null) await cloud.DeleteWorkspaceFirewallAsync(vm.ProviderFirewallId, labels, ct);
+            if (vm.ProviderFirewallId is not null &&
+                !await DeleteWorkspaceFirewallAsync(cloud, op, evidence, vm.ProviderFirewallId, labels, op.Step, ct))
+                return;
             if ((await cloud.FindWorkspaceFirewallsAsync(labels, ct)).Count != 0)
                 throw new InvalidOperationException("Local workspace firewall deletion has not been confirmed.");
         }
@@ -477,18 +479,24 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 var firewall = firewalls.SingleOrDefault();
                 if (firewall is not null)
                 {
-                    if (!WorkspaceOwnership.Matches(firewall.Labels, labels) || firewall.AttachedServers != 0)
-                        throw DeleteBlocked("workspace_force_delete_firewall_mismatch",
-                            "The candidate firewall is not verified as unattached and workspace-owned; it was preserved.");
+                    var mismatch = DeleteBlocked("workspace_force_delete_firewall_mismatch",
+                        "The candidate firewall is not verified as unattached and workspace-owned; it was preserved.");
+                    if (!WorkspaceOwnership.Matches(firewall.Labels, labels)) throw mismatch;
+                    if (firewall.AttachedServers != 0)
+                    {
+                        if (await AwaitFirewallDetachAsync(cloud, op, evidence, firewall.Id, firewall.AttachedServerIds, "force-vm", ct))
+                            return;
+                        throw mismatch;
+                    }
                     await lifecycle.RenewOperationLeaseAsync(op.Id, op.LeaseToken!, ct);
-                    await cloud.DeleteWorkspaceFirewallAsync(firewall.Id, labels, ct);
+                    if (!await DeleteWorkspaceFirewallAsync(cloud, op, evidence, firewall.Id, labels, "force-vm", ct)) return;
                     if ((await cloud.FindWorkspaceFirewallsAsync(labels, ct)).Count != 0)
                         throw DeleteBlocked("workspace_force_delete_firewall_unconfirmed",
                             "Firewall deletion was requested but provider absence is not confirmed. Retry force deletion.");
                 }
                 else if (target.FirewallId is not null)
                 {
-                    await cloud.DeleteWorkspaceFirewallAsync(target.FirewallId, labels, ct);
+                    if (!await DeleteWorkspaceFirewallAsync(cloud, op, evidence, target.FirewallId, labels, "force-vm", ct)) return;
                     if ((await cloud.FindWorkspaceFirewallsAsync(labels, ct)).Count != 0)
                         throw DeleteBlocked("workspace_force_delete_firewall_unconfirmed",
                             "The recorded firewall is not yet confirmed absent. Retry force deletion.");

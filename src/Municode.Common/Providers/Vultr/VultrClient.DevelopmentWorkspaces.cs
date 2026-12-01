@@ -284,7 +284,8 @@ public sealed partial class VultrClient : IDevelopmentWorkspaceProvider
         if (group is null) return;
         if (group.Description != FirewallDescription(labels))
             throw new InvalidOperationException("Workspace provider ownership does not match the recorded resource identity.");
-        if (group.Instances != 0) throw new InvalidOperationException("Workspace firewall still protects a server.");
+        // Vultr reports only a count, so attachments cannot be confirmed absent and are never waited out.
+        if (group.Instances != 0) throw new WorkspaceFirewallAttachedException(null);
         using var deleted = await VultrRequestAsync(HttpMethod.Delete, "firewalls/" + VultrResourceId(id), null, ct);
     }
 

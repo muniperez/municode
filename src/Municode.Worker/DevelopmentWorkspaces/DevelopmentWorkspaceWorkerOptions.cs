@@ -22,6 +22,8 @@ public sealed class DevelopmentWorkspaceWorkerOptions
     public int DeleteAbsenceIntervalSeconds { get; set; } = 10;
     // How long a recorded server may stay visible without ownership tags before deletion blocks for an operator.
     public int OwnershipReadbackTimeoutSeconds { get; set; } = 600;
+    // How long a firewall may keep listing confirmed-absent servers (Hetzner lags minutes) before cleanup fails.
+    public int FirewallDetachTimeoutSeconds { get; set; } = 900;
     public string? BackupRecipient { get; set; }
     public string? BackupRecoveryId { get; set; }
     public string? BackupDestinationIdentity { get; set; }
@@ -62,8 +64,8 @@ public sealed class DevelopmentWorkspaceWorkerOptions
         if (CheckpointIntervalSeconds is < 60 or > 3600)
             throw new InvalidOperationException("Workspace checkpoint intervals must be between 60 and 3600 seconds.");
         if (DeleteAbsenceObservations is < 2 or > 20 || DeleteAbsenceIntervalSeconds is < 1 or > 600 ||
-            OwnershipReadbackTimeoutSeconds is < 60 or > 86400)
-            throw new InvalidOperationException("Workspace deletion requires 2-20 absence observations 1-600 seconds apart and an ownership read-back timeout of 60-86400 seconds.");
+            OwnershipReadbackTimeoutSeconds is < 60 or > 86400 || FirewallDetachTimeoutSeconds is < 60 or > 86400)
+            throw new InvalidOperationException("Workspace deletion requires 2-20 absence observations 1-600 seconds apart and ownership read-back and firewall detach timeouts of 60-86400 seconds.");
         if (MigrateExistingCheckouts)
             throw new InvalidOperationException("Workspace storage migration is not supported by this pre-release layout.");
         foreach (var (service, preview) in PreviewServices)
