@@ -67,6 +67,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public long? T3SnapshotSequence { get; set; }
         public WorkspaceRuntimeRejection? LastRuntimeRejection { get; set; }
         public WorkspaceRuntimeRejection? LastRuntimeRecoveryRejection { get; set; }
+        public WorkspaceBootstrapRejection? LastBootstrapRejection { get; set; }
         public DevelopmentWorkspaceGitRecoverySource? GitRecovery { get; set; }
     }
     private sealed class ForceDeleteTarget
@@ -173,6 +174,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                     if (digitalOceanDetail is not null) vm.ErrorMessage += " " + digitalOceanDetail;
                     if (operationEvidence?.LastRuntimeRejection is { } rejection)
                         vm.ErrorMessage += " Last recorded rejection: " + rejection.Summary;
+                    if (op.Step == "bootstrap" && operationEvidence?.LastBootstrapRejection is { } bootstrapRejection)
+                        vm.ErrorMessage += " Last recorded rejection: " + bootstrapRejection.Summary;
                     if (error is WorkspaceProvisionException provisioning)
                         vm.ErrorMessage += " Stock VM provisioning: " + provisioning.Message;
                     op.ErrorCode = vm.ErrorCode; op.ErrorMessage = vm.ErrorMessage;
@@ -464,11 +467,21 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 if (evidence.GitRecovery is null) await RefreshRepositoryCredentialAsync(vm, ct, force: true);
                 var endpoint = new Uri(new Uri(options.Value.ApiBaseUrl.TrimEnd('/') + "/"), "api/development-workspaces/runtime/enroll");
                 if (endpoint.Scheme != "https") throw new InvalidOperationException("VM enrollment requires public authenticated HTTPS.");
-                Result(await runtime.BootstrapAsync(Target(vm), RuntimeConfig(workspace, vm, evidence), new
+                var bootstrapResponse = await runtime.BootstrapAsync(Target(vm), RuntimeConfig(workspace, vm, evidence), new
                 {
                     url = endpoint.AbsoluteUri, token = identity.EnrollmentToken, vmId = vm.Id, generation = vm.Generation,
                     operationId = op.Id, expiresAt = vm.EnrollmentTokenExpiresAt!.Value.ToUnixTimeSeconds()
-                }, ct));
+                }, ct);
+                if (!WorkspaceBootstrapRejection.IsSuccess(bootstrapResponse))
+                {
+                    var rejection = WorkspaceBootstrapRejection.Capture(bootstrapResponse, Now);
+                    evidence.LastBootstrapRejection = rejection;
+                    logger?.LogWarning("Workspace operation {OperationId} bootstrap rejection: {BootstrapRejection}",
+                        op.Id, JsonSerializer.Serialize(rejection, Json));
+                    await SaveAsync(op, evidence, op.Step, null, ct, release: false);
+                    throw new InvalidOperationException("Workspace bootstrap refused the action.");
+                }
+                Result(bootstrapResponse);
                 await SaveAsync(op, evidence, "session", (_, machine, owner) => FinishBootstrap(machine, owner, evidence), ct); break;
             case "session":
                 await RefreshRuntimeAsync(workspace, vm, op.Id, ct);

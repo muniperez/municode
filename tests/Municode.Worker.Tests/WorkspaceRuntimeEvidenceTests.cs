@@ -8,6 +8,52 @@ namespace Municode.Worker.Tests.DevelopmentWorkspaces;
 public sealed class WorkspaceRuntimeEvidenceTests
 {
     [Theory]
+    [InlineData("""{"diagnostic":{"stage":"supervisor-action","failureType":"blocked","supervisor":{"stage":"request","failureType":"tool_exit","tool":"systemctl","toolAction":"start","exitCode":3,"errno":13}}}""",
+        "supervisor-action", "blocked", "request", "tool_exit")]
+    [InlineData("""{"diagnostic":{"stage":"enrollment","failureType":"enrollment_ambiguous"}}""",
+        "enrollment", "enrollment_ambiguous", null, null)]
+    [InlineData("""{"diagnostic":{"stage":"t3-readiness","failureType":"blocked"}}""",
+        "t3-readiness", "blocked", null, null)]
+    public void BootstrapRejectionCapturesKnownCategories(string json, string stage, string failure,
+        string? supervisorStage, string? supervisorFailure)
+    {
+        using var document = JsonDocument.Parse(json);
+        var result = WorkspaceBootstrapRejection.Capture(document.RootElement, DateTimeOffset.UtcNow);
+        Assert.Equal(stage, result.Diagnostic.Stage);
+        Assert.Equal(failure, result.Diagnostic.FailureType);
+        Assert.Equal(supervisorStage, result.Supervisor?.Stage);
+        Assert.Equal(supervisorFailure, result.Supervisor?.FailureType);
+    }
+
+    [Theory]
+    [InlineData("""{"reason":"secret","diagnostic":{"stage":"secret","failureType":"enrollment_ambiguous","tool":"secret","toolAction":"secret","exitCode":999,"errno":-1,"supervisor":{"stage":"secret","failureType":"secret","tool":"secret","exitCode":true}}}""")]
+    [InlineData("""{"diagnostic":{"stage":"enrollment","stage":"secret","failureType":"secret","supervisor":"secret"}}""")]
+    [InlineData("null")]
+    public void BootstrapRejectionWithholdsUntrustedAndMalformedFields(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var result = WorkspaceBootstrapRejection.Capture(document.RootElement, DateTimeOffset.UtcNow);
+        Assert.Equal("unknown", result.Diagnostic.Stage);
+        Assert.Equal("unknown", result.Diagnostic.FailureType);
+        Assert.Null(result.Diagnostic.Tool);
+        Assert.Null(result.Diagnostic.ExitCode);
+        Assert.Null(result.Diagnostic.Errno);
+        Assert.DoesNotContain("secret", JsonSerializer.Serialize(result));
+        Assert.DoesNotContain("secret", result.Summary);
+    }
+
+    [Theory]
+    [InlineData("""{"ok":true}""", true)]
+    [InlineData("""{"ok":false,"ok":true}""", false)]
+    [InlineData("""{"ok":"true"}""", false)]
+    [InlineData("null", false)]
+    public void BootstrapSuccessRequiresAnUnambiguousBoolean(string json, bool expected)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(expected, WorkspaceBootstrapRejection.IsSuccess(document.RootElement));
+    }
+
+    [Theory]
     [InlineData("""{"ok":false,"state":"private bearer","reason":"/private/key","diagnostic":{"stage":"private bearer","failureType":"/private/key","tool":"private bearer","toolAction":"/private/key","exitCode":99999999999,"errno":-1},"password":"private bearer"}""")]
     [InlineData("""{"ok":false,"state":{},"reason":[],"diagnostic":{"stage":false,"failureType":{},"tool":[],"exitCode":"13","errno":{}}}""")]
     [InlineData("""{"ok":false,"diagnostic":"private bearer"}""")]

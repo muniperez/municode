@@ -104,6 +104,33 @@ class ControlSocketTests(unittest.TestCase):
                 client.sendall.assert_called_once()
                 sleep.assert_not_called()
 
+    def test_supervisor_diagnostics_are_allowlisted_and_reason_is_not_propagated(self):
+        for detail, expected in (
+                ({"stage": "request", "failureType": "tool_exit", "tool": "systemctl",
+                  "toolAction": "start", "exitCode": 1, "errno": 13},
+                 {"stage": "request", "failureType": "tool_exit", "tool": "systemctl",
+                  "toolAction": "start", "exitCode": 1, "errno": 13}),
+                ({"stage": "secret", "failureType": "/secret", "tool": "secret",
+                  "toolAction": "secret", "exitCode": True, "errno": 4096},
+                 {"stage": "unknown", "failureType": "unknown"}),
+                ("secret", {"stage": "unknown", "failureType": "unknown"})):
+            client = self.client()
+            client.recv.return_value = (json.dumps({"ok": False, "reason": "secret",
+                                                     "diagnostic": detail}) + "\n").encode()
+            with patch.object(bootstrap.socket, "socket", return_value=client):
+                with self.assertRaises(bootstrap.SupervisorRefusal) as failure:
+                    bootstrap.call({"action": "bootstrap"})
+            response = bootstrap.BootstrapFailure(failure.exception, "supervisor-action").response()
+            self.assertEqual(expected, response["diagnostic"]["supervisor"])
+            self.assertNotIn("secret", json.dumps(response))
+
+    def test_duplicate_supervisor_response_fields_fail_closed(self):
+        client = self.client()
+        client.recv.return_value = b'{"ok":false,"ok":true,"result":{}}\n'
+        with patch.object(bootstrap.socket, "socket", return_value=client):
+            with self.assertRaises(ValueError):
+                bootstrap.call({"action": "bootstrap"})
+
 
 class BootstrapTests(unittest.TestCase):
     def setUp(self):
@@ -276,12 +303,47 @@ class BootstrapTests(unittest.TestCase):
                 inner.count += 1
                 raise OSError("ambiguous connection loss")
         opener = Opener()
-        with self.assertRaisesRegex(runtime.Blocked, "ambiguous"):
+        with self.assertRaisesRegex(runtime.Blocked, "ambiguous") as failure:
             self.execute(opener)
+        self.assertEqual({"stage": "enrollment", "failureType": "enrollment_ambiguous"},
+                         failure.exception.response()["diagnostic"])
         self.assertFalse(self.enrollment.exists())
-        with self.assertRaisesRegex(runtime.Blocked, "already attempted"):
+        with self.assertRaisesRegex(runtime.Blocked, "already attempted") as retry:
             self.execute(opener)
+        self.assertEqual("enrollment_ambiguous", retry.exception.response()["diagnostic"]["failureType"])
         self.assertEqual(1, opener.count)
+
+    def test_bootstrap_classifies_stages_without_exposing_exception_text(self):
+        def fail_start(argv, **kwargs):
+            raise runtime.Blocked("private output") from subprocess.CalledProcessError(
+                7, ["systemctl", "start", "private.service"], output="private token")
+        with self.assertRaises(bootstrap.BootstrapFailure) as failure:
+            self.execute(None, fail_start)
+        self.assertEqual({"stage": "supervisor-start", "failureType": "tool_exit",
+                          "tool": "systemctl", "toolAction": "start", "exitCode": 7},
+                         failure.exception.response()["diagnostic"])
+        self.assertNotIn("private", json.dumps(failure.exception.response()))
+
+        _, process, opener = self.preview_startup(version="unqualified")
+        with self.assertRaises(bootstrap.BootstrapFailure) as failure:
+            self.execute(opener, process)
+        self.assertEqual("t3-readiness", failure.exception.response()["diagnostic"]["stage"])
+        self.assertEqual("blocked", failure.exception.response()["diagnostic"]["failureType"])
+
+    def test_main_prints_only_sanitized_bootstrap_failure(self):
+        error = bootstrap.BootstrapFailure(ValueError("secret token and /private/path"), "configuration")
+        output = io.StringIO()
+        with patch.object(bootstrap, "bootstrap", side_effect=error), \
+                patch.object(bootstrap.os, "geteuid", return_value=0), \
+                patch.object(bootstrap.os, "umask"), \
+                patch.object(sys, "argv", ["bootstrap.py", "bootstrap"]), contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as exit:
+                bootstrap.main()
+        self.assertEqual(1, exit.exception.code)
+        self.assertEqual({"stage": "configuration", "failureType": "invalid_value"},
+                         json.loads(output.getvalue())["diagnostic"])
+        self.assertNotIn("secret", output.getvalue())
+        self.assertNotIn("/private", output.getvalue())
 
     def test_enrollment_hashes_exact_manifest_bytes_not_reserialized_json(self):
         response = SimpleNamespace(status=200, read=lambda n: b"{}")

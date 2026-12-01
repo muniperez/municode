@@ -148,6 +148,61 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             sqlite => sqlite.MigrationsHistoryTable(MunicodeDatabase.MigrationsHistoryTable)).Options);
     private DevelopmentWorkspaceProcessor Processor() => ActivatorUtilities.CreateInstance<DevelopmentWorkspaceProcessor>(services);
 
+    [Fact]
+    public async Task BootstrapRefusalPersistsAndLogsOnlySanitizedEvidence()
+    {
+        var (_, vm, operation) = await Seed("bootstrap");
+        vm.ProviderServerId = "server-owned"; vm.IpAddress = "198.51.100.10";
+        vm.EnrollmentTokenExpiresAt = clock.GetUtcNow().AddMinutes(30);
+        await db.SaveChangesAsync();
+        using var response = JsonDocument.Parse("""
+            {"ok":false,"reason":"secret-token","diagnostic":{"stage":"supervisor-action","failureType":"blocked",
+             "supervisor":{"stage":"request","failureType":"tool_exit","tool":"systemctl",
+             "toolAction":"start","exitCode":3,"private":"secret-token"}}}
+            """);
+        runtime.BootstrapResponse = response.RootElement.Clone();
+
+        await Hop("bootstrap");
+
+        var saved = await CurrentOperation(operation.Id);
+        var machine = await CurrentVm(vm.Id);
+        Assert.Equal("pending", saved.Status);
+        Assert.Equal("blocked", machine.Phase);
+        Assert.Null(machine.EnrolledAt);
+        Assert.Contains("supervisor-action", saved.ProviderEvidenceJson);
+        Assert.Contains("tool_exit", saved.ProviderEvidenceJson);
+        Assert.Contains("supervisor stage request", machine.ErrorMessage);
+        Assert.Contains(diagnostics.Entries, x => x.Message.Contains("supervisor-action") && x.Message.Contains("tool_exit"));
+        Assert.DoesNotContain("secret-token", saved.ProviderEvidenceJson);
+        Assert.DoesNotContain("secret-token", machine.ErrorMessage);
+        Assert.DoesNotContain(diagnostics.Entries, x => x.Message.Contains("secret-token"));
+        Assert.Equal(0, cloud.Deletes);
+        Assert.Equal(0, cloud.Detaches);
+    }
+
+    [Fact]
+    public async Task AmbiguousBootstrapEnrollmentIsRecoveredWithoutReplayingEnrollment()
+    {
+        var (_, vm, _) = await Seed("bootstrap");
+        vm.ProviderServerId = "server-owned"; vm.IpAddress = "198.51.100.10";
+        vm.EnrollmentTokenExpiresAt = clock.GetUtcNow().AddMinutes(30);
+        await db.SaveChangesAsync();
+        using var response = JsonDocument.Parse("""
+            {"ok":false,"diagnostic":{"stage":"enrollment","failureType":"enrollment_ambiguous"}}
+            """);
+        runtime.BootstrapResponse = response.RootElement.Clone();
+        await Hop("bootstrap");
+        Assert.Equal(1, runtime.BootstrapCalls);
+
+        var enrolled = await db.DevelopmentWorkspaceVms.SingleAsync(x => x.Id == vm.Id);
+        enrolled.EnrolledAt = clock.GetUtcNow();
+        await db.SaveChangesAsync();
+        await Hop("session");
+
+        Assert.Equal(1, runtime.BootstrapCalls);
+        Assert.Contains("status", runtime.Actions);
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(true, true)]
@@ -2668,6 +2723,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public bool FailRead { get; set; }
         public bool FailReceipt { get; set; }
         public JsonElement? BootstrapConfiguration { get; private set; }
+        public JsonElement? BootstrapResponse { get; set; }
         public int BootstrapCalls { get; private set; }
         public Func<WorkspaceRuntimeTarget, JsonElement, Task>? Enroll { get; set; }
         public bool RecoverySourceChanged { get; set; }
@@ -2795,6 +2851,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             BootstrapCalls++;
             BootstrapConfiguration = JsonSerializer.SerializeToElement(config, Json);
             LocalOnly = BootstrapConfiguration.Value.TryGetProperty("storageLayout", out var layout) && layout.GetInt32() == 3;
+            if (BootstrapResponse is { } response) return response;
             if (Enroll is null) throw new InvalidOperationException("Bootstrap was not expected in this stage.");
             await Enroll(target, JsonSerializer.SerializeToElement(enrollment, Json));
             return JsonSerializer.SerializeToElement(new { ok = true, result = new { type = "EnrollmentAccepted" } }, Json);
