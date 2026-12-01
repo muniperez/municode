@@ -412,7 +412,7 @@ class BootstrapTests(unittest.TestCase):
             return original_read(path, *args, **kwargs)
         with patch.object(builder.os, "geteuid", return_value=0), \
              patch.object(builder.os, "uname", return_value=SimpleNamespace(machine="x86_64")), \
-             patch.object(builder.os.path, "ismount", return_value=False), \
+             patch.object(builder, "exact_mount", return_value=None), \
              patch.object(Path, "is_file", return_value=True), \
              patch.object(Path, "stat", return_value=SimpleNamespace(st_uid=0)), \
              patch.object(Path, "exists", return_value=False), \
@@ -444,7 +444,7 @@ class BootstrapTests(unittest.TestCase):
         def guard(enrolled=False, mounted=False):
             with patch.object(builder.os, "geteuid", return_value=0), \
                  patch.object(builder.os, "uname", return_value=SimpleNamespace(machine="x86_64")), \
-                 patch.object(builder.os.path, "ismount", return_value=mounted), \
+                 patch.object(builder, "exact_mount", return_value=mounted), \
                  patch.object(Path, "exists", return_value=enrolled), \
                  patch.object(Path, "read_text", read), patch.object(builder, "run", return_value="kvm"):
                 builder.provision_guard(builder.PROVISION_ACKNOWLEDGEMENT, recipe)

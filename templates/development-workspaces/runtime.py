@@ -777,6 +777,47 @@ def _unescape_mount(value):
     return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), value)
 
 
+def mount_entries():
+    """Read an unambiguous Linux mount table, including same-filesystem binds."""
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError as error:
+        raise Blocked("Cannot inspect mount table") from error
+    require(lines, "Cannot inspect mount table")
+    entries = []
+    mount_ids = set()
+    for line in lines:
+        fields = line.split()
+        require(len(fields) >= 10 and fields[0].isdigit() and fields[1].isdigit() and
+                re.fullmatch(r"\d+:\d+", fields[2]) and "-" in fields[6:] and
+                fields.index("-", 6) + 4 == len(fields) and fields[0] not in mount_ids and
+                (("rw" in fields[5].split(",")) != ("ro" in fields[5].split(","))) and
+                fields[3].startswith("/") and fields[4].startswith("/") and
+                not re.search(r"\\(?![0-7]{3})", fields[3] + fields[4]),
+                "Invalid mount table")
+        mount_ids.add(fields[0])
+        entries.append((fields[2], _unescape_mount(fields[3]), _unescape_mount(fields[4]), fields[5]))
+    return entries
+
+
+def exact_mount(path, entries=None):
+    entries = mount_entries() if entries is None else entries
+    matches = [entry for entry in entries if entry[2] == str(path)]
+    require(len(matches) <= 1, "Ambiguous stacked mount")
+    return matches[0] if matches else None
+
+
+def rollback_bind(path, backing):
+    if exact_mount(path) is None:
+        return
+    require(not path.is_symlink(), "Unsafe bind mount rollback")
+    live, source = path.stat(), backing.stat()
+    require((live.st_dev, live.st_ino) == (source.st_dev, source.st_ino),
+            "Bind mount changed during rollback")
+    run(["umount", str(path)], timeout=30)
+    require(exact_mount(path) is None, "Bind mount did not detach")
+
+
 class ResourceSampler:
     """Cached, read-only CPU/memory/filesystem sampling for status. Never sleeps or walks directories.
 
@@ -995,23 +1036,19 @@ class Linux:
 
     @staticmethod
     def mount_source(path):
+        if exact_mount(path) is None:
+            return None
         result = subprocess.run(["findmnt", "-rn", "-M", str(path), "-o", "SOURCE,FSTYPE"],
                                 capture_output=True, text=True, timeout=5)
-        require(result.returncode in (0, 1), "Cannot inspect mount")
-        if result.returncode == 0:
-            source, fs = result.stdout.split()
-            require(fs == "ext4", "Unexpected mount filesystem")
-            return str(Path(source).resolve())
-        return None
+        fields = result.stdout.split()
+        require(result.returncode == 0 and len(fields) == 2, "Cannot inspect mount")
+        source, fs = fields
+        require(fs == "ext4", "Unexpected mount filesystem")
+        return str(Path(source).resolve())
 
     @staticmethod
     def _mount_table():
-        rows = []
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
-            fields = line.split(" ")
-            if len(fields) > 4:
-                rows.append((fields[2], _unescape_mount(fields[3]), _unescape_mount(fields[4])))
-        return rows
+        return [entry[:3] for entry in mount_entries()]
 
     def verify_workspace_mount(self):
         if self.local_only():
@@ -1062,35 +1099,32 @@ class Linux:
             atomic_json(path, expected)
 
     def has_local_mount(self):
-        # Python's ismount cannot identify a bind mount on the same filesystem.
-        result = subprocess.run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "TARGET"],
-                                capture_output=True, text=True, timeout=5)
-        require(result.returncode in (0, 1), "Cannot inspect local workspace mount")
-        return result.returncode == 0 and result.stdout.strip() == str(self.workspace)
+        return exact_mount(self.workspace) is not None
 
     def verify_local_mount(self, writable=None):
         root = self.system_disk_root()
         self.local_marker(root)
-        require(not self.workspace.is_symlink() and self.has_local_mount(),
+        entries = mount_entries()
+        workspace_mount = exact_mount(self.workspace, entries)
+        require(not self.workspace.is_symlink() and workspace_mount is not None,
                 "Local workspace bind mount is missing")
         live, backing = self.workspace.stat(), root.stat()
         require((live.st_dev, live.st_ino) == (backing.st_dev, backing.st_ino),
                 "Local workspace mount is not the system-disk tree")
-        options = run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "OPTIONS"], timeout=5).split(",")
+        options = workspace_mount[3].split(",")
         require((writable is None or ("rw" if writable else "ro") in options) and
                 "nodev" in options and "nosuid" in options, "Local workspace mount options are unsafe")
         # A nested mount could redirect any writer away from the system disk.
-        targets = set(run(["findmnt", "-rn", "-R", "-M", str(self.workspace), "-o", "TARGET"],
-                          timeout=5).splitlines())
+        prefix = str(self.workspace).rstrip("/") + "/"
+        targets = [entry[2] for entry in entries if entry[2] == str(self.workspace) or
+                   entry[2].startswith(prefix)]
+        require(len(targets) == len(set(targets)), "Ambiguous stacked mount")
         expected = {str(self.workspace)}
-        if self.local_layout() and os.path.ismount(self.workspace / "repos"):
+        if self.local_layout() and exact_mount(self.workspace / "repos", entries):
             expected.add(str(self.workspace / "repos"))
-        try:
-            expected |= {point for point in scratch_bind_mounts(self._mount_table(), SCRATCH_ROOT)
-                         if point.startswith(str(self.workspace).rstrip("/") + "/")}
-        except OSError:
-            require(not self.local_layout(), "Cannot inspect local workspace mounts")
-        require(targets == expected, "Local workspace has unexpected nested mounts")
+        expected |= {point for point in scratch_bind_mounts([entry[:3] for entry in entries], SCRATCH_ROOT)
+                     if point.startswith(prefix)}
+        require(set(targets) == expected, "Local workspace has unexpected nested mounts")
 
     def mount_local(self, create=False, readonly=False):
         root = self.system_disk_root()
@@ -1105,7 +1139,7 @@ class Linux:
                      str(self.workspace)])
                 self.verify_local_mount(writable=not readonly)
             except (Blocked, OSError, ValueError, subprocess.SubprocessError):
-                run(["umount", str(self.workspace)], timeout=30)
+                rollback_bind(self.workspace, root)
                 raise
         self.verify_local_mount(writable=None if readonly else True)
         if readonly:
@@ -1119,13 +1153,14 @@ class Linux:
 
     def verify_repos_mount(self, writable=True):
         mountpoint = self.workspace / "repos"
-        require(os.path.ismount(mountpoint), "Checkout mount is missing")
+        mount = exact_mount(mountpoint)
+        require(mount is not None and not mountpoint.is_symlink(), "Checkout mount is missing")
         live = os.stat(mountpoint, follow_symlinks=False)
         local = os.stat(Path(LOCAL_ROOT) / "repos", follow_symlinks=False)
         require((live.st_dev, live.st_ino) == (local.st_dev, local.st_ino) and
                 live.st_dev == os.stat(self.workspace).st_dev,
                 "Checkout mount is not on the VPS system disk")
-        options = run(["findmnt", "-rn", "-M", str(mountpoint), "-o", "OPTIONS"], timeout=5).split(",")
+        options = mount[3].split(",")
         require((writable is None or ("rw" if writable else "ro") in options) and
                 "nodev" in options and "nosuid" in options,
                 "Checkout mount options are unsafe")
@@ -1210,7 +1245,7 @@ class Linux:
         to the unmounted volume's mountpoint."""
         mountpoint = self.workspace / "repos"
         import repo_checkpoint as checkpoints
-        if os.path.ismount(mountpoint):
+        if exact_mount(mountpoint):
             self.verify_repos_mount(writable=not readonly)
             root = self.local_root()
             if self.has_verified_local_checkout(root, checkpoints):
@@ -1221,9 +1256,11 @@ class Linux:
             require(restore and self.retained_is_verified(),
                     "Empty checkout must wait for retained checkpoint restore")
             run(["umount", str(mountpoint)], timeout=30)
-            require(not os.path.ismount(mountpoint), "Empty checkout mount did not detach")
+            require(not exact_mount(mountpoint), "Empty checkout mount did not detach")
             require(not any(mountpoint.iterdir()), "Checkout mountpoint contains hidden data")
             repository_root.rmdir()
+        require(mountpoint.is_dir() and not mountpoint.is_symlink() and not any(mountpoint.iterdir()),
+                "Checkout mountpoint contains hidden data or is unsafe")
         root = self.local_root()
         if not self.retained_is_verified():
             repository_root = root / "repos"
@@ -1235,7 +1272,7 @@ class Linux:
                      str(mountpoint)])
                 self.verify_repos_mount(writable=not readonly)
             except (Blocked, OSError):
-                run(["umount", str(mountpoint)], timeout=30)
+                rollback_bind(mountpoint, repository_root)
                 raise
             return dict(action="checkpoint_unavailable")
         store = Path(RETAINED_ROOT) / CHECKPOINT_STORE
@@ -1264,7 +1301,7 @@ class Linux:
             run(["mount", "-o", "remount,bind,nodev,nosuid," + ("ro" if readonly else "rw"), str(mountpoint)])
             self.verify_repos_mount(writable=not readonly)
         except (Blocked, OSError):
-            run(["umount", str(mountpoint)], timeout=30)
+            rollback_bind(mountpoint, root / "repos")
             raise
         return result
 
@@ -1310,13 +1347,13 @@ class Linux:
                 return journal  # An older layout refuses the marker in layout().
             # Cutover happened but the old tree was not moved aside yet. A mounted checkout tree
             # (same-VM reboot) hides it; the journal then waits for a bootstrap without the mount.
-            if not os.path.ismount(repos):
+            if not exact_mount(repos):
                 if not os.path.lexists(self.workspace / MIGRATION_OLD):
                     os.rename(repos, self.workspace / MIGRATION_OLD)
                 journal = dict(journal, state="detached")
                 atomic_json(self.workspace / MIGRATION_JOURNAL, journal)
             return journal
-        if not requested or not repos.is_dir() or repos.is_symlink() or os.path.ismount(repos) or \
+        if not requested or not repos.is_dir() or repos.is_symlink() or exact_mount(repos) or \
                 not any(repos.iterdir()):
             return None  # Nothing to migrate: an empty volume starts layout 2 with an empty tree.
         import repo_checkpoint as checkpoints
@@ -1590,7 +1627,7 @@ class Linux:
                 claim["filesystemUuid"], "Mount is not the expected filesystem")
 
     def ephemeral(self):
-        require(not os.path.ismount(self.workspace), "Ephemeral cannot mount a primary volume")
+        require(not exact_mount(self.workspace), "Ephemeral cannot mount a primary volume")
         require(not any("volume" in p.name.lower() for p in Path("/dev/disk/by-id").iterdir())
                 if Path("/dev/disk/by-id").exists() else True, "Ephemeral has attached volume")
         filesystems = run(["findmnt", "-rn", "-o", "FSTYPE"]).splitlines()
@@ -1619,7 +1656,7 @@ class Linux:
         # Dedicated subdirectories retain ignored/untracked files. Root home is disposable.
 
     def repos_mountpoint(self, directory):
-        if os.path.ismount(directory):
+        if exact_mount(directory):
             return  # Already attached; attach_repos verifies it.
         require(not any(directory.iterdir()), "Existing repository data requires migration")
         # Root-owned and read-only: if the checkout mount is ever missing, nothing can clone underneath.
@@ -1787,7 +1824,8 @@ class Linux:
             self.try_mount_retained()
             run(["mount", "-o", "remount,bind,rw,nodev,nosuid", str(self.workspace)])
             self.verify_local_mount(writable=True)
-            if os.path.ismount(self.workspace / "repos"):
+            if exact_mount(self.workspace / "repos"):
+                self.verify_repos_mount(writable=None)
                 run(["mount", "-o", "remount,bind,rw,nodev,nosuid", str(self.workspace / "repos")])
                 self.verify_repos_mount()
             else:
@@ -1801,7 +1839,7 @@ class Linux:
         require("rw" in run(["findmnt", "-rn", "-M", str(self.workspace), "-o", "OPTIONS"]).split(","),
                 "Cannot restore writable workspace")
         if self.local_layout():
-            if os.path.ismount(self.workspace / "repos"):
+            if exact_mount(self.workspace / "repos"):
                 run(["mount", "-o", "remount,bind,rw,nodev,nosuid", str(self.workspace / "repos")])
                 self.verify_repos_mount()
             else:
@@ -1862,7 +1900,7 @@ class Linux:
             return
         if self.local_layout():
             self.verify_local_mount(writable=not unmounted)
-            if os.path.ismount(self.workspace / "repos"):
+            if exact_mount(self.workspace / "repos"):
                 self.verify_repos_mount(writable=not unmounted)
             elif not unmounted:
                 raise Blocked("Checkout mount is missing")
@@ -2063,7 +2101,7 @@ class Linux:
         os.sync()
         if self.config["kind"] == "ephemeral":
             # Separate bind mount prevents accidental continued writes through /workspace.
-            if not os.path.ismount(self.workspace):
+            if not exact_mount(self.workspace):
                 run(["mount", "--bind", str(self.workspace), str(self.workspace)])
             run(["mount", "-o", "remount,bind,ro", str(self.workspace)])
         else:
@@ -2107,8 +2145,10 @@ class Linux:
     def unmount(self):
         require(not self.local_only(), "Local-only workspace must retain its VM and system disk")
         self.scratch_helper("unmount-all")
-        if self.local_layout() and os.path.ismount(self.workspace / "repos"):
+        if self.local_layout() and exact_mount(self.workspace / "repos"):
+            self.verify_repos_mount(writable=False)
             run(["umount", str(self.workspace / "repos")])
+            require(not exact_mount(self.workspace / "repos"), "Checkout mount did not detach")
         if self.local_layout():
             if self.mount_source(RETAINED_ROOT) is not None:
                 run(["umount", RETAINED_ROOT])
@@ -3359,7 +3399,7 @@ def mount_for_services(config, state_dir):
             adapter.verify_local_mount(writable=True)
             return
         require_recovery_authority()
-        if os.path.ismount(config["workspace"]):
+        if adapter.has_local_mount():
             adapter.verify_local_mount(writable=True)
             return
         with (state_dir / "control.lock").open("a") as lock:
@@ -3379,7 +3419,7 @@ def mount_for_services(config, state_dir):
         else:
             adapter.verify_local_mount(writable=True)
         adapter.try_mount_retained()
-        if not os.path.ismount(adapter.workspace / "repos"):
+        if not exact_mount(adapter.workspace / "repos"):
             adapter.attach_repos(restore=False)
         else:
             adapter.verify_repos_mount()

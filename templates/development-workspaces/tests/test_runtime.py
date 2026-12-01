@@ -1496,6 +1496,9 @@ class LocalCheckoutTests(unittest.TestCase):
                            volume=dict(providerVolumeId="vol-1", filesystemUuid="fs-1",
                                        owner=dict(workspaceId="ws-1", providerVolumeId="vol-1")))
         self.commands = []
+        mount = patch.object(rt, "exact_mount", return_value=None)
+        mount.start()
+        self.addCleanup(mount.stop)
 
     def adapter(self, local, **changes):
         local.mkdir(exist_ok=True)
@@ -1646,7 +1649,7 @@ class LocalCheckoutTests(unittest.TestCase):
         replacement = self.adapter(replacement_root, vmId="vm-b", generation=4)
         (replacement_root / "repos").mkdir()
         commands = []
-        with patch.object(rt.os.path, "ismount", side_effect=[True, True, False]), \
+        with patch.object(rt, "exact_mount", side_effect=[True, True, None]), \
                 patch.object(replacement, "retained_is_verified", side_effect=[False, True, True]), \
                 patch.object(replacement, "verify_repos_mount"), \
                 patch.object(rt, "run", side_effect=lambda argv, **kwargs: commands.append(argv)):
@@ -1669,7 +1672,7 @@ class LocalCheckoutTests(unittest.TestCase):
         request = dict(vmId="vm-b", generation=4, operationId="boot", action="bootstrap",
                        gatewayAdmissionsFenced=True, unobservableToolsAbsent=True, t3SnapshotSequence=0)
         commands = []
-        with patch.object(rt.os.path, "ismount", return_value=True), \
+        with patch.object(rt, "exact_mount", return_value=True), \
                 patch.object(replacement, "verify_repos_mount"), \
                 patch.object(replacement, "mount_local"), patch.object(replacement, "layout"), \
                 patch.object(replacement, "try_mount_retained", return_value=dict(state="ready")), \
@@ -1944,7 +1947,7 @@ class LocalCheckoutTests(unittest.TestCase):
                 patch.object(adapter, "verify_repos_mount") as verify, \
                 patch.object(adapter, "try_mount_retained", return_value=dict(state="ready")), \
                 patch.object(adapter, "has_local_mount", return_value=True), \
-                patch.object(rt.os, "sync"), patch.object(rt.os.path, "ismount", return_value=True), \
+                patch.object(rt.os, "sync"), patch.object(rt, "exact_mount", return_value=True), \
                 patch.object(rt, "run", side_effect=lambda argv, **kwargs: commands.append(argv) or
                              ("ro" if "OPTIONS" in argv else "")):
             adapter.readonly()
@@ -1959,7 +1962,7 @@ class LocalCheckoutTests(unittest.TestCase):
         with patch.object(adapter, "verify_local_mount"), \
                 patch.object(adapter, "try_mount_retained", return_value=dict(state="ready")), \
                 patch.object(adapter, "has_local_mount", return_value=True), \
-                patch.object(rt.os.path, "ismount", return_value=False), \
+                patch.object(rt, "exact_mount", return_value=None), \
                 patch.object(rt, "run", return_value="rw"), \
                 patch.object(adapter, "attach_repos") as attach:
             adapter.writable()
@@ -2018,8 +2021,8 @@ class LinuxAdapterTests(unittest.TestCase):
             with patch.object(rt.os.path, "ismount", return_value=False), \
                     patch.object(adapter, "system_disk_root", return_value=workspace), \
                     patch.object(adapter, "local_marker"), \
-                    patch.object(rt.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=str(workspace))), \
-                    patch.object(rt, "run", side_effect=["rw,nodev,nosuid", str(workspace)]):
+                    patch.object(rt, "mount_entries", return_value=[
+                        ("8:1", "/", str(workspace), "rw,nodev,nosuid")]):
                 adapter.verify_local_mount(writable=True)
 
     def test_retained_mount_rejects_an_unexpected_device_without_writing(self):

@@ -25,6 +25,7 @@ class MountRecoveryTests(unittest.TestCase):
                           configDigest=rt.digest(self.config), phase="Ready")
         self.adapter = Mock(spec=rt.Linux)
         self.adapter.mounted_source.return_value = None
+        self.adapter.has_local_mount.return_value = False
         self.device = self.adapter.volume_device.return_value
         for patcher in (patch.object(rt, "Linux", return_value=self.adapter),
                         patch.object(rt, "load_config", return_value=self.state)):
@@ -49,12 +50,14 @@ class MountRecoveryTests(unittest.TestCase):
         self.state["configDigest"] = rt.digest(config)
         self.device.exists.return_value = True
         self.adapter.workspace = Path("/workspace")
-        rt.mount_for_services(config, self.state_dir)
-        self.adapter.attach_repos.assert_called_once_with(restore=False)
-        # A tree that must be restored waits for bootstrap; the volume is not left half-attached.
-        self.adapter.attach_repos.side_effect = rt.Blocked("Checkout tree must be restored")
-        with patch.object(rt, "run") as command, self.assertRaisesRegex(rt.Blocked, "must be restored"):
+        self.adapter.has_local_mount.return_value = True
+        with patch.object(rt, "exact_mount", return_value=None):
             rt.mount_for_services(config, self.state_dir)
+            self.adapter.attach_repos.assert_called_once_with(restore=False)
+            # A tree that must be restored waits for bootstrap; the volume is not left half-attached.
+            self.adapter.attach_repos.side_effect = rt.Blocked("Checkout tree must be restored")
+            with patch.object(rt, "run") as command, self.assertRaisesRegex(rt.Blocked, "must be restored"):
+                rt.mount_for_services(config, self.state_dir)
         command.assert_not_called()
         self.adapter.verify_local_mount.assert_called()
 
@@ -65,6 +68,25 @@ class MountRecoveryTests(unittest.TestCase):
             rt.mount_for_services(self.config, self.state_dir)
         self.adapter.mount.assert_not_called()
         self.assertEqual([], list(self.state_dir.iterdir()))
+
+    def test_existing_checkout_bind_is_verified_not_reattached(self):
+        config = dict(self.config, storageLayout=2)
+        self.state["configDigest"] = rt.digest(config)
+        self.adapter.workspace = Path("/workspace")
+        self.adapter.has_local_mount.return_value = True
+        with patch.object(rt, "exact_mount", return_value=("8:1", "/repos", "/workspace/repos", "rw")):
+            rt.mount_for_services(config, self.state_dir)
+        self.adapter.verify_repos_mount.assert_called_once_with()
+        self.adapter.attach_repos.assert_not_called()
+
+    def test_unverifiable_checkout_mount_never_reattaches(self):
+        config = dict(self.config, storageLayout=2)
+        self.state["configDigest"] = rt.digest(config)
+        self.adapter.workspace = Path("/workspace")
+        with patch.object(rt, "exact_mount", side_effect=rt.Blocked("Ambiguous stacked mount")), \
+                self.assertRaisesRegex(rt.Blocked, "stacked"):
+            rt.mount_for_services(config, self.state_dir)
+        self.adapter.attach_repos.assert_not_called()
 
     def test_fenced_or_stale_generation_cannot_reattach(self):
         for change in (dict(phase="Quiesced"), dict(fenceOperation="stop-operation"),

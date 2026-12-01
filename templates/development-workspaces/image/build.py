@@ -18,7 +18,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from runtime import Blocked, atomic_json, require, run
+from runtime import Blocked, atomic_json, exact_mount, mount_entries, require, run
 from copilot_provider import probe as probe_copilot
 
 
@@ -54,7 +54,7 @@ def builder_guard(acknowledgement):
     require(cloud_image_serial() == manifest["os"]["cloudImageSerial"],
             "Builder cloud-image serial does not match the pinned Ubuntu image")
     require(not Path("/etc/municode-workspace/runtime.json").exists(), "Already enrolled runtime")
-    require(not os.path.ismount("/workspace") and
+    require(not exact_mount("/workspace") and
             not list(Path("/dev/disk/by-id").glob("*Volume*")), "Builder has workspace volume")
     require(run(["systemd-detect-virt", "--vm"]) not in ("", "none"), "A disposable VM is required")
     builder_cloud_init_guard()
@@ -454,7 +454,7 @@ def provision_guard(acknowledgement, recipe_sha256):
     require(os.geteuid() == 0 and os.uname().machine == "x86_64", "Root linux/amd64 VM required")
     require('VERSION_ID="24.04"' in Path("/etc/os-release").read_text(), "Ubuntu 24.04 required")
     require(not Path("/etc/municode-workspace/runtime.json").exists(), "Already enrolled runtime")
-    require(not os.path.ismount("/workspace"), "Provisioning must precede the workspace volume mount")
+    require(not exact_mount("/workspace"), "Provisioning must precede the workspace volume mount")
     require(run(["systemd-detect-virt", "--vm"]) not in ("", "none"), "A workspace VM is required")
 
 
@@ -502,20 +502,19 @@ def generalize():
                  "municode-workspace.service", "municode-t3.service",
                  "municode-t3-connect.service", "municode-t3-connect-activate.service"):
         subprocess.run(["systemctl", "stop", unit], capture_output=True, timeout=120, check=False)
-    require(not os.path.ismount("/workspace"), "Never erase an attached workspace")
+    require(not exact_mount("/workspace"), "Never erase an attached workspace")
     run(["systemctl", "disable", "municode-t3.service"])
     # Build-output bind mounts must go first: erasing through one would empty scratch, not the image.
     if Path("/opt/municode-workspace/scratch_mounts.py").is_file():
         subprocess.run(["/usr/bin/python3", "-I", "-B", "/opt/municode-workspace/scratch_mounts.py",
                         "unmount-all"], capture_output=True, timeout=180, check=False)
-    mounts = Path("/proc/self/mountinfo").read_text().splitlines()
-    require(not any(line.split()[4].startswith("/workspace/") for line in mounts),
+    mounts = mount_entries()
+    require(not any(entry[2].startswith("/workspace/") for entry in mounts),
             "Never erase through a mount below the workspace")
     # The helper self-binds scratch/repos (nosuid,nodev); ismount() misses a same-filesystem bind.
     scratch_repos = "/var/lib/municode-scratch/repos"
     for _ in range(4):
-        if not any(line.split()[4] == scratch_repos
-                   for line in Path("/proc/self/mountinfo").read_text().splitlines()):
+        if not exact_mount(scratch_repos):
             break
         run(["umount", scratch_repos])
     else:

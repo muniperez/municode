@@ -285,7 +285,8 @@ class VultrBuilderBootTests(unittest.TestCase):
              patch.object(builder, "run", side_effect=fake_run), \
              patch.object(builder.subprocess, "run"), \
              patch.object(builder.os, "chdir"), patch.object(builder.os, "sync"), \
-             patch.object(builder.os.path, "ismount", return_value=False):
+             patch.object(builder, "exact_mount", return_value=None), \
+             patch.object(builder, "mount_entries", return_value=[]):
             builder.generalize()
         self.assertFalse((self.root / "var/lib/cloud").exists())
         self.assertEqual(self.alias.resolve(), real_path(self.root / "usr/lib/systemd/system/ssh.service").resolve())

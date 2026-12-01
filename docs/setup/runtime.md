@@ -141,6 +141,9 @@ record the image ID and failed step, and keep the previous approved image availa
   `externalStorage: true` on creation to allocate a separate repository-checkpoint volume.
   Workspace files stay on the VPS disk; see [storage and lifecycle](../local-primary-storage.md)
   for checkpoint and replacement limits.
+- Local workspace and checkout bind mounts are checked against the Linux mount table, including
+  same-filesystem binds. Missing, stacked, unverifiable or unexpected mounts block recovery and
+  fencing rather than falling back to an unmounted directory.
 - For volume-backed workspaces, the worker pins the retained primary volume's identity and filesystem UUID and retires just
   compute on ordinary stop. Resume allocates a new generation and remounts the same volume.
   Permanent deletion requires all generations to stop and verifies provider identity and
