@@ -12,6 +12,8 @@ namespace Municode.Cli.Commands;
 public sealed partial class CliApplication
 {
     private static readonly TimeSpan DeployPollInterval = TimeSpan.FromSeconds(2);
+    internal TimeSpan DeployVerifyWindow { get; init; } = TimeSpan.FromSeconds(60);
+    internal TimeSpan DeployVerifyInterval { get; init; } = TimeSpan.FromSeconds(3);
 
     private sealed record DeployPublicCheck(string Endpoint, bool Passed);
 
@@ -223,17 +225,32 @@ public sealed partial class CliApplication
         const string capabilities = "/api/account/capabilities";
         const string runtimeConfig = "/runtime-config.json";
         var api = new UriBuilder("https", host.ApiHostname).Uri;
-        var checks = await Task.WhenAll(
-            ProbeAsync(host.ApiHostname, "/health"),
-            ProbeAsync(host.ApiHostname, "/health/ready", json => PropertyEquals(json, "status", "ready")),
-            CheckVersionAsync(),
-            ProbeAsync(host.ApiHostname, capabilities, json => json.TryGetProperty("password", out var password)
+        Func<Task<DeployPublicCheck>>[] probes =
+        [
+            () => ProbeAsync(host.ApiHostname, "/health"),
+            () => ProbeAsync(host.ApiHostname, "/health/ready", json => PropertyEquals(json, "status", "ready")),
+            CheckVersionAsync,
+            () => ProbeAsync(host.ApiHostname, capabilities, json => json.TryGetProperty("password", out var password)
                 && password.ValueKind is JsonValueKind.True or JsonValueKind.False
                 && json.TryGetProperty("bootstrapState", out var bootstrap) && bootstrap.ValueKind == JsonValueKind.String),
-            ProbeAsync(host.DashboardHostname, runtimeConfig, json =>
+            () => ProbeAsync(host.DashboardHostname, runtimeConfig, json =>
                 UrlEquals(json, "apiBaseUrl", api) && json.TryGetProperty("auth", out var auth)
-                && UrlEquals(auth, "origin", api) && UrlEquals(auth, "capabilitiesUrl", new Uri(api, capabilities))));
-        return checks;
+                && UrlEquals(auth, "origin", api) && UrlEquals(auth, "capabilitiesUrl", new Uri(api, capabilities)))
+        ];
+
+        // The dashboard and API can still be warming up right after maintenance exits, so failed checks are
+        // re-probed within a bounded window and only the last outcome per check is reported.
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var checks = new DeployPublicCheck[probes.Length];
+        var pending = Enumerable.Range(0, probes.Length).ToArray();
+        while (true)
+        {
+            var results = await Task.WhenAll(pending.Select(index => probes[index]()));
+            for (var i = 0; i < pending.Length; i++) checks[pending[i]] = results[i];
+            pending = pending.Where(index => !checks[index].Passed).ToArray();
+            if (pending.Length == 0 || elapsed.Elapsed + DeployVerifyInterval >= DeployVerifyWindow) return checks;
+            await Task.Delay(DeployVerifyInterval, ct);
+        }
 
         async Task<DeployPublicCheck> CheckVersionAsync()
         {

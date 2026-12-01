@@ -343,6 +343,36 @@ public sealed class CliDeployTests
     }
 
     [Fact]
+    public async Task PublicVerificationRetriesTransientFailuresWithinTheWindow()
+    {
+        using var fixture = new Fixture { RuntimeConfigFailures = 2 };
+        var (op, digest) = await fixture.PlanAsync();
+        Assert.Equal(CliExitCodes.Success, await fixture.Run("apply", op, "--approve", digest));
+        using var output = JsonDocument.Parse(fixture.Console.Messages.Last());
+        Assert.Empty(output.RootElement.GetProperty("blockers").EnumerateArray());
+        Assert.All(output.RootElement.GetProperty("publicChecks").EnumerateArray(),
+            check => Assert.True(check.GetProperty("passed").GetBoolean()));
+        Assert.Equal(3, fixture.RuntimeConfigCalls);
+        Assert.Equal(1, fixture.VersionCalls);
+    }
+
+    [Fact]
+    public async Task PublicVerificationReportsPersistentFailureAfterTheWindow()
+    {
+        using var fixture = new Fixture { RuntimeConfigFailures = int.MaxValue };
+        var (op, digest) = await fixture.PlanAsync();
+        Assert.Equal(CliExitCodes.ValidationError, await fixture.Run("apply", op, "--approve", digest));
+        using var output = JsonDocument.Parse(fixture.Console.Messages.Last());
+        Assert.Equal("committed", output.RootElement.GetProperty("hostOperation").GetProperty("phase").GetString());
+        Assert.Contains("/runtime-config.json", Assert.Single(output.RootElement.GetProperty("blockers").EnumerateArray()).GetString());
+        var checks = output.RootElement.GetProperty("publicChecks").EnumerateArray().ToArray();
+        Assert.Equal(4, checks.Count(check => check.GetProperty("passed").GetBoolean()));
+        Assert.True(fixture.RuntimeConfigCalls > 1);
+        Assert.Equal(1, fixture.VersionCalls);
+        Assert.Single(fixture.Executions);
+    }
+
+    [Fact]
     public void ApprovalDigestMatchesTheHostCanonicalJson()
     {
         // Digest produced by Python json.dumps(sort_keys=True,separators=(',',':'),ensure_ascii=True).
@@ -381,6 +411,9 @@ public sealed class CliDeployTests
         public int InstanceSshCalls => _instanceSsh.Calls.Count;
         public int StatusCalls { get; private set; }
         public bool StalePublicVersion { get; init; }
+        public int RuntimeConfigFailures { get; init; }
+        public int RuntimeConfigCalls { get; private set; }
+        public int VersionCalls { get; private set; }
         public bool CorruptBackup { get; init; }
         public bool HoldExecutionForPoll { get; init; }
         public bool FinishOnNextPoll { get; set; }
@@ -394,7 +427,11 @@ public sealed class CliDeployTests
             var environment = CliEnvironment.ForTests("https://unused.example.com", Root);
             var tokens = new TokenStore(environment);
             _app = new(Console, environment, tokens, new MunicodeApiClient(environment, tokens, _http),
-                new SeedRuntime(), this, _http, new SeedRelease(Cosign, new DeployHttp(this)));
+                new SeedRuntime(), this, _http, new SeedRelease(Cosign, new DeployHttp(this)))
+            {
+                DeployVerifyWindow = TimeSpan.FromMilliseconds(300),
+                DeployVerifyInterval = TimeSpan.FromMilliseconds(10)
+            };
         }
 
         public async Task RegisterAsync() =>
@@ -620,6 +657,8 @@ public sealed class CliDeployTests
                 else if (uri.Host == "console.example.com")
                 {
                     Assert.Equal("/runtime-config.json", uri.AbsolutePath);
+                    if (fixture.Phase == "committed" && ++fixture.RuntimeConfigCalls <= fixture.RuntimeConfigFailures)
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
                     content = new StringContent("""
                         {"apiBaseUrl":"https://api.example.com","auth":{"origin":"https://api.example.com",
                         "capabilitiesUrl":"https://api.example.com/api/account/capabilities"}}
@@ -629,6 +668,7 @@ public sealed class CliDeployTests
                 {
                     if (fixture.HealthUnavailable) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
                     var current = fixture.Phase == "committed" && !fixture.StalePublicVersion;
+                    if (fixture.Phase == "committed" && uri.AbsolutePath == "/health/version") fixture.VersionCalls++;
                     content = new StringContent(uri.AbsolutePath switch
                     {
                         "/health/version" => JsonSerializer.Serialize(new
