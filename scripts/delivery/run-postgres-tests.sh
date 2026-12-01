@@ -35,6 +35,8 @@ cleanup() {
       printf 'Failed to remove disposable PostgreSQL container; ID retained in %s.\n' "$cidfile" >&2
       exit_status=1
     fi
+  elif [[ -e "$cidfile" ]]; then
+    rm -f "$cidfile" || exit_status=1
   fi
   exit "$exit_status"
 }
