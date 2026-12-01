@@ -1581,12 +1581,113 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("first-boot")]
-    [InlineData("resumed-before")]
-    [InlineData("route-after-delete")]
-    public async Task NormalDeleteFencesOnlyANeverEnrolledLocalFirstBoot(string history)
+    [InlineData("provision", "failed")]
+    [InlineData("provision", "superseded")]
+    [InlineData("server-ready", "superseded")]
+    [InlineData("mount", "failed")]
+    public async Task UnenrolledStopFencesEveryPreEnrollmentStartStepAfterTheServerExists(string step, string status)
     {
-        var (workspace, vm, start) = await Seed("bootstrap");
+        var (workspace, vm, start) = await Seed(step);
+        vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        if (step != "mount")
+        {
+            // The retained volume is attached only by the attach step.
+            workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+            cloud.Volume = cloud.Volume! with { ServerId = null };
+        }
+        // A failed start is released to pending and superseded by the stop request.
+        start.Status = status == "failed" ? "failed" : "pending";
+        vm.Phase = "blocked"; vm.ErrorCode = "workspace_reconciliation_required";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        Assert.Equal(status, (await CurrentOperation(start.Id)).Status);
+        var stopId = (await CurrentVm(vm.Id)).OperationId!;
+        await Hop();
+        Assert.Equal("commit-delete", (await CurrentOperation(stopId)).Step);
+        for (var hop = 0; hop < 10 && (await CurrentOperation(stopId)).Status != "completed"; hop++)
+        {
+            if (cloud.DeletedServers.Count > 0) cloud.Volume = cloud.Volume! with { ServerId = null };
+            await Hop();
+        }
+
+        var stop = await CurrentOperation(stopId);
+        var stopped = await CurrentVm(vm.Id);
+        Assert.Equal(("completed", null), (stop.Status, stop.ErrorCode));
+        Assert.Contains(UnenrolledFence, stop.ProviderEvidenceJson);
+        Assert.Equal("stopped", stopped.Phase);
+        Assert.False(stopped.ComputeReserved);
+        Assert.Empty(runtime.Actions);
+        Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
+        Assert.Empty(cloud.DetachedVolumes);
+        Assert.Empty(cloud.DeletedVolumes);
+        var retained = await CurrentWorkspace(workspace.Id);
+        Assert.Equal(("volume-retained", "retained", null), (retained.ProviderVolumeId, retained.VolumeStatus, retained.VolumeAttachedVmId));
+    }
+
+    [Fact]
+    public async Task UnenrolledStopDoesNotFenceAStartThatReachedThePostEnrollmentSessionStep()
+    {
+        var (workspace, vm, start) = await Seed("session");
+        vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        start.Status = "failed"; vm.Phase = "blocked";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        var stopId = (await CurrentVm(vm.Id)).OperationId!;
+        await Processor().ProcessNextAsync(default);
+
+        var stop = await CurrentOperation(stopId);
+        Assert.NotEqual("commit-delete", stop.Step);
+        Assert.DoesNotContain(UnenrolledFence, stop.ProviderEvidenceJson ?? "");
+        Assert.NotEmpty(runtime.Actions);
+        Assert.Empty(cloud.DeletedServers);
+    }
+
+    [Theory]
+    [InlineData("allocate", 1, null)]
+    [InlineData("allocate", 0, "workspace_unenrolled_allocation_unconfirmed")]
+    [InlineData("allocate", 2, "workspace_unenrolled_allocation_unconfirmed")]
+    public async Task UnenrolledAllocationStopRecordsTheDiscoveredServerBeforeFencing(string step, int servers, string? blocker)
+    {
+        var (workspace, vm, start) = await Seed(step);
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "retained";
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        for (var index = 0; index < servers; index++)
+            cloud.Servers[index == 0 ? "server-owned" : "server-extra"] = cloud.Server(cloud.NextLabels) with { Id = index == 0 ? "server-owned" : "server-extra" };
+        start.Status = "failed"; vm.Phase = "blocked";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        var stopId = (await CurrentVm(vm.Id)).OperationId!;
+        for (var hop = 0; hop < 12 && (await CurrentOperation(stopId)).Status is "pending" or "running"; hop++)
+        {
+            if (cloud.DeletedServers.Count > 0) cloud.Volume = cloud.Volume! with { ServerId = null };
+            await Processor().ProcessNextAsync(default);
+        }
+
+        var stop = await CurrentOperation(stopId);
+        Assert.Empty(runtime.Actions);
+        if (blocker is not null)
+        {
+            Assert.Equal(("blocked", blocker), (stop.Status, stop.ErrorCode));
+            Assert.Empty(cloud.DeletedServers);
+            Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+            return;
+        }
+        Assert.Equal("completed", stop.Status);
+        Assert.Contains(UnenrolledFence, stop.ProviderEvidenceJson);
+        Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
+    [Theory]
+    [InlineData("first-boot", "bootstrap")]
+    [InlineData("first-boot", "provision")]
+    [InlineData("resumed-before", "bootstrap")]
+    [InlineData("route-after-delete", "bootstrap")]
+    public async Task NormalDeleteFencesOnlyANeverEnrolledLocalFirstBoot(string history, string step)
+    {
+        var (workspace, vm, start) = await Seed(step);
         workspace.StorageLayout = 3;
         workspace.ProviderVolumeId = null; workspace.VolumeFilesystemUuid = null;
         workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "local";

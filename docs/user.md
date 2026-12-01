@@ -197,7 +197,9 @@ pass exact ownership checks, and provider absence must still be confirmed.
 DigitalOcean and Vultr report deletion completion here by VPS absence, not by
 an independently tracked provider action.
 
-If bootstrap fails before enrollment on a workspace with external storage, a
+If the first start of a VM fails before enrollment after its VPS exists (during
+allocation, server readiness, stock image provisioning, SSH readiness, volume
+attach or mount, or bootstrap) on a workspace with external storage, a
 normal stop skips the unreachable runtime and fences the guest by deleting its
 exactly owned VPS. The retained volume is kept, compute quota is released, and
 the stop records `unenrolled_bootstrap_failure_fenced_by_server_delete`. The
@@ -205,7 +207,9 @@ workspace can then restart or be deleted normally. If the VPS or volume lacks
 exact ownership proof, the stop reports `workspace_unenrolled_ownership_unconfirmed`
 and deletes nothing. If no volume is recorded, it reports
 `workspace_unenrolled_volume_unrecorded`. A start records the volume before it
-creates the VPS, so this indicates a reconciliation gap.
+creates the VPS, so this indicates a reconciliation gap. If the start failed
+during allocation and exactly one owned VPS cannot be found, the stop reports
+`workspace_unenrolled_allocation_unconfirmed` and deletes nothing.
 
 A local-disk workspace (the default) keeps its data on the VPS disk, so stop
 never deletes that VPS. If the workspace's first VPS never enrolled, the
