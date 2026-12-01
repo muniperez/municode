@@ -252,6 +252,23 @@ public sealed class DevelopmentWorkspaceProviderTests
     }
 
     [Fact]
+    public async Task FirewallDeletionNamesServersStillListedInAppliedTo()
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse(JsonSerializer.Serialize(new { firewall = new { id = 601, name = "mc-devvm-test-g1", labels = Labels(),
+            applied_to = new object[] { new { type = "server", server = new { id = 178565646 } } } } }));
+        handler.QueueJsonResponse(JsonSerializer.Serialize(new { firewall = new { id = 601, name = "mc-devvm-test-g1", labels = Labels(),
+            applied_to = new object[] { new { type = "server", server = new { id = 1 } }, new { type = "label_selector", label_selector = new { selector = "x" } } } } }));
+        var client = Client(handler);
+
+        var named = await Assert.ThrowsAsync<WorkspaceFirewallAttachedException>(() => client.DeleteWorkspaceFirewallAsync("601", Labels(), default));
+        Assert.Equal(["178565646"], named.ServerIds);
+        var unnamed = await Assert.ThrowsAsync<WorkspaceFirewallAttachedException>(() => client.DeleteWorkspaceFirewallAsync("601", Labels(), default));
+        Assert.Null(unnamed.ServerIds);
+        Assert.DoesNotContain(handler.RecordedRequests, request => request.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
     public async Task FirewallAllowsOnlyManagementSshAndBoundedEgressProtocols()
     {
         var handler = new TestHttpMessageHandler();

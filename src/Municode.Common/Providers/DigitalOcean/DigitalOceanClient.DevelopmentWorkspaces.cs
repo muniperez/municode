@@ -216,7 +216,7 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         var name = FirewallName(labels);
         return (await DoListAsync("firewalls", "firewalls", ct)).Select(ReadFirewall)
             .Where(firewall => firewall.Name == name)
-            .Select(firewall => new WorkspaceCloudFirewall(firewall.Id, firewall.Name, firewall.Attached, labels)).ToArray();
+            .Select(firewall => new WorkspaceCloudFirewall(firewall.Id, firewall.Name, firewall.Attached, labels, firewall.DropletIds)).ToArray();
     }
 
     public async Task<WorkspaceCloudFirewall> CreateWorkspaceFirewallAsync(string name, IReadOnlyList<string> managementAddresses,
@@ -254,8 +254,10 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         if (firewall.Name != FirewallName(labels))
             throw new InvalidOperationException("Workspace provider ownership does not match the recorded resource identity.");
         var tag = FirewallTag(labels);
-        if (firewall.Attached != 0 || (await DoListAsync("droplets", "droplets?tag_name=" + Uri.EscapeDataString(tag), ct)).Count != 0)
-            throw new InvalidOperationException("Workspace firewall still protects a server.");
+        var tagged = await DoListAsync("droplets", "droplets?tag_name=" + Uri.EscapeDataString(tag), ct);
+        if (firewall.Attached != 0 || tagged.Count != 0)
+            throw new WorkspaceFirewallAttachedException(
+                firewall.DropletIds.Concat(tagged.Select(droplet => DoJsonId(droplet.GetProperty("id")))).Distinct().ToArray());
         using (var deleted = await DoRequestAsync(HttpMethod.Delete, "firewalls/" + DoUuid(id), null, ct)) { }
         using (var tagDeleted = await DoRequestAsync(HttpMethod.Delete, "tags/" + Uri.EscapeDataString(tag), null, ct)) { }
     }
@@ -269,7 +271,10 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         return new("actions", DoJsonId(doc!.RootElement.GetProperty("action").GetProperty("id")), "running");
     }
 
-    private sealed record DoFirewall(string Id, string Name, int Attached, IReadOnlyList<string> Tags);
+    private sealed record DoFirewall(string Id, string Name, IReadOnlyList<string> DropletIds, IReadOnlyList<string> Tags)
+    {
+        public int Attached => DropletIds.Count;
+    }
 
     private async Task<DoFirewall?> GetFirewallAsync(string id, CancellationToken ct)
     {
@@ -279,7 +284,8 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
 
     private static DoFirewall ReadFirewall(JsonElement value) =>
         new(value.GetProperty("id").GetString()!, value.GetProperty("name").GetString()!,
-            value.TryGetProperty("droplet_ids", out var ids) && ids.ValueKind == JsonValueKind.Array ? ids.GetArrayLength() : 0,
+            value.TryGetProperty("droplet_ids", out var ids) && ids.ValueKind == JsonValueKind.Array
+                ? ids.EnumerateArray().Select(DoJsonId).ToArray() : [],
             Tags(value));
 
     private static string FirewallName(IReadOnlyDictionary<string, string> labels) => "muw-" + WorkspaceOwnership.Digest(labels);

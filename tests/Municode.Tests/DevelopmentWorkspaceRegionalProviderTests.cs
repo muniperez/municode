@@ -580,7 +580,8 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
 
         var inUse = new TestHttpMessageHandler();
         inUse.QueueJsonResponse(FirewallGroup(instances: 1));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Vultr(inUse).DeleteWorkspaceFirewallAsync("fw-owned", ComputeLabels(), default));
+        var attached = await Assert.ThrowsAsync<WorkspaceFirewallAttachedException>(() => Vultr(inUse).DeleteWorkspaceFirewallAsync("fw-owned", ComputeLabels(), default));
+        Assert.Null(attached.ServerIds);
         Assert.Single(inUse.RecordedRequests);
     }
 

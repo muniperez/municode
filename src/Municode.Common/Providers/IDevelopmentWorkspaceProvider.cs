@@ -16,8 +16,17 @@ public sealed record WorkspaceCloudImage(
     IReadOnlyDictionary<string, string> Labels, int? ProviderOsId = null, string? ProviderArchitecture = null,
     string? ProviderStatus = null);
 
+// AttachedServerIds is null when the provider cannot name every attachment (for example a label selector).
 public sealed record WorkspaceCloudFirewall(
-    string Id, string Name, int AttachedServers, IReadOnlyDictionary<string, string> Labels);
+    string Id, string Name, int AttachedServers, IReadOnlyDictionary<string, string> Labels,
+    IReadOnlyList<string>? AttachedServerIds = null);
+
+/// <summary>A workspace firewall still lists attached servers; ServerIds is null when they cannot all be named.</summary>
+public sealed class WorkspaceFirewallAttachedException(IReadOnlyList<string>? serverIds)
+    : InvalidOperationException("Workspace firewall still protects a server.")
+{
+    public IReadOnlyList<string>? ServerIds { get; } = serverIds;
+}
 
 public sealed record WorkspaceCloudAllocation(WorkspaceCloudServer Server, WorkspaceCloudAction Action);
 public sealed record WorkspaceCloudVolumeAllocation(

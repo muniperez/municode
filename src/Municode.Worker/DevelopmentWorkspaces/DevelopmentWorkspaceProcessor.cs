@@ -65,6 +65,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public WorkspaceCloudAction? ForceAction { get; set; }
         public AbsenceObservation? DeleteAbsence { get; set; }
         public OwnershipReadback? OwnershipReadback { get; set; }
+        public FirewallDetach? FirewallDetach { get; set; }
         public string? ForceVolumeId { get; set; }
         public bool ForceVolumeDone { get; set; }
         public bool RepositoryCredentialRevoked { get; set; }

@@ -1753,6 +1753,121 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
     }
 
+    [Theory]
+    [InlineData("released")]
+    [InlineData("live-server")]
+    [InlineData("timeout")]
+    public async Task NormalLocalDeleteWaitsForFirewallToReleaseDeletedServer(string scenario)
+    {
+        var (workspace, vm, start) = await Seed("bootstrap");
+        workspace.StorageLayout = 3;
+        workspace.ProviderVolumeId = null; workspace.VolumeFilesystemUuid = null;
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "local";
+        cloud.Volume = null; cloud.RejectVolumeApis = true;
+        vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        cloud.AllowProvisioning = true;
+        // Hetzner keeps a deleted server in the firewall's applied_to for minutes after the server is gone.
+        IReadOnlyList<string> attached = scenario == "live-server" ? ["server-owned", "server-foreign"] : ["server-owned"];
+        if (scenario == "live-server")
+            cloud.Servers["server-foreign"] = cloud.Server(new Dictionary<string, string> { ["managed-by"] = "someone-else" }) with { Id = "server-foreign" };
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "synthetic", attached.Count, cloud.NextLabels, attached);
+        cloud.FirewallReleaseLag = scenario == "released" ? 3 : 1000;
+        start.Status = "failed"; vm.Phase = "blocked";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        Assert.Equal("workspace_unenrolled_delete_required", (await StopUntilSettled(vm.Id)).ErrorCode);
+        await lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default);
+        var deleteId = (await CurrentVm(vm.Id)).OperationId!;
+        for (var hop = 0; hop < 10 && (await CurrentOperation(deleteId)).Step != "delete-local-network"; hop++)
+            await Processor().ProcessNextAsync(default);
+        Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
+
+        DevelopmentWorkspaceOperation operation = default!;
+        for (var poll = 0; poll < 3; poll++)
+        {
+            Assert.True(await Processor().ProcessNextAsync(default));
+            operation = await CurrentOperation(deleteId);
+            if (scenario == "live-server") break;
+            Assert.Equal(("pending", "delete-local-network", "workspace_firewall_detach_pending"),
+                (operation.Status, operation.Step, operation.ErrorCode));
+            Assert.Contains("firewall-owned", operation.ErrorMessage);
+            Assert.Empty(cloud.DeletedFirewalls);
+            Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+            clock.Advance(TimeSpan.FromSeconds(scenario == "timeout" ? 400 : 60));
+        }
+
+        if (scenario == "released")
+        {
+            Assert.True(await Processor().ProcessNextAsync(default));
+            operation = await CurrentOperation(deleteId);
+            Assert.Equal(("completed", "provider-absence-confirmed", null), (operation.Status, operation.Step, operation.ErrorCode));
+            Assert.Equal("firewall-owned", Assert.Single(cloud.DeletedFirewalls));
+            Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+            Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
+            return;
+        }
+        for (var retry = 0; retry < 10 && operation.Status != "failed"; retry++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(10));
+            await Processor().ProcessNextAsync(default);
+            operation = await CurrentOperation(deleteId);
+        }
+        Assert.Equal(("failed", "workspace_delete_reconciliation_required"), (operation.Status, operation.ErrorCode));
+        Assert.Contains("firewall-owned", cloud.Firewalls.Keys);
+        Assert.Empty(cloud.DeletedFirewalls);
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
+    [Fact]
+    public async Task StopCleanupWaitsForFirewallToReleaseDeletedServer()
+    {
+        var (workspace, vm, operation) = await SeedStop("cleanup");
+        cloud.Servers.Remove("server-owned");
+        cloud.Volume = cloud.Volume! with { ServerId = null };
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 1, ComputeLabels(workspace, vm), ["server-owned"]);
+        cloud.FirewallReleaseLag = 2;
+
+        for (var poll = 0; poll < 2; poll++)
+        {
+            await Hop("cleanup");
+            var pending = await CurrentOperation(operation.Id);
+            Assert.Equal(("pending", "workspace_firewall_detach_pending"), (pending.Status, pending.ErrorCode));
+            Assert.Empty(cloud.DeletedFirewalls);
+            Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+        }
+        await Hop("stopped");
+        Assert.Equal(("completed", null), ((await CurrentOperation(operation.Id)).Status, (await CurrentOperation(operation.Id)).ErrorCode));
+        Assert.Equal("firewall-owned", Assert.Single(cloud.DeletedFirewalls));
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
+    [Fact]
+    public async Task ForceDeleteWaitsForFirewallToReleaseDeletedServer()
+    {
+        var (workspace, vm, _) = await SeedForceDeleteAsync(externalStorage: false);
+        cloud.AllowProvisioning = true;
+        cloud.RejectVolumeApis = true;
+        var labels = ComputeLabels(workspace, vm);
+        cloud.Servers["server-owned"] = cloud.Server(labels);
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "owned", 1, labels, ["server-owned"]);
+        cloud.FirewallReleaseLag = 4;
+        await lifecycle.ForceDeleteAsync(workspace.Id, "org", "operator", default);
+        var operationId = (await CurrentVm(vm.Id)).OperationId!;
+        var waited = false;
+        for (var attempt = 0; attempt < 40 && (await CurrentOperation(operationId)).Status != "completed"; attempt++)
+        {
+            Assert.True(await Processor().ProcessNextAsync(default));
+            var operation = await CurrentOperation(operationId);
+            Assert.NotEqual("failed", operation.Status);
+            waited |= operation.ErrorCode == "workspace_firewall_detach_pending";
+        }
+        Assert.True(waited);
+        Assert.Equal("completed", (await CurrentOperation(operationId)).Status);
+        Assert.Equal("firewall-owned", Assert.Single(cloud.DeletedFirewalls));
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
     [Fact]
     public async Task UnenrolledEphemeralStopStaysBlockedWithoutRuntimeCalls()
     {
@@ -3802,8 +3917,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         }
         public Task<IReadOnlyList<WorkspaceCloudFirewall>> FindWorkspaceFirewallsAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct) =>
             AllowProvisioning
-                ? Task.FromResult<IReadOnlyList<WorkspaceCloudFirewall>>(Firewalls.Values.Where(x =>
-                    labels.All(label => x.Labels.TryGetValue(label.Key, out var value) && value == label.Value)).ToArray())
+                ? Task.FromResult<IReadOnlyList<WorkspaceCloudFirewall>>(Firewalls.Values.ToArray().Where(x =>
+                    labels.All(label => x.Labels.TryGetValue(label.Key, out var value) && value == label.Value)).Select(ReadFirewall).ToArray())
                 : throw new InvalidOperationException("Firewall lookup was not expected in this stage.");
         public async Task<WorkspaceCloudFirewall> CreateWorkspaceFirewallAsync(string name, IReadOnlyList<string> managementAddresses,
             IReadOnlyDictionary<string, string> labels, CancellationToken ct)
@@ -3814,12 +3929,22 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             if (BeforeFirewallCreate is not null) await BeforeFirewallCreate();
             return firewall;
         }
+        // Mirrors Hetzner: a firewall keeps listing a deleted server in applied_to for this many further reads.
+        public int? FirewallReleaseLag { get; set; }
+        private WorkspaceCloudFirewall ReadFirewall(WorkspaceCloudFirewall firewall)
+        {
+            if (FirewallReleaseLag is null || firewall.AttachedServerIds is not { Count: > 0 } ids || ids.Any(Servers.ContainsKey))
+                return firewall;
+            if (FirewallReleaseLag-- > 0) return firewall;
+            return Firewalls[firewall.Id] = firewall with { AttachedServers = 0, AttachedServerIds = [] };
+        }
         public Task DeleteWorkspaceFirewallAsync(string id, IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {
             if (Firewalls.TryGetValue(id, out var firewall))
             {
                 WorkspaceOwnership.Require(firewall.Labels, labels);
-                if (firewall.AttachedServers != 0) throw new InvalidOperationException("Workspace firewall still protects a server.");
+                firewall = ReadFirewall(firewall);
+                if (firewall.AttachedServers != 0) throw new WorkspaceFirewallAttachedException(firewall.AttachedServerIds);
                 Firewalls.Remove(id);
             }
             DeletedFirewalls.Add(id);

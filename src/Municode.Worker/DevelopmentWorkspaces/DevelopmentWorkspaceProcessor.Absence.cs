@@ -19,6 +19,14 @@ public sealed partial class DevelopmentWorkspaceProcessor
         public DateTimeOffset Since { get; set; }
     }
 
+    private sealed class FirewallDetach
+    {
+        public string FirewallId { get; set; } = "";
+        public DateTimeOffset Since { get; set; }
+    }
+
+    private const string FirewallDetachPending = "workspace_firewall_detach_pending";
+
     private const string OwnershipReadbackPending = "workspace_delete_ownership_readback_pending";
 
     // DigitalOcean and Vultr have no tracked delete action; completion is inferred from the resource disappearing.
@@ -94,6 +102,50 @@ public sealed partial class DevelopmentWorkspaceProcessor
         await SaveAsync(op, evidence, step, null, ct, blocker: new DrainBlocker(OwnershipReadbackPending,
             $"Recorded provider server {server.Id} is visible without ownership tags, as happens while a provider deletion is in progress. " +
             "Waiting for it to disappear; nothing was deleted."));
+        return true;
+    }
+
+    /// <summary>
+    /// Deletes an exact-owned workspace firewall. Returns false after durably saving a bounded wait when the provider
+    /// still lists only servers that are confirmed absent, as Hetzner does for minutes after a server deletion.
+    /// </summary>
+    private async Task<bool> DeleteWorkspaceFirewallAsync(IDevelopmentWorkspaceProvider cloud, DevelopmentWorkspaceOperation op,
+        Evidence evidence, string firewallId, IReadOnlyDictionary<string, string> labels, string step, CancellationToken ct)
+    {
+        try
+        {
+            await cloud.DeleteWorkspaceFirewallAsync(firewallId, labels, ct);
+        }
+        catch (WorkspaceFirewallAttachedException attached)
+        {
+            if (await AwaitFirewallDetachAsync(cloud, op, evidence, firewallId, attached.ServerIds, step, ct)) return false;
+            throw;
+        }
+        evidence.FirewallDetach = null;
+        return true;
+    }
+
+    /// <summary>
+    /// Waits (bounded) while a firewall lists attached servers that are all confirmed absent by ID. Nothing is detached:
+    /// a live, unnamed or timed-out attachment returns false so the caller keeps its terminal guard.
+    /// </summary>
+    private async Task<bool> AwaitFirewallDetachAsync(IDevelopmentWorkspaceProvider cloud, DevelopmentWorkspaceOperation op,
+        Evidence evidence, string firewallId, IReadOnlyList<string>? serverIds, string step, CancellationToken ct)
+    {
+        if (serverIds is not { Count: > 0 }) return false;
+        foreach (var serverId in serverIds)
+            if (await cloud.GetWorkspaceServerAsync(serverId, ct) is not null) return false;
+        var detach = evidence.FirewallDetach;
+        if (detach is null || detach.FirewallId != firewallId)
+            detach = evidence.FirewallDetach = new() { FirewallId = firewallId, Since = Now };
+        if (Now - detach.Since >= TimeSpan.FromSeconds(options.Value.FirewallDetachTimeoutSeconds))
+        {
+            evidence.FirewallDetach = null;
+            return false;
+        }
+        await SaveAsync(op, evidence, step, null, ct, blocker: new DrainBlocker(FirewallDetachPending,
+            $"Provider firewall {firewallId} still lists deleted server(s) {string.Join(", ", serverIds)}. " +
+            "Waiting for the provider to release it; nothing was detached."));
         return true;
     }
 }

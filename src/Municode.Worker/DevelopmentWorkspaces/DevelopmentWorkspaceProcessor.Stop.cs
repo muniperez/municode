@@ -282,7 +282,9 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     if (preserved.ServerId is not null) throw new InvalidOperationException("The retained volume still has an attached writer.");
                 }
                 if (vm.ProviderIpId is not null) await cloud.DeleteWorkspacePrimaryIpAsync(vm.ProviderIpId, ComputeLabels(workspace, vm), ct);
-                if (vm.ProviderFirewallId is not null) await cloud.DeleteWorkspaceFirewallAsync(vm.ProviderFirewallId, ComputeLabels(workspace, vm), ct);
+                if (vm.ProviderFirewallId is not null && !await DeleteWorkspaceFirewallAsync(
+                        cloud, op, evidence, vm.ProviderFirewallId, ComputeLabels(workspace, vm), op.Step, ct))
+                    break;
                 await tunnels.RemoveAsync(vm.Id, vm.Generation, ct);
                 RepositoryRenewals.TryRemove((vm.Id, vm.Generation), out _);
                 RepositoryCredentialLocks.TryRemove((vm.Id, vm.Generation), out _);
