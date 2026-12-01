@@ -48,8 +48,12 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     // Even a Ready guest does not prove a timed-out bootstrap cannot later restart services.
                     // A local-only stop must keep the VPS disk that holds the workspace data, and an ephemeral
                     // stop without a Git-save receipt would break its saved-source recovery chain.
-                    await BlockStopAsync(op, evidence, "workspace_unenrolled_data_unconfirmed",
-                        "Bootstrap did not enroll this VM. Its data and provider resources remain reserved; reconcile them before destructive cleanup.", ct);
+                    if (LocalOnly(workspace, vm) && await lifecycle.IsNeverEnrolledLocalPrimaryAsync(vm, ct))
+                        await BlockStopAsync(op, evidence, "workspace_unenrolled_delete_required",
+                            "Bootstrap did not enroll this workspace's first VPS, so its local disk holds no workspace data. Stop keeps that disk; delete the workspace to remove the VPS and release its quota.", ct);
+                    else
+                        await BlockStopAsync(op, evidence, "workspace_unenrolled_data_unconfirmed",
+                            "Bootstrap did not enroll this VM. Its data and provider resources remain reserved; reconcile them before destructive cleanup.", ct);
                     break;
                 }
                 if (vm.Phase == "blocked")
@@ -232,7 +236,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     throw new InvalidOperationException("There is no durable deletion intent and quiescence proof for this generation.");
                 if (!fenced && vm.Kind == "primary" && workspace.StorageLayout == 2)
                 {
-                    using var quiesced = JsonDocument.Parse(vm.QuiescenceReceipt);
+                    using var quiesced = JsonDocument.Parse(vm.QuiescenceReceipt!);
                     if (!HasFinalCheckpoint(quiesced.RootElement, vm, op, workspace))
                         throw new InvalidOperationException("The primary has no final checkout checkpoint on its retained volume.");
                 }
@@ -290,7 +294,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
         }
     }
 
-    private const string UnenrolledBootstrapFence = "unenrolled_bootstrap_failure_fenced_by_server_delete";
+    private const string UnenrolledBootstrapFence = DevelopmentWorkspaceService.UnenrolledBootstrapFence;
 
     // Never-enrolled, non-local primary generation: the guest may still be running a stale bootstrap, so no runtime
     // call can prove quiescence. Deleting the exact-owned server is the fence; its retained volume is never
@@ -300,6 +304,13 @@ public sealed partial class DevelopmentWorkspaceProcessor
     {
         static bool Owns(IReadOnlyDictionary<string, string> actual, IReadOnlyDictionary<string, string> expected) =>
             expected.All(pair => actual.TryGetValue(pair.Key, out var value) && value == pair.Value);
+        // The start's volume step records the volume before any server exists, so this is a reconciliation gap.
+        if (workspace.ProviderVolumeId is null)
+        {
+            await BlockStopAsync(op, evidence, "workspace_unenrolled_volume_unrecorded",
+                "Bootstrap did not enroll this VM and the workspace has no recorded retained volume. Nothing was deleted; resources remain reserved for operator reconciliation.", ct);
+            return;
+        }
         var server = await cloud.GetWorkspaceServerAsync(vm.ProviderServerId!, ct);
         var owned = server is null || (server.Id == vm.ProviderServerId && Owns(server.Labels, ComputeLabels(workspace, vm)));
         if (owned)

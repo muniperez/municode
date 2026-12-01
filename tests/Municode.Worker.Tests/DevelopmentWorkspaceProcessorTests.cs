@@ -1512,7 +1512,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     [InlineData(1, 1, null, null)]
     [InlineData(2, 1, null, null)]
     [InlineData(2, 2, null, null)]
-    [InlineData(3, 1, null, "workspace_unenrolled_data_unconfirmed")]
+    [InlineData(1, 1, "unrecorded", "workspace_unenrolled_volume_unrecorded")]
+    [InlineData(3, 1, null, "workspace_unenrolled_delete_required")]
     [InlineData(3, 2, null, "workspace_unenrolled_data_unconfirmed")]
     public async Task UnenrolledBootstrapStopFencesOnlyExactlyOwnedNonLocalPrimaries(int layout, int generation, string? mismatch, string? blocker)
     {
@@ -1549,6 +1550,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             cloud.Servers["server-owned"] = cloud.Servers["server-owned"] with { Labels = new Dictionary<string, string>(cloud.NextLabels) { ["workspace"] = "other" } };
         if (mismatch == "volume")
             cloud.Volume = cloud.Volume! with { Labels = new Dictionary<string, string>(cloud.Volume.Labels) { ["workspace"] = "other" } };
+        if (mismatch == "unrecorded") workspace.ProviderVolumeId = null;
         start.Status = "failed";
         vm.Phase = "blocked";
         await db.SaveChangesAsync();
@@ -1576,6 +1578,78 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Equal("volume-retained", cloud.Volume!.Id);
         Assert.Null(cloud.Volume.ServerId);
         Assert.Equal("retained", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
+    }
+
+    [Theory]
+    [InlineData("first-boot")]
+    [InlineData("resumed-before")]
+    [InlineData("route-after-delete")]
+    public async Task NormalDeleteFencesOnlyANeverEnrolledLocalFirstBoot(string history)
+    {
+        var (workspace, vm, start) = await Seed("bootstrap");
+        workspace.StorageLayout = 3;
+        workspace.ProviderVolumeId = null; workspace.VolumeFilesystemUuid = null;
+        workspace.VolumeAttachedVmId = null; workspace.VolumeStatus = "local";
+        cloud.Volume = null; cloud.RejectVolumeApis = true;
+        vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        cloud.AllowProvisioning = true;
+        cloud.Firewalls["firewall-owned"] = new("firewall-owned", "synthetic", 0, cloud.NextLabels);
+        if (history == "resumed-before")
+            db.DevelopmentWorkspaceOperations.Add(new DevelopmentWorkspaceOperation
+            {
+                Id = "earlier-resume", WorkspaceId = workspace.Id, VmId = vm.Id, Generation = vm.Generation,
+                Kind = "resume-local", Step = "session", Status = "completed", PlanId = start.PlanId,
+                ProviderAccountId = start.ProviderAccountId, Region = start.Region, Sku = start.Sku, ImageId = start.ImageId,
+                ProviderImage = start.ProviderImage, ImageManifestSha256 = start.ImageManifestSha256,
+                ComputeHourlyRate = start.ComputeHourlyRate, CreatedAt = clock.GetUtcNow(), UpdatedAt = clock.GetUtcNow()
+            });
+        start.Status = "failed"; vm.Phase = "blocked";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+
+        var stop = await StopUntilSettled(vm.Id);
+        Assert.Equal("blocked", stop.Status);
+        Assert.Equal(history == "resumed-before" ? "workspace_unenrolled_data_unconfirmed" : "workspace_unenrolled_delete_required", stop.ErrorCode);
+        Assert.Empty(cloud.DeletedServers);
+        if (history == "resumed-before")
+        {
+            var refused = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() => lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default));
+            Assert.Equal("workspace_delete_requires_stop", refused.Code);
+            Assert.Empty(runtime.Actions);
+            return;
+        }
+
+        await lifecycle.DeleteAsync(workspace.Id, "org", true, "actor", default);
+        var deleteId = (await CurrentVm(vm.Id)).OperationId!;
+        if (history == "route-after-delete")
+        {
+            db.DevelopmentWorkspaceGatewayRoutes.Add(new()
+            {
+                Id = "late-route", OrganizationId = "org", WorkspaceId = workspace.Id, VmId = vm.Id, Generation = vm.Generation,
+                Service = "web", LoopbackPort = 8080, RegisteredAt = clock.GetUtcNow(), ExpiresAt = clock.GetUtcNow().AddMinutes(30)
+            });
+            await db.SaveChangesAsync();
+        }
+        for (var hop = 0; hop < 10 && (await CurrentOperation(deleteId)).Status is "pending" or "running"; hop++)
+            await Processor().ProcessNextAsync(default);
+
+        var deleted = await CurrentOperation(deleteId);
+        Assert.Empty(runtime.Actions);
+        if (history == "route-after-delete")
+        {
+            Assert.Equal("workspace_unenrolled_data_unconfirmed", deleted.ErrorCode);
+            Assert.Empty(cloud.DeletedServers);
+            Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+            return;
+        }
+        Assert.Equal(("completed", "provider-absence-confirmed"), (deleted.Status, deleted.Step));
+        Assert.Contains(UnenrolledFence, deleted.ProviderEvidenceJson);
+        Assert.Equal("server-owned", Assert.Single(cloud.DeletedServers));
+        Assert.Contains("ip-owned", cloud.DeletedIps);
+        Assert.Contains("firewall-owned", cloud.DeletedFirewalls);
+        Assert.False((await CurrentVm(vm.Id)).ComputeReserved);
+        Assert.Equal("deleted", (await CurrentWorkspace(workspace.Id)).VolumeStatus);
     }
 
     [Fact]

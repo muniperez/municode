@@ -41,7 +41,14 @@ public sealed partial class DevelopmentWorkspaceService
             }
 
             await WorkspaceMaintenanceMode.RequireAdmissionAsync(db, ct);
-            if (workspace.Vms.Any(vm => vm.Phase != "stopped" || vm.DesiredState != "stopped"
+            // A blocked stop of a local-only primary whose first boot never enrolled: its disk holds no
+            // workspace data, so deleting the exact-owned VPS is the fence.
+            var fence = workspace.StorageLayout == 3 && primary.Phase == "blocked" && primary.DesiredState == "stopped"
+                && primary.ComputeReserved && primary.ProviderServerId is not null && primary.OperationId is not null
+                && await db.DevelopmentWorkspaceOperations.AnyAsync(x => x.Id == primary.OperationId && x.VmId == primary.Id
+                    && x.Kind == "stop" && x.Status == "blocked" && x.Generation == primary.Generation, ct)
+                && await IsNeverEnrolledLocalPrimaryAsync(primary, ct);
+            if (workspace.Vms.Any(vm => (vm.Phase != "stopped" && !(fence && vm.Id == primary.Id)) || vm.DesiredState != "stopped"
                     || vm.StartAfterStop || vm.GatewayReady
                     || (!(workspace.StorageLayout == 3 && vm.Kind == DevelopmentWorkspaceVmKinds.Primary)
                         && (vm.ComputeReserved || vm.ProviderServerId is not null || vm.ProviderIpId is not null
@@ -50,7 +57,7 @@ public sealed partial class DevelopmentWorkspaceService
                 || await db.DevelopmentWorkspaceOperations.AnyAsync(x => x.WorkspaceId == workspaceId
                     && (x.Status == "running" || x.Status == "pending"), ct))
                 throw Conflict("workspace_delete_requires_stop", "Stop all workspace VMs and wait for cleanup to finish before permanently deleting the workspace.");
-            if (workspace.StorageLayout == 3 && primary.Generation > 0
+            if (workspace.StorageLayout == 3 && primary.Generation > 0 && !fence
                 && (primary.ProviderServerId is null || !primary.ComputeReserved
                     || primary.QuiescedGeneration != primary.Generation || primary.QuiescedOperationId is null
                     || string.IsNullOrWhiteSpace(primary.QuiescenceReceipt)))
@@ -61,8 +68,11 @@ public sealed partial class DevelopmentWorkspaceService
 
             var operation = AddOperation(workspace, primary, "delete-workspace");
             operation.ProviderResourceId = workspace.ProviderVolumeId;
-            operation.ProviderEvidenceJson = JsonSerializer.Serialize(new { requestedBy = actorId, requestedAt = Now });
+            operation.ProviderEvidenceJson = fence
+                ? JsonSerializer.Serialize(new { requestedBy = actorId, requestedAt = Now, computeFence = UnenrolledBootstrapFence })
+                : JsonSerializer.Serialize(new { requestedBy = actorId, requestedAt = Now });
             workspace.VolumeStatus = "deleting";
+            if (fence) { primary.ErrorCode = null; primary.ErrorMessage = null; }
             primary.Phase = "deleting"; Touch(primary); Touch(workspace);
             return workspace;
         }, ct);
