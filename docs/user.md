@@ -197,6 +197,12 @@ pass exact ownership checks, and provider absence must still be confirmed.
 DigitalOcean and Vultr report deletion completion here by VPS absence, not by
 an independently tracked provider action.
 
+If bootstrap fails before enrollment, a normal stop may report
+`workspace_unenrolled_data_unconfirmed`: the VPS and any data remain reserved
+and billed because missing enrollment does not prove that the disk is empty.
+An operator must reconcile the data and provider resources; force deletion is
+destructive and requires explicit confirmation.
+
 To opt into a separately billed retained volume, choose **Customize → Use
 external storage** in the create dialog, or pass `--external-storage --volume-gb
 20` to `municode workspaces create`. Without opt-in, `--volume-gb` is ignored and
