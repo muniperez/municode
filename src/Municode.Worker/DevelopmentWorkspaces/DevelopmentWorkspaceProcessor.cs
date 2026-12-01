@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -10,6 +11,7 @@ using Municode.Common.Providers;
 using Municode.Common.Providers.DigitalOcean;
 using Municode.Common.Providers.Hetzner;
 using Municode.Common.Services;
+using Renci.SshNet.Common;
 
 namespace Municode.Worker.DevelopmentWorkspaces;
 
@@ -37,6 +39,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public int? DigitalOceanFailureStatus { get; set; }
         public string? DigitalOceanFailureReason { get; set; }
         public string? DigitalOceanFailureStep { get; set; }
+        public string? BootstrapFailureCategory { get; set; }
         public bool ReconcileRequested { get; set; }
         public DateTimeOffset? SshReadinessDeadline { get; set; }
         public DateTimeOffset? SshReadyAt { get; set; }
@@ -159,6 +162,17 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                         operationEvidence.DigitalOceanFailureStep = op.Step;
                         op.ProviderEvidenceJson = JsonSerializer.Serialize(operationEvidence, Json);
                     }
+                    if (op.Kind == "start" && op.Step == "bootstrap" && operationEvidence is not null)
+                    {
+                        operationEvidence.BootstrapFailureCategory = error switch
+                        {
+                            BootstrapRefusedException => "supervisor_refused",
+                            SshException or SocketException or IOException or TimeoutException or HttpRequestException => "transport",
+                            InvalidOperationException => "invalid_runtime_state",
+                            _ => "other"
+                        };
+                        op.ProviderEvidenceJson = JsonSerializer.Serialize(operationEvidence, Json);
+                    }
                     var createDenial = op.Kind == "start"
                         ? HetznerWorkspaceCreateDeniedException.Describe(operationEvidence?.HetznerCreateDenial) : null;
                     var digitalOceanDetail = op.Kind == "start" && operationEvidence?.DigitalOceanFailureStep == op.Step
@@ -231,6 +245,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
             throw new InvalidOperationException("Workspace supervisor refused the action.");
         return response.GetProperty("result").Clone();
     }
+
+    private sealed class BootstrapRefusedException : Exception { }
 
     private async Task<bool> WaitActionsAsync(IDevelopmentWorkspaceProvider cloud, Evidence evidence, CancellationToken ct)
     {
@@ -464,11 +480,14 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 if (evidence.GitRecovery is null) await RefreshRepositoryCredentialAsync(vm, ct, force: true);
                 var endpoint = new Uri(new Uri(options.Value.ApiBaseUrl.TrimEnd('/') + "/"), "api/development-workspaces/runtime/enroll");
                 if (endpoint.Scheme != "https") throw new InvalidOperationException("VM enrollment requires public authenticated HTTPS.");
-                Result(await runtime.BootstrapAsync(Target(vm), RuntimeConfig(workspace, vm, evidence), new
+                var bootstrapReply = await runtime.BootstrapAsync(Target(vm), RuntimeConfig(workspace, vm, evidence), new
                 {
                     url = endpoint.AbsoluteUri, token = identity.EnrollmentToken, vmId = vm.Id, generation = vm.Generation,
                     operationId = op.Id, expiresAt = vm.EnrollmentTokenExpiresAt!.Value.ToUnixTimeSeconds()
-                }, ct));
+                }, ct);
+                if (bootstrapReply.TryGetProperty("ok", out var bootstrapOk) && bootstrapOk.ValueKind == JsonValueKind.False)
+                    throw new BootstrapRefusedException();
+                Result(bootstrapReply);
                 await SaveAsync(op, evidence, "session", (_, machine, owner) => FinishBootstrap(machine, owner, evidence), ct); break;
             case "session":
                 await RefreshRuntimeAsync(workspace, vm, op.Id, ct);

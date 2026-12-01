@@ -1384,6 +1384,89 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task FailedBootstrapStopPreservesUnenrolledVmAndItsRetainedDataWithoutRuntimeCalls()
+    {
+        var (workspace, vm, start) = await Seed("bootstrap");
+        vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
+        vm.EnrollmentTokenExpiresAt = clock.GetUtcNow().AddMinutes(30);
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        runtime.Enroll = (_, _) => throw new InvalidOperationException("synthetic-secret");
+        await db.SaveChangesAsync();
+
+        await Hop("bootstrap");
+        var failed = await CurrentOperation(start.Id);
+        using (var evidence = JsonDocument.Parse(failed.ProviderEvidenceJson!))
+            Assert.Equal("invalid_runtime_state", evidence.RootElement.GetProperty("bootstrapFailureCategory").GetString());
+        Assert.DoesNotContain("synthetic-secret", failed.ProviderEvidenceJson!);
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        var stopped = await CurrentVm(vm.Id);
+        var operation = await CurrentOperation(stopped.OperationId!);
+        Assert.Equal(("blocked", "workspace_unenrolled_data_unconfirmed"), (operation.Status, operation.ErrorCode));
+        Assert.Equal("blocked", stopped.Phase);
+        Assert.True(stopped.ComputeReserved);
+        Assert.Empty(runtime.Actions);
+        Assert.Empty(cloud.DeletedServers);
+        Assert.Empty(cloud.DetachedVolumes);
+        Assert.Empty(cloud.DeletedVolumes);
+        Assert.Empty(cloud.DeletedIps);
+        Assert.Empty(cloud.DeletedFirewalls);
+        Assert.Equal("server-owned", cloud.Volume!.ServerId);
+    }
+
+    [Theory]
+    [InlineData(true, "transport")]
+    [InlineData(false, "supervisor_refused")]
+    public async Task BootstrapFailureEvidenceUsesBoundedCategories(bool transport, string category)
+    {
+        var (_, vm, start) = await Seed("bootstrap");
+        vm.ProviderServerId = "server-owned"; vm.IpAddress = "198.51.100.10";
+        vm.EnrollmentTokenExpiresAt = clock.GetUtcNow().AddMinutes(30);
+        runtime.Enroll = transport
+            ? (_, _) => throw new IOException("synthetic-secret")
+            : (_, _) => Task.CompletedTask;
+        runtime.RefuseBootstrap = !transport;
+        await db.SaveChangesAsync();
+
+        await Hop("bootstrap");
+
+        var failed = await CurrentOperation(start.Id);
+        using var evidence = JsonDocument.Parse(failed.ProviderEvidenceJson!);
+        Assert.Equal(category, evidence.RootElement.GetProperty("bootstrapFailureCategory").GetString());
+        Assert.DoesNotContain("synthetic-secret", failed.ProviderEvidenceJson!);
+        Assert.DoesNotContain("synthetic-secret", failed.ErrorMessage!);
+        Assert.DoesNotContain(diagnostics.Entries, x => x.Message.Contains("synthetic-secret") || x.Exception is not null);
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    public async Task UnenrolledBootstrapStopDoesNotInferSafeDeletionFromMissingEnrollment(int layout, bool wrongOwner)
+    {
+        var (workspace, vm, start) = await Seed("bootstrap");
+        workspace.StorageLayout = layout;
+        vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        if (wrongOwner)
+            cloud.Servers["server-owned"] = cloud.Servers["server-owned"] with { Labels = new Dictionary<string, string>() };
+        start.Status = "failed";
+        vm.Phase = "blocked";
+        await db.SaveChangesAsync();
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        var stopped = await CurrentVm(vm.Id);
+        Assert.True(stopped.ComputeReserved);
+        Assert.Equal("workspace_unenrolled_data_unconfirmed", (await CurrentOperation(stopped.OperationId!)).ErrorCode);
+        Assert.Empty(runtime.Actions);
+        Assert.Empty(cloud.DeletedServers);
+        Assert.Empty(cloud.DetachedVolumes);
+        Assert.Empty(cloud.DeletedVolumes);
+    }
+
+    [Fact]
     public async Task PrimaryStopDeletesOnlyOwnedComputeAndRestartReusesRetainedVolume()
     {
         var (workspace, vm, operation) = await SeedStop("quiesce");
@@ -2669,6 +2752,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public bool FailReceipt { get; set; }
         public JsonElement? BootstrapConfiguration { get; private set; }
         public int BootstrapCalls { get; private set; }
+        public bool RefuseBootstrap { get; set; }
         public Func<WorkspaceRuntimeTarget, JsonElement, Task>? Enroll { get; set; }
         public bool RecoverySourceChanged { get; set; }
         public List<DevelopmentWorkspaceGitRecoverySource> VerifiedRecoverySources { get; } = [];
@@ -2797,6 +2881,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             LocalOnly = BootstrapConfiguration.Value.TryGetProperty("storageLayout", out var layout) && layout.GetInt32() == 3;
             if (Enroll is null) throw new InvalidOperationException("Bootstrap was not expected in this stage.");
             await Enroll(target, JsonSerializer.SerializeToElement(enrollment, Json));
+            if (RefuseBootstrap) return JsonSerializer.SerializeToElement(new { ok = false, reason = "synthetic-secret" }, Json);
             return JsonSerializer.SerializeToElement(new { ok = true, result = new { type = "EnrollmentAccepted" } }, Json);
         }
         public Task VerifyGitRecoverySourceAsync(WorkspaceRuntimeTarget target, DevelopmentWorkspaceGitRecoverySource source, CancellationToken ct)
