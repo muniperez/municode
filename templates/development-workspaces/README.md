@@ -1260,6 +1260,10 @@ The runtime persists a preparation stage: timeout or process death there is bloc
 not a lost deletion launch. Same-ID start/status replay rechecks identity, active use,
 mounts and lifecycle guards, and resumes preparation. The preparation result is persisted
 before launching the coding job; an ambiguous coding-job launch is never repeated.
+If the coding job completed but releasing its inhibition times out or the helper dies,
+the completed output is kept: status polls retry the release, and the final cancel or
+overdue poll reports the measured removal as partly deleted with `inhibition_unknown`
+and remounts still suppressed, rather than discarding it as a lost result.
 
 Interrupted or partly completed work retains inhibition. A fresh scan and confirmed retry
 can complete deletion when the same target and ancestors still match; only verified
