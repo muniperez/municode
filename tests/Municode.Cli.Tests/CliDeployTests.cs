@@ -145,6 +145,40 @@ public sealed class CliDeployTests
         }
     }
 
+    [Theory]
+    [InlineData("fingerprint")]
+    [InlineData("installation-id")]
+    public async Task ExistingDeployRejectsChangedRegistrationBeforeConnecting(string changed)
+    {
+        using var fixture = new Fixture();
+        var (operation, _) = await fixture.PlanAsync();
+        var directory = Path.Combine(fixture.Root, "instances", "demo");
+        var knownHosts = Path.Combine(directory, "known_hosts");
+        var metadata = Path.Combine(directory, "instance.json");
+        var entry = JsonSerializer.Deserialize<InstanceEntry>(File.ReadAllText(metadata), SeedJournal.Json)!;
+        if (changed == "fingerprint")
+        {
+            var pin = InstancePin.Parse(
+                FakeInstanceSsh.KnownHost(InstancePin.Alias, FakeInstanceSsh.OtherPublicKey), InstancePin.Alias);
+            File.WriteAllText(knownHosts, pin.Line);
+            entry = entry with { Ssh = entry.Ssh with { HostFingerprint = pin.Fingerprint } };
+        }
+        else
+            entry = entry with { Host = entry.Host with { InstallationId = "different-installation" } };
+        File.WriteAllText(metadata, JsonSerializer.Serialize(entry, SeedJournal.Json));
+        var savedPin = File.ReadAllText(knownHosts);
+        var savedMetadata = File.ReadAllText(metadata);
+        var sshCalls = fixture.InstanceSshCalls;
+        var statusCalls = fixture.StatusCalls;
+
+        Assert.Equal(CliExitCodes.ValidationError, await fixture.Run("status", operation));
+        Assert.Contains("no longer matches this deploy operation", fixture.Console.Error);
+        Assert.Equal(sshCalls, fixture.InstanceSshCalls);
+        Assert.Equal(statusCalls, fixture.StatusCalls);
+        Assert.Equal(savedPin, File.ReadAllText(knownHosts));
+        Assert.Equal(savedMetadata, File.ReadAllText(metadata));
+    }
+
     [Fact]
     public async Task ApplyRequiresTheLocalApprovalAndReportsChangedHostApproval()
     {
@@ -344,6 +378,7 @@ public sealed class CliDeployTests
         public string? ExecutionMode { get; set; }
         public List<string> Executions { get; } = [];
         public string? ExecutionInput { get; private set; }
+        public int InstanceSshCalls => _instanceSsh.Calls.Count;
         public int StatusCalls { get; private set; }
         public bool StalePublicVersion { get; init; }
         public bool CorruptBackup { get; init; }
@@ -364,7 +399,7 @@ public sealed class CliDeployTests
 
         public async Task RegisterAsync() =>
             Assert.Equal(CliExitCodes.Success, await _app.RunAsync(
-                ["instance", "add", "demo", "--ssh", "operator@demo", "--confirm-host-fingerprint", FakeInstanceSsh.Fingerprint, "--json"],
+                ["instance", "add", "demo", "--ssh", "operator@demo", "--json"],
                 CancellationToken.None));
 
         public Task<int> Run(string action, params string[] args) =>

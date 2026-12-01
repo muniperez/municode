@@ -25,15 +25,10 @@ internal sealed class InstanceRegistry(string configHome, ISeedProcess process)
             "Use a lowercase instance name with letters, digits, dots, underscores or hyphens.");
 
     public async Task<InstanceEntry> AddAsync(
-        string name, string destination, string? identityFile, string? fingerprint,
-        Func<string, bool>? confirm, CancellationToken ct)
+        string name, string destination, string? identityFile, CancellationToken ct)
     {
         ValidateName(name);
         InstanceSsh.ValidateDestination(destination);
-        SeedGuard.Require(fingerprint is not null || confirm is not null,
-            "Non-interactive instance add requires --confirm-host-fingerprint SHA256:... from a trusted source.");
-        SeedGuard.Require(fingerprint is null || InstancePin.IsFingerprint(fingerprint),
-            "Supply an exact SHA256 SSH host fingerprint.");
         var identityPath = identityFile is null ? null : Path.GetFullPath(identityFile);
         SeedGuard.Require(identityPath is null || File.Exists(identityPath),
             "The SSH identity file does not exist.");
@@ -46,10 +41,6 @@ internal sealed class InstanceRegistry(string configHome, ISeedProcess process)
         {
             SeedFiles.WriteNew(knownHosts, []);
             var pin = await _ssh.DiscoverAsync(destination, knownHosts, ct);
-            SeedGuard.Require(fingerprint is not null
-                    ? pin.Fingerprint == fingerprint
-                    : confirm!(pin.Fingerprint),
-                "The SSH host fingerprint was not confirmed. No instance was registered.");
             var connection = new InstanceConnection(destination, identityPath, pin.Fingerprint);
             return await RegisterAsync(name, connection, pending, ct);
         }

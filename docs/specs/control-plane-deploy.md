@@ -94,7 +94,7 @@ Commands (all accept `--json`):
 
 | Command | Effect |
 | --- | --- |
-| `municode instance add <name> --ssh <destination> [--identity-file <path>] [--confirm-host-fingerprint SHA256:…]` | Registers any instance the workstation can reach over SSH: seeded, installed by `install.sh`, or on any provider. Pins the host key and probes the host read-only. |
+| `municode instance add <name> --ssh <destination> [--identity-file <path>]` | Registers any instance the workstation can reach over SSH: seeded, installed by `install.sh`, or on any provider. Pins the host key and probes the host read-only. |
 | `municode instance list` / `show <name>` / `remove <name>` | Manages the local registry. `show` also probes the host read-only over pinned SSH. |
 | `municode deploy plan --instance <n> (--release <tag> \| --release latest [--prerelease] \| --bundle-dir <dir> --trust local-build)` | Verifies, uploads and stages the bundle. Runs a read-only preflight. Prints the diff and an approval digest. |
 | `municode deploy apply <op> --approve <digest> [--unseal-key-file <path>] [--drain-timeout <dur>] [--offhost-backup <dir>]` | Runs the host deploy agent and follows its progress. |
@@ -115,12 +115,16 @@ the dashboard hostname (`--instance-name` overrides it).
   a `Host` alias from `~/.ssh/config`. Authentication uses the operator's normal
   SSH setup (agent, config, `--identity-file`). The CLI stores no private key for
   added instances, only the destination and the identity-file path if one was given.
-- The host key is pinned at registration into the instance's own `known_hosts`.
-  If `--confirm-host-fingerprint` is given it must match. Otherwise the CLI
-  shows the fingerprint and asks for interactive confirmation (refused
-  non-interactively), as seed does for its independent fingerprint check. From
-  then on every connection uses `StrictHostKeyChecking=yes` against that file, so
-  a changed host key stops the deploy.
+- Before the first authenticated probe, the first host key observed over SSH is
+  automatically pinned into the instance's own `known_hosts`, without a prompt
+  or independent authentication. This is trust on first use: an attacker
+  intercepting the first connection can impersonate the host, so register on a
+  trusted network. Only a successful probe publishes a registration; a retry
+  after no registration was published is a new first-use attempt. Every later
+  connection to a registered instance checks the saved key against its recorded
+  fingerprint and uses `StrictHostKeyChecking=yes` against that file. Missing,
+  invalid or mismatched saved keys, and changed remote keys, are rejected rather
+  than replaced.
 - The read-only probe confirms sudo access, reads `active-release.json` and the
   installation ID, and reads the dashboard, API and gateway host names from
   `operator.env`, so the operator doesn't type them. A host without

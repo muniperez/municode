@@ -70,16 +70,22 @@ For the common upgrade, register an existing host (including one not created
 with seed), review a plan, then approve exactly that plan:
 
 ```sh
-municode instance add production --ssh ops@control.example.com \
-  --confirm-host-fingerprint SHA256:...
+municode instance add production --ssh ops@control.example.com
 municode deploy plan --instance production --release latest
 municode deploy apply <operation> --approve <digest>
 ```
 
-Verify the fingerprint independently. Deploy uses pinned SSH and requires root
-or passwordless `sudo -n`. Plan stages the release and checks whether it can be
-deployed; it does not switch services, run migrations or change operator
-configuration.
+Before the first authenticated probe, registration automatically pins the first
+host key observed over SSH without independently authenticating it (trust on
+first use). An attacker intercepting that first connection could impersonate the
+host, so register on a trusted network. If a failed or interrupted attempt
+publishes no registration, a retry is a new first-use attempt. For a registered
+instance, later connections strictly check the saved key against its recorded
+fingerprint and the remote host; probes also check the installation ID. Missing,
+invalid or mismatched saved keys and changed remote keys are rejected, not
+replaced; investigate unexpected changes. Deploy requires root or passwordless
+`sudo -n`. Plan stages the release and checks whether it can be deployed; it
+does not switch services, run migrations or change operator configuration.
 
 | Command | Effect |
 | --- | --- |
