@@ -61,7 +61,7 @@ UNIT_HASHES = {
     "municode-t3-connect-activate.service": "bbd4274e9e2d6477709eecdf8d82de7b438993d2a5a72d529edb5ed2dbf4be02",
     "municode-scratch-mounts.service": "b0d467a55553366471278bd064d7032a7530dbee63ba4d084bbf941632824c20",
     "municode-scratch-watch.service": "bef56cb212a534c667d0086df86496754cc4eab99365dc5357b63463deb166b3",
-    "municode-repos-checkpoint.service": "29617441be69d7e07fbad0eb558907fe689ce19065b42bbc0f79dbf5cc0ba0a7",
+    "municode-repos-checkpoint.service": "9050482892a58f7230520506e74a57c8ba06885f7b495848a02b0f0a739d3aa4",
     "municode-repos-checkpoint.timer": "3a05127c3ba835c37ae5d277baac097e6aebb2de9361e2edf8cccfc0002d12b6",
 }
 GUARD_PROBE = "target-and-toolchain-guard"
@@ -675,10 +675,13 @@ class Native:
         for path in (HERE, *HERE.parents, RUNTIME, RUNTIME.parent):
             info = path.stat()
             check(info.st_uid == 0 and not info.st_mode & 0o022, "ROOT_OWNED_STAGING_REQUIRED")
+        spec = importlib.util.spec_from_file_location("native_pinned_runtime", RUNTIME)
+        self.rt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.rt)
         check(not Path("/etc/municode-workspace/runtime.json").exists(), "EXISTING_RUNTIME_CONFIG")
         check(not Path("/var/lib/municode-workspace").exists() or
               not any(Path("/var/lib/municode-workspace").iterdir()), "EXISTING_RUNTIME_STATE")
-        check(not os.path.ismount("/workspace") and
+        check(not self.rt.exact_mount("/workspace") and
               (not Path("/workspace").exists() or not any(Path("/workspace").iterdir())),
               "NONEMPTY_OR_MOUNTED_WORKSPACE")
         check(not list(Path("/dev/disk/by-id").glob("*Volume*")), "PROVIDER_VOLUME_ATTACHED")
@@ -699,9 +702,6 @@ class Native:
         for port in (3773, 774):
             with socket.socket() as test:
                 check(test.connect_ex(("127.0.0.1", port)) != 0,                 "PREEXISTING_T3_LISTENER")
-        spec = importlib.util.spec_from_file_location("native_pinned_runtime", RUNTIME)
-        self.rt = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.rt)
         manifest, _ = self.rt.read_image_manifest()
         t3 = self.rt.qualified_t3(manifest)
         check(manifest["os"]["cloudImageSerial"] == "20251001", "WRONG_MANIFEST_SERIAL")
@@ -1998,7 +1998,7 @@ class Native:
         for unit in ("municode-scratch-watch.service", "municode-scratch-mounts.service"):
             check(command(["systemctl", "show", unit, "-p", "ActiveState", "--value"]) in ("inactive", "failed"),
                   "SCRATCH_HELPER_STILL_ACTIVE_AFTER_QUIESCE")
-        check(not os.path.ismount("/workspace"), "WORKSPACE_NOT_UNMOUNTED")
+        check(not self.rt.exact_mount("/workspace"), "WORKSPACE_NOT_UNMOUNTED")
         self.clean_workspace = True
         self.control("receipt-validate", operation="native-quiesce", receiptId=result["receiptId"])
         for unit in ("municode-t3.service",):
@@ -2291,7 +2291,7 @@ class Native:
             check(not any(2000 in p["uids"] for p in self.rt.Procfs().inventory().values()),
                   "LEFTOVER_CODING_PROCESSES_KEEP_MOUNT_AND_LOOP_FOR_INSPECTION")
             command(["systemctl", "stop", UNITS[1]])
-            if os.path.ismount("/workspace") and SCRATCH_HELPER.is_file():
+            if self.rt.exact_mount("/workspace") and SCRATCH_HELPER.is_file():
                 command(["systemctl", "stop", "municode-scratch-watch.service",
                          "municode-scratch-mounts.service"], timeout=180)
                 report = json.loads(command(["/usr/bin/python3", "-I", "-B", str(SCRATCH_HELPER),
@@ -2305,7 +2305,7 @@ class Native:
                         shutil.rmtree(child)
                     else:
                         child.unlink()
-            if os.path.ismount("/workspace"):
+            if self.rt.exact_mount("/workspace"):
                 check(command(["findmnt", "-rn", "-M", "/workspace", "-o", "UUID"]) ==
                       self.config["volume"]["filesystemUuid"], "CLEANUP_MOUNT_CHANGED")
                 command(["umount", "/workspace"])

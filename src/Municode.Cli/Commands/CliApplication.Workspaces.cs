@@ -121,8 +121,11 @@ public sealed partial class CliApplication
             throw WorkspaceUsage($"Usage: municode workspaces {action} <workspace-id> [options]");
         if (action == "delete")
         {
+            var force = args.Contains("--force", StringComparer.Ordinal);
             Note($"IRREVERSIBLE deletion requested for workspace {id}. This destroys its VPS/local disk (the only copy for local-only storage) and any external primary volume. All remaining local data will be permanently lost. Stop and reboot preserve local data; Delete does not.");
-            return Output(await _apiClient.DeleteWorkspaceAsync(id, organizationId, ct), WriteWorkspace);
+            if (force)
+                Note("Force bypasses the clean-stop requirement and deletes the workspace VPS and all verified workspace-owned retained data; uncertain ownership or provider results keep the workspace locked for retry.");
+            return Output(await _apiClient.DeleteWorkspaceAsync(id, organizationId, force, ct), WriteWorkspace);
         }
         if (action is "vms" or "vm-status")
         {
@@ -259,20 +262,23 @@ public sealed partial class CliApplication
     private static void ValidateWorkspaceDeletion(string[] args)
     {
         const string confirmation = "--confirm-permanent-deletion";
+        const string force = "--force";
         const string usage =
-            "Usage: municode workspaces delete <workspace-id> --confirm-permanent-deletion [--organization <id>]";
+            "Usage: municode workspaces delete <workspace-id> (--confirm-permanent-deletion | --force) [--organization <id>]";
         if (args.ElementAtOrDefault(1) is not { Length: > 0 } id
             || string.IsNullOrWhiteSpace(id) || id.StartsWith('-'))
             throw WorkspaceUsage(usage);
         var confirmed = false;
+        var forced = false;
         for (var index = 2; index < args.Length; index++)
         {
             if (args[index] == confirmation && !confirmed) confirmed = true;
+            else if (args[index] == force && !forced) forced = true;
             else if (args[index] == "--organization" && index + 1 < args.Length && !args[index + 1].StartsWith('-')) index++;
             else if (args[index] != "--json" && !args[index].StartsWith("--organization=", StringComparison.Ordinal))
                 throw WorkspaceUsage(usage);
         }
-        if (!confirmed) throw WorkspaceUsage(usage);
+        if (confirmed == forced) throw WorkspaceUsage(usage);
     }
 
     private void WriteWorkspaceSelections(WorkspaceSelections selections)
@@ -312,10 +318,12 @@ public sealed partial class CliApplication
         switch (workspace.Phase)
         {
             case "deleting" when workspace.StorageLayout == 3 || workspace.VolumeStatus == "deleting":
-                _console.WriteLine("Permanent deletion is in progress. Use workspaces status to check again.");
+                _console.WriteLine("Permanent deletion is in progress. Use workspaces status to follow cleanup; resolve any reported blocker and retry with the same delete confirmation.");
                 return;
             case "delete_failed":
-                _console.WriteLine("Permanent deletion failed. Resolve the reported error, then retry workspaces delete with --confirm-permanent-deletion.");
+                _console.WriteLine(workspace.ErrorCode?.StartsWith("workspace_force_delete", StringComparison.Ordinal) == true
+                    ? "Force deletion failed. Resolve the reported blocker, then retry workspaces delete with --force."
+                    : "Permanent deletion failed. Resolve the reported error, then retry workspaces delete with --confirm-permanent-deletion.");
                 return;
             case "deleted":
                 _console.WriteLine("Workspace permanently deleted.");
@@ -391,7 +399,7 @@ public sealed partial class CliApplication
             + "[--idle-timeout <1-10080> | --keep-running] [--idempotency-key <key>] [--organization <id>]");
         _console.WriteLine("  municode workspaces status <workspace-id> [--organization <id>]");
         _console.WriteLine("  municode workspaces open <workspace-id> [--vm <id>] [--no-browser]");
-        _console.WriteLine("  municode workspaces delete <workspace-id> --confirm-permanent-deletion [--organization <id>]");
+        _console.WriteLine("  municode workspaces delete <workspace-id> (--confirm-permanent-deletion|--force) [--organization <id>]");
         _console.WriteLine("  municode workspaces <start|stop|cancel-idle-stop> <workspace-id> [--organization <id>]");
         _console.WriteLine("  municode workspaces idle-timeout <workspace-id> --minutes <1-10080>|--default|--keep-running");
         _console.WriteLine("  municode workspaces <vms|stop-all> <workspace-id> [--organization <id>]");

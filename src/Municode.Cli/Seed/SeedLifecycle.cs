@@ -14,12 +14,11 @@ internal sealed class SeedLifecycle(
     public async Task ResumeAsync(
         SeedState state,
         string? approval,
-        string? consoleFingerprint,
         CancellationToken cancellationToken)
     {
         try
         {
-            await ResumeCoreAsync(state, approval, consoleFingerprint, cancellationToken);
+            await ResumeCoreAsync(state, approval, cancellationToken);
         }
         catch
         {
@@ -38,7 +37,6 @@ internal sealed class SeedLifecycle(
     private async Task ResumeCoreAsync(
         SeedState state,
         string? approval,
-        string? consoleFingerprint,
         CancellationToken cancellationToken)
     {
         SeedGuard.Require(provider.CredentialScope(state.Id) == state.Plan.Quote.CredentialScope
@@ -71,7 +69,7 @@ internal sealed class SeedLifecycle(
             state.Phase = "creating";
             journal.Save(state);
             state.Server = await provider.CreateServerAsync(state, publicKey, cancellationToken);
-            state.Phase = state.Server.Address is null ? "creating" : "awaiting_fingerprint";
+            state.Phase = state.Server.Address is null ? "creating" : "pinning_ssh";
             journal.Save(state);
         }
 
@@ -99,20 +97,14 @@ internal sealed class SeedLifecycle(
         write($"One control-plane VPS retained: {server.Id}, public IPv4 {server.Address}. "
             + "This operation never creates a coding VM.");
         WriteDns(state);
-        state.Phase = "awaiting_fingerprint";
+        state.Phase = "pinning_ssh";
         journal.Save(state);
-        if (state.HostFingerprint is null && consoleFingerprint is null)
-        {
-            write("Pause for independent SSH identity. Obtain the ed25519 host fingerprint from the "
-                + "provider's authenticated console, then run: municode seed resume " + state.Id
-                + " --credential-file <owner-only-path> --confirm-console-fingerprint SHA256:...");
-            return;
-        }
-        if (state.HostFingerprint is null)
-            await host.TrustAsync(state, journal.DirectoryPath, consoleFingerprint!, cancellationToken);
-        else
-            SeedGuard.Require(consoleFingerprint is null || consoleFingerprint == state.HostFingerprint,
-                "The established SSH fingerprint is immutable for this operation.");
+        var firstPin = state.HostFingerprint is null;
+        if (firstPin)
+            write("Waiting for SSH on the operation-owned VPS to pin its host key automatically.");
+        await host.TrustAsync(state, journal.DirectoryPath, cancellationToken);
+        if (firstPin)
+            write("Pinned the first ed25519 SSH host key for this operation; later key changes are rejected.");
         journal.Save(state);
         if (!state.HostPrepared)
         {

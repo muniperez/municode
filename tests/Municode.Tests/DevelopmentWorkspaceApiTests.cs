@@ -76,7 +76,7 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
         using var optedIn = await owner.PostAsJsonAsync(Root, Request() with { Name = "Retained", IdempotencyKey = "retained" });
         Assert.Equal(HttpStatusCode.Created, optedIn.StatusCode);
         var retained = (await optedIn.Content.ReadFromJsonAsync<DevelopmentWorkspaceResponse>())!;
-        Assert.Equal(1, retained.StorageLayout);
+        Assert.Equal(2, retained.StorageLayout);
         Assert.Equal(2, retained.EstimatedMonthlyStorage);
         Assert.Equal(20, retained.VolumeSizeGb);
         await AssertNoCompute();
@@ -621,6 +621,20 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ForceDeleteRequiresOrganizationMemberDestructiveAuthorization()
+    {
+        using var client = Client(token);
+        var workspace = await Create(client);
+        using var denied = await client.DeleteAsync($"{Root}/{workspace.Id}?organizationId=org&force=true");
+        Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        var unchanged = await client.GetFromJsonAsync<DevelopmentWorkspaceResponse>(
+            $"{Root}/{workspace.Id}?organizationId=org");
+        Assert.Equal("stopped", unchanged!.Phase);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.DeleteAsync($"{Root}/{workspace.Id}?organizationId=other&force=true")).StatusCode);
+    }
+
+    [Fact]
     public async Task CreateStartsPrimaryOnlyWhenExplicitlyRequestedAndRetryDoesNotQueueAnotherStart()
     {
         using var client = Client(token);
@@ -739,6 +753,41 @@ public sealed partial class DevelopmentWorkspaceApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
         Assert.Equal("workspace_generation_stale", (await stale.Content.ReadFromJsonAsync<ErrorResponse>())!.Error.Code);
         await AssertNoCompute();
+    }
+
+    [Fact]
+    public async Task FailedStartReconciliationRequiresWriteAccessAndQueuesDurableRequest()
+    {
+        using var owner = Client(token);
+        var workspace = await Create(owner);
+        var vm = Assert.Single(workspace.Vms!);
+        using var started = await owner.PostAsync($"{Root}/{workspace.Id}/start?organizationId=org", null);
+        Assert.True(started.IsSuccessStatusCode);
+        long generation;
+        await using (var scope = factory.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<WorkspaceDbContext>();
+            var machine = await db.DevelopmentWorkspaceVms.SingleAsync(x => x.Id == vm.Id);
+            generation = machine.Generation;
+            machine.Phase = "blocked"; machine.ErrorCode = "workspace_reconciliation_required";
+            var operation = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == machine.OperationId);
+            operation.ErrorCode = "workspace_reconciliation_required";
+            operation.ProviderEvidenceJson = """{"allocationAttempted":false}""";
+            await db.SaveChangesAsync();
+        }
+
+        var path = $"{Root}/{workspace.Id}/vms/{vm.Id}/reconcile-start?organizationId=org";
+        using var other = Client(otherToken);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await other.PostAsJsonAsync(path, new DevelopmentWorkspaceGenerationRequest(generation))).StatusCode);
+        using var queued = await owner.PostAsJsonAsync(path, new DevelopmentWorkspaceGenerationRequest(generation));
+        Assert.Equal(HttpStatusCode.OK, queued.StatusCode);
+
+        await using var verify = factory.Services.CreateAsyncScope();
+        var context = verify.ServiceProvider.GetRequiredService<WorkspaceDbContext>();
+        var saved = await context.DevelopmentWorkspaceOperations.SingleAsync();
+        Assert.Equal("pending", saved.Status);
+        Assert.True(JsonDocument.Parse(saved.ProviderEvidenceJson!).RootElement.GetProperty("reconcileRequested").GetBoolean());
     }
 
     [Fact]

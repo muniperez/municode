@@ -9,6 +9,7 @@ import { createDevelopmentWorkspace, getWorkspaceSelections, type WorkspaceSelec
 import { ApiError, type DevelopmentWorkspace } from "@/models/controlPlane";
 import { Disclosure } from "@/core/components/Disclosure";
 import { formatPrice, WorkspaceCostEstimate } from "./WorkspaceCostEstimate";
+import { UnavailableWorkspacePlans } from "./UnavailableWorkspacePlans";
 
 type Props = { organizationId: string; onCreated: (workspace: DevelopmentWorkspace) => void; canManage: boolean };
 type Catalog = { state: "loading" } | { state: "error"; message: string } | { state: "ready"; value: WorkspaceSelections };
@@ -190,6 +191,7 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
           {ready && !ready.available && <p role="status" className="text-sm text-muted-foreground">
             You can't create workspaces right now. {ready.unavailableReason || "Ask an administrator to check workspace provisioning settings."}
           </p>}
+          {ready?.available && <UnavailableWorkspacePlans plans={ready.unavailablePlans} />}
           {ready?.available && !options.length && <div role="status" className="space-y-2 text-sm text-muted-foreground">
             <p>{ready.missingConfiguration
               || "No approved setup is available for new workspaces. Ask an administrator to approve a T3 Connect image and a matching plan."}</p>

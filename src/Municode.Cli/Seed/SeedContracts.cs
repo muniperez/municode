@@ -217,7 +217,7 @@ internal interface ISeedHost
 {
     Task CheckPrerequisitesAsync(CancellationToken cancellationToken);
     Task GenerateSshKeyAsync(string directory, CancellationToken cancellationToken);
-    Task TrustAsync(SeedState state, string directory, string independentFingerprint, CancellationToken cancellationToken);
+    Task TrustAsync(SeedState state, string directory, CancellationToken cancellationToken);
     Task PrepareAsync(SeedState state, string directory, CancellationToken cancellationToken);
     Task<bool> DnsReadyAsync(SeedState state, CancellationToken cancellationToken);
     Task InstallAsync(

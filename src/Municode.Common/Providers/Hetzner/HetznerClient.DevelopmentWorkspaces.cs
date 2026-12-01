@@ -75,10 +75,15 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
         using var doc = await WorkspaceRequestAsync(HttpMethod.Get, path, null, ct);
         if (doc is null) return;
         var ip = doc.RootElement.GetProperty("primary_ip");
+        if (NumericJsonId(ip.GetProperty("id")) != NumericWorkspaceId(id))
+            throw new InvalidOperationException("Provider IPv4 identity differs from the recorded workspace ID.");
         RequireWorkspaceOwnership(WorkspaceLabels(ip), labels);
         if (ip.TryGetProperty("assignee_id", out var assigned) && assigned.ValueKind != JsonValueKind.Null)
             throw new InvalidOperationException("Refusing to delete an assigned workspace IPv4 address.");
         using var deleted = await WorkspaceRequestAsync(HttpMethod.Delete, path, null, ct);
+        using var verified = await WorkspaceRequestAsync(HttpMethod.Get, path, null, ct);
+        if (verified is not null)
+            throw new InvalidOperationException("Workspace IPv4 deletion has not been confirmed.");
     }
 
     public async Task<WorkspaceCloudImage?> GetWorkspaceImageAsync(string id, CancellationToken ct)
@@ -199,7 +204,7 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
         if (doc is null) return;
         var firewall = ReadWorkspaceFirewall(doc.RootElement.GetProperty("firewall"));
         RequireWorkspaceOwnership(firewall.Labels, labels);
-        if (firewall.AttachedServers != 0) throw new InvalidOperationException("Workspace firewall still protects a server.");
+        if (firewall.AttachedServers != 0) throw new WorkspaceFirewallAttachedException(firewall.AttachedServerIds);
         using var deleted = await WorkspaceRequestAsync(HttpMethod.Delete, path, null, ct);
     }
 
@@ -232,6 +237,8 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
         if (payload is not null) request.Content = JsonContent.Create(payload);
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         if (response.StatusCode == HttpStatusCode.NotFound && (method == HttpMethod.Get || method == HttpMethod.Delete)) return null;
+        if (method == HttpMethod.Post && path == "servers" && response.StatusCode == HttpStatusCode.Forbidden)
+            throw await HetznerWorkspaceCreateDeniedException.FromResponseAsync(response.Content, ct);
         if (!response.IsSuccessStatusCode)
             throw new ProviderApiException($"Hetzner workspace request failed with HTTP {(int)response.StatusCode}.", response.StatusCode, Provider);
         if (response.StatusCode == HttpStatusCode.NoContent || response.Content.Headers.ContentLength == 0) return null;
@@ -282,7 +289,15 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
             value.TryGetProperty("format", out var format) ? format.GetString() : null,
             value.GetProperty("linux_device").GetString()!, WorkspaceLabels(value));
 
-    private static WorkspaceCloudFirewall ReadWorkspaceFirewall(JsonElement value) =>
-        new(NumericJsonId(value.GetProperty("id")), value.GetProperty("name").GetString()!,
-            value.TryGetProperty("applied_to", out var servers) ? servers.GetArrayLength() : 0, WorkspaceLabels(value));
+    private static WorkspaceCloudFirewall ReadWorkspaceFirewall(JsonElement value)
+    {
+        var applied = value.TryGetProperty("applied_to", out var entries) && entries.ValueKind == JsonValueKind.Array
+            ? entries.EnumerateArray().ToArray() : [];
+        var serverIds = applied.Select(entry =>
+            entry.TryGetProperty("type", out var type) && type.GetString() == "server" &&
+            entry.TryGetProperty("server", out var server) && server.TryGetProperty("id", out var id) &&
+            id.ValueKind == JsonValueKind.Number ? NumericJsonId(id) : null).ToArray();
+        return new(NumericJsonId(value.GetProperty("id")), value.GetProperty("name").GetString()!, applied.Length,
+            WorkspaceLabels(value), serverIds.Any(id => id is null) ? null : serverIds.OfType<string>().ToArray());
+    }
 }

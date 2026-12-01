@@ -26,6 +26,10 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
 
     public string GetWorkspaceVolumeDeviceId(WorkspaceCloudVolume volume) => "scsi-0DO_Volume_" + volume.Name;
 
+    // DigitalOcean echoes a requested filesystem_type on create but reads it back empty, so new volumes stay
+    // raw and the guest creates ext4 once, as on Vultr.
+    public bool WorkspaceVolumesFormatInGuest => true;
+
     public async Task<IReadOnlyList<WorkspaceCloudServer>> FindWorkspaceServersAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
     {
         var tag = Uri.EscapeDataString(WorkspaceTags(labels).Single(t => t.StartsWith(TagPrefix + "workspace:", StringComparison.Ordinal)));
@@ -121,10 +125,25 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
                 return new(resource, id, "success");
             case DeleteResource:
                 using (var doc = await DoRequestAsync(HttpMethod.Get, "droplets/" + DoNumericId(id), null, ct))
-                    return new(resource, id, doc is null ? "success" : "running");
+                    if (doc is not null) return new(resource, id, "running");
+                return new(resource, id, await DestroyActionStatusAsync(id, ct));
             default:
                 throw new ArgumentException("Unsupported workspace action resource.");
         }
+    }
+
+    // The droplet's action history stays readable after it disappears. Without a destroy action, completion still
+    // rests on absence, which the worker confirms with repeated spaced observations and an exact-label inventory.
+    private async Task<string> DestroyActionStatusAsync(string id, CancellationToken ct)
+    {
+        using var doc = await DoRequestAsync(HttpMethod.Get, "droplets/" + DoNumericId(id) + "/actions?per_page=200", null, ct);
+        if (doc is null || !doc.RootElement.TryGetProperty("actions", out var actions) || actions.ValueKind != JsonValueKind.Array)
+            return "success";
+        var destroy = actions.EnumerateArray()
+            .Where(a => a.TryGetProperty("type", out var type) && type.GetString() == "destroy")
+            .Select(a => a.TryGetProperty("status", out var status) ? status.GetString() : null)
+            .FirstOrDefault();
+        return destroy switch { null or "completed" => "success", "errored" => "error", _ => "running" };
     }
 
     public async Task<IReadOnlyList<WorkspaceCloudVolume>> FindWorkspaceVolumesAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
@@ -159,7 +178,7 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         if (!VolumeName.IsMatch(name)) throw new ArgumentException("Workspace volume name is invalid.");
         using var doc = await DoRequestAsync(HttpMethod.Post, "volumes", new
         {
-            name, size_gigabytes = sizeGb, region, filesystem_type = "ext4", tags,
+            name, size_gigabytes = sizeGb, region, tags,
             description = "Workspaces dev environment storage"
         }, ct);
         var volume = ReadVolume(doc!.RootElement.GetProperty("volume"));
@@ -197,7 +216,7 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         var name = FirewallName(labels);
         return (await DoListAsync("firewalls", "firewalls", ct)).Select(ReadFirewall)
             .Where(firewall => firewall.Name == name)
-            .Select(firewall => new WorkspaceCloudFirewall(firewall.Id, firewall.Name, firewall.Attached, labels)).ToArray();
+            .Select(firewall => new WorkspaceCloudFirewall(firewall.Id, firewall.Name, firewall.Attached, labels, firewall.DropletIds)).ToArray();
     }
 
     public async Task<WorkspaceCloudFirewall> CreateWorkspaceFirewallAsync(string name, IReadOnlyList<string> managementAddresses,
@@ -235,8 +254,10 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         if (firewall.Name != FirewallName(labels))
             throw new InvalidOperationException("Workspace provider ownership does not match the recorded resource identity.");
         var tag = FirewallTag(labels);
-        if (firewall.Attached != 0 || (await DoListAsync("droplets", "droplets?tag_name=" + Uri.EscapeDataString(tag), ct)).Count != 0)
-            throw new InvalidOperationException("Workspace firewall still protects a server.");
+        var tagged = await DoListAsync("droplets", "droplets?tag_name=" + Uri.EscapeDataString(tag), ct);
+        if (firewall.Attached != 0 || tagged.Count != 0)
+            throw new WorkspaceFirewallAttachedException(
+                firewall.DropletIds.Concat(tagged.Select(droplet => DoJsonId(droplet.GetProperty("id")))).Distinct().ToArray());
         using (var deleted = await DoRequestAsync(HttpMethod.Delete, "firewalls/" + DoUuid(id), null, ct)) { }
         using (var tagDeleted = await DoRequestAsync(HttpMethod.Delete, "tags/" + Uri.EscapeDataString(tag), null, ct)) { }
     }
@@ -250,7 +271,10 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         return new("actions", DoJsonId(doc!.RootElement.GetProperty("action").GetProperty("id")), "running");
     }
 
-    private sealed record DoFirewall(string Id, string Name, int Attached, IReadOnlyList<string> Tags);
+    private sealed record DoFirewall(string Id, string Name, IReadOnlyList<string> DropletIds, IReadOnlyList<string> Tags)
+    {
+        public int Attached => DropletIds.Count;
+    }
 
     private async Task<DoFirewall?> GetFirewallAsync(string id, CancellationToken ct)
     {
@@ -260,7 +284,8 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
 
     private static DoFirewall ReadFirewall(JsonElement value) =>
         new(value.GetProperty("id").GetString()!, value.GetProperty("name").GetString()!,
-            value.TryGetProperty("droplet_ids", out var ids) && ids.ValueKind == JsonValueKind.Array ? ids.GetArrayLength() : 0,
+            value.TryGetProperty("droplet_ids", out var ids) && ids.ValueKind == JsonValueKind.Array
+                ? ids.EnumerateArray().Select(DoJsonId).ToArray() : [],
             Tags(value));
 
     private static string FirewallName(IReadOnlyDictionary<string, string> labels) => "muw-" + WorkspaceOwnership.Digest(labels);
@@ -349,7 +374,7 @@ public sealed partial class DigitalOceanClient : IDevelopmentWorkspaceProvider
         if (response.StatusCode == HttpStatusCode.NotFound && (method == HttpMethod.Get || method == HttpMethod.Delete)) return null;
         if (tolerateUnprocessable && response.StatusCode == HttpStatusCode.UnprocessableEntity) return null;
         if (!response.IsSuccessStatusCode)
-            throw new ProviderApiException($"DigitalOcean workspace request failed with HTTP {(int)response.StatusCode}.", response.StatusCode, Provider);
+            throw await DigitalOceanWorkspaceApiException.FromResponseAsync(response, _options.ApiToken, ct);
         if (response.StatusCode == HttpStatusCode.NoContent || response.Content.Headers.ContentLength == 0) return null;
         await response.Content.LoadIntoBufferAsync(4 * 1024 * 1024, ct);
         return JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));

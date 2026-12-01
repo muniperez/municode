@@ -10,14 +10,14 @@ type RequestOptions = {
 };
 
 let csrfToken: string | null = null;
-const authListeners = new Set<(status: 401 | 503) => void>();
+const authListeners = new Set<(status: 401 | 403 | 503) => void>();
 const maintenanceListeners = new Set<() => void>();
 
 export function setCsrfToken(token: string | null) {
   csrfToken = token;
 }
 
-export function subscribeAuthFailures(listener: (status: 401 | 503) => void) {
+export function subscribeAuthFailures(listener: (status: 401 | 403 | 503) => void) {
   authListeners.add(listener);
   return () => { authListeners.delete(listener); };
 }
@@ -92,7 +92,8 @@ function requestError(status: number, payload: unknown, options: RequestOptions)
   if (status === 503 && error.code === "workspace_maintenance") {
     maintenanceListeners.forEach(listener => listener());
   }
-  if (options.notifyAuth !== false && (status === 401 || status === 503 && error.code === "auth_unavailable")) {
+  if (options.notifyAuth !== false &&
+      (status === 401 || status === 403 || status === 503 && error.code === "auth_unavailable")) {
     if (status === 401) setCsrfToken(null);
     authListeners.forEach(listener => listener(status));
   }

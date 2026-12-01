@@ -109,7 +109,7 @@ public sealed class SeedHostTests
     }
 
     [Fact]
-    public async Task HostFingerprintMustMatchIndependentConsoleFingerprint()
+    public async Task FirstObservedHostKeyIsPinnedAndLaterChangesAreRejected()
     {
         var key = HostKey();
         var line = "203.0.113.10 ssh-ed25519 " + key;
@@ -118,13 +118,100 @@ public sealed class SeedHostTests
         var process = new ProcessFixture(line + "\n");
         var host = new SeedHost(process);
         var state = State();
-        await host.TrustAsync(state, fixture.Root, fingerprint, CancellationToken.None);
+        await host.TrustAsync(state, fixture.Root, CancellationToken.None);
         Assert.Equal(fingerprint, state.HostFingerprint);
         Assert.Equal(line + "\n", File.ReadAllText(Path.Combine(fixture.Root, "known_hosts")));
 
+        state.HostFingerprint = null;
+        await host.TrustAsync(state, fixture.Root, CancellationToken.None);
+        Assert.Equal(fingerprint, state.HostFingerprint);
+        Assert.Equal(1, process.CallCount);
+
+        File.WriteAllText(Path.Combine(fixture.Root, "known_hosts"),
+            "203.0.113.10 ssh-ed25519 " + HostKey(1) + "\n");
         await Assert.ThrowsAsync<CliCommandException>(() =>
-            new SeedHost(process).TrustAsync(state, fixture.Root,
-                "SHA256:" + Convert.ToBase64String(new byte[32]), CancellationToken.None));
+            new SeedHost(process).TrustAsync(state, fixture.Root, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task MissingSavedHostKeyIsNotReplacedByAnotherNetworkScan()
+    {
+        using var fixture = new HostFixture();
+        var state = State();
+        state.HostFingerprint = SeedHost.Fingerprint("203.0.113.10 ssh-ed25519 " + HostKey(), "203.0.113.10");
+        var process = new ProcessFixture("203.0.113.10 ssh-ed25519 " + HostKey(1) + "\n");
+
+        await Assert.ThrowsAsync<CliCommandException>(() =>
+            new SeedHost(process).TrustAsync(state, fixture.Root, CancellationToken.None));
+
+        Assert.Equal(0, process.CallCount);
+        Assert.False(File.Exists(Path.Combine(fixture.Root, "known_hosts")));
+    }
+
+    [Fact]
+    public async Task NewHostKeyScanRetriesUntilSshBecomesAvailable()
+    {
+        using var fixture = new HostFixture();
+        var line = "203.0.113.10 ssh-ed25519 " + HostKey();
+        var process = new RetrySshProcess(line);
+        var state = State();
+
+        await new SeedHost(process, TimeSpan.Zero).TrustAsync(state, fixture.Root, CancellationToken.None);
+
+        Assert.Equal(2, process.Calls.Count);
+        Assert.All(process.Calls, call => Assert.Equal("ssh-keyscan", call.FileName));
+        Assert.All(process.Calls, call => Assert.Null(call.Input));
+        Assert.Equal(SeedHost.Fingerprint(line, state.Server!.Address!), state.HostFingerprint);
+    }
+
+    [Fact]
+    public async Task UnavailableSshLeavesNoPinAndCanBeResumed()
+    {
+        using var fixture = new HostFixture();
+        var state = State();
+        var process = new UnavailableSshProcess();
+
+        var error = await Assert.ThrowsAsync<CliCommandException>(() =>
+            new SeedHost(process, TimeSpan.Zero).TrustAsync(state, fixture.Root, CancellationToken.None));
+
+        Assert.Contains("resume later", error.Message);
+        Assert.True(process.CallCount > 1);
+        Assert.Null(state.HostFingerprint);
+        Assert.False(File.Exists(Path.Combine(fixture.Root, "known_hosts")));
+    }
+
+    [Fact]
+    public async Task AmbiguousSshHostKeysAreNotPinned()
+    {
+        using var fixture = new HostFixture();
+        var state = State();
+        var process = new ProcessFixture("203.0.113.10 ssh-ed25519 " + HostKey() + "\n"
+            + "203.0.113.10 ssh-ed25519 " + HostKey(1) + "\n");
+
+        await Assert.ThrowsAsync<CliCommandException>(() =>
+            new SeedHost(process, TimeSpan.Zero).TrustAsync(state, fixture.Root, CancellationToken.None));
+
+        Assert.Equal(1, process.CallCount);
+        Assert.Null(state.HostFingerprint);
+        Assert.False(File.Exists(Path.Combine(fixture.Root, "known_hosts")));
+    }
+
+    [Fact]
+    public async Task PreparationWaitsForPinnedSshAuthenticationBeforeRunningHostCommands()
+    {
+        using var fixture = new HostFixture();
+        var state = State();
+        state.HostFingerprint = "SHA256:" + new string('A', 43);
+        var process = new RetrySshProcess(null);
+
+        await new SeedHost(process, TimeSpan.Zero).PrepareAsync(state, fixture.Root, CancellationToken.None);
+
+        Assert.Equal(3, process.Calls.Count);
+        Assert.All(process.Calls, call => Assert.Null(call.Input));
+        Assert.All(process.Calls, call => Assert.Contains("StrictHostKeyChecking=yes", call.Arguments));
+        Assert.EndsWith("'true'", process.Calls[0].Arguments[^1]);
+        Assert.EndsWith("'true'", process.Calls[1].Arguments[^1]);
+        Assert.Contains("apt-get", process.Calls[2].Arguments[^1]);
     }
 
     [Fact]
@@ -391,13 +478,13 @@ public sealed class SeedHostTests
                 "synthetic-secret\nuntrusted remote diagnostic"));
     }
 
-    private static string HostKey()
+    private static string HostKey(int variant = 0)
     {
         var key = new byte[51];
         key[3] = 11;
         Encoding.ASCII.GetBytes("ssh-ed25519").CopyTo(key, 4);
         key[18] = 32;
-        for (var index = 19; index < key.Length; index++) key[index] = (byte)index;
+        for (var index = 19; index < key.Length; index++) key[index] = (byte)(index + variant);
         return Convert.ToBase64String(key);
     }
 
@@ -418,12 +505,51 @@ public sealed class SeedHostTests
 
     private sealed class ProcessFixture(string output) : ISeedProcess
     {
+        public int CallCount { get; private set; }
+
         public Task<SeedProcessResult> RunAsync(
             string fileName,
             IReadOnlyList<string> arguments,
             byte[]? input,
-            CancellationToken cancellationToken) =>
-            Task.FromResult(new SeedProcessResult(0, output));
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            return Task.FromResult(new SeedProcessResult(0, output));
+        }
+    }
+
+    private sealed class RetrySshProcess(string? hostLine) : ISeedProcess
+    {
+        public List<(string FileName, IReadOnlyList<string> Arguments, byte[]? Input)> Calls { get; } = [];
+
+        public Task<SeedProcessResult> RunAsync(
+            string fileName,
+            IReadOnlyList<string> arguments,
+            byte[]? input,
+            CancellationToken cancellationToken)
+        {
+            Calls.Add((fileName, arguments, input));
+            return Task.FromResult(Calls.Count == 1
+                ? new SeedProcessResult(255, "")
+                : new SeedProcessResult(0, hostLine is null ? "" : hostLine + "\n"));
+        }
+    }
+
+    private sealed class UnavailableSshProcess : ISeedProcess
+    {
+        public int CallCount { get; private set; }
+
+        public Task<SeedProcessResult> RunAsync(
+            string fileName,
+            IReadOnlyList<string> arguments,
+            byte[]? input,
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            Assert.Equal("ssh-keyscan", fileName);
+            Assert.Null(input);
+            return Task.FromResult(new SeedProcessResult(255, ""));
+        }
     }
 
     private sealed class RealKeygenProcess : ISeedProcess

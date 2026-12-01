@@ -851,17 +851,17 @@ assert.throws(() => sourceControlEvidence({ sourceControlProviders:
 
         calls = []
 
-        def run(argv, **kwargs):
-            calls.append(argv)
-            if argv[0] == "apt-get" and "install" in argv:
+        def run_apt(args, env):
+            calls.append(["apt-get", *builder.APT_OPTIONS, *args])
+            if "install" in args:
                 raise PackagesObserved()
-            return ""
 
         for recipe in (None, "b" * 64):
             calls.clear()
             with self.subTest(stock=recipe is not None), patch.object(builder.Path, "mkdir"), \
                     patch.object(builder.Path, "iterdir", return_value=[]), \
-                    patch.object(builder.Path, "write_text") as written, patch.object(builder, "run", side_effect=run):
+                    patch.object(builder.Path, "write_text") as written, \
+                    patch.object(builder, "run_apt", side_effect=run_apt):
                 with self.assertRaises(PackagesObserved):
                     builder.install("a" * 40 if recipe is None else None, "synthetic-builder", recipe)
                 install = calls[-1]
@@ -871,6 +871,52 @@ assert.throws(() => sourceControlEvidence({ sourceControlProviders:
                 self.assertFalse(any(value.startswith(("postgresql", "libpq")) for value in install))
                 # Only the pinned builder image matches the dated apt snapshot.
                 self.assertEqual(written.called, recipe is None)
+
+    def test_apt_retries_transient_failures_with_acquire_retry_options(self):
+        failure = subprocess.CalledProcessError(100, "apt-get", output="E: 503 Service Unavailable")
+        sleeps = []
+        with patch.object(builder.subprocess, "run", side_effect=[failure, None]) as invoked, \
+                patch("sys.stderr", new_callable=io.StringIO):
+            builder.run_apt(["-qq", "update"], {"PATH": "/usr/bin"}, sleep=sleeps.append)
+        self.assertEqual(invoked.call_count, 2)
+        argv = invoked.call_args.args[0]
+        for option in ("DPkg::Lock::Timeout=900", "Acquire::Retries=8",
+                       "Acquire::http::Timeout=60", "Acquire::https::Timeout=60"):
+            self.assertEqual(argv[argv.index(option) - 1], "-o")
+        self.assertEqual(argv[-2:], ["-qq", "update"])
+        self.assertEqual(sleeps, [30])
+
+    def test_apt_failure_is_bounded_and_reports_a_redacted_tail(self):
+        noise = ["Get:%d https://snapshot.ubuntu.com/ubuntu/pkg%d.deb" % (n, n) for n in range(200)]
+        secret = ["Err:1 https://synthetic-user:synthetic-pass@mirror.example/ubuntu noble InRelease",
+                  "Authorization: Bearer synthetic-token-value",
+                  "proxy token=synthetic-secret-value",
+                  "E: Failed to fetch 503 Service Unavailable"]
+        failure = subprocess.CalledProcessError(100, "apt-get", output="\n".join(noise + secret))
+        sleeps = []
+        with patch.object(builder.subprocess, "run", side_effect=failure) as invoked, \
+                patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaises(builder.Blocked) as caught:
+                builder.run_apt(["-y", "install", "git"], {}, sleep=sleeps.append)
+        self.assertEqual(str(caught.exception), "Tool unavailable or failed: apt-get")
+        self.assertEqual(invoked.call_count, builder.APT_ATTEMPTS)
+        self.assertEqual(len(sleeps), builder.APT_ATTEMPTS - 1)
+        report = stderr.getvalue()
+        self.assertIn("apt-get install attempt 3/3 failed (exit 100)", report)
+        self.assertIn("503 Service Unavailable", report)
+        self.assertIn("https://[redacted]@mirror.example", report)
+        for value in ("synthetic-user", "synthetic-pass", "synthetic-token-value",
+                      "synthetic-secret-value", "pkg100.deb"):
+            self.assertNotIn(value, report)
+        tail = builder.apt_output_tail("\n".join("x" * 500 for _ in range(100)))
+        self.assertLessEqual(len(tail.encode()), builder.APT_TAIL_BYTES)
+
+    def test_missing_apt_fails_closed_without_retrying(self):
+        with patch.object(builder.subprocess, "run", side_effect=FileNotFoundError()) as invoked, \
+                patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaisesRegex(builder.Blocked, "^Tool unavailable or failed: apt-get$"):
+                builder.run_apt(["-qq", "update"], {}, sleep=self.fail)
+        self.assertEqual(invoked.call_count, 1)
 
 
 class NativeRestoreTests(unittest.TestCase):

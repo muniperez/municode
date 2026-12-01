@@ -68,6 +68,28 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
     private static DevelopmentWorkspaceVm Primary(DevelopmentWorkspace workspace) => workspace.Vms.Single(x => x.Kind == "primary");
 
     [Theory]
+    [InlineData(CloudProvider.Vultr, "snapshot", true)]
+    [InlineData(CloudProvider.Hetzner, "snapshot", false)]
+    [InlineData(CloudProvider.DigitalOcean, "snapshot", false)]
+    [InlineData(CloudProvider.Vultr, "ubuntu", false)]
+    public async Task VultrCustomOptInIsRestrictedToVultrSnapshotRegistrations(CloudProvider provider, string source, bool allowed)
+    {
+        (await db.ProviderAccounts.SingleAsync()).ProviderType = provider;
+        await db.SaveChangesAsync();
+        var image = policy.Images["qualified"];
+        image.AllowVultrCustomIso159Snapshot = true;
+        image.Source = source;
+        if (source == "ubuntu") image.ProviderImageId = "2284";
+        var selections = await Service().GetSelectionsAsync("org", null, default);
+        Assert.Equal(allowed, selections.Options.Count > 0);
+        if (allowed)
+            Assert.NotNull(await Service().CreateAsync(Create(), "actor", default));
+        else
+            await AssertCode(source == "ubuntu" ? "workspace_image_invalid" : "workspace_plan_invalid",
+                () => Service().CreateAsync(Create(), "actor", default));
+    }
+
+    [Theory]
     [InlineData(CloudProvider.Hetzner)]
     [InlineData(CloudProvider.DigitalOcean)]
     [InlineData(CloudProvider.Vultr)]
@@ -93,7 +115,7 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
         await AssertCode("workspace_policy_invalid", () => Service().CreateAsync(Create("External", "external"), "actor", default));
         policy.VolumeMonthlyRatePerGb = .1m;
         var retained = await Service().CreateAsync(Create("External", "external"), "actor", default);
-        Assert.Equal(1, retained.StorageLayout);
+        Assert.Equal(2, retained.StorageLayout);
         Assert.Equal(2, Service().ToResponse(retained).EstimatedMonthlyStorage);
     }
 
@@ -170,6 +192,60 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ForceDeleteFencesWorkspaceStateAndBypassesCleanStop()
+    {
+        var workspace = await Service().CreateAsync(Create() with { ExternalStorage = false, StartPrimaryVm = true },
+            "actor", default);
+        var vm = Primary(workspace);
+        var start = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == vm.OperationId);
+        db.DevelopmentWorkspaceGatewayRoutes.Add(new()
+        {
+            Id = "route-force", OrganizationId = "org", WorkspaceId = workspace.Id, VmId = vm.Id,
+            Generation = vm.Generation, Service = "t3", LoopbackPort = 8080, RegisteredAt = clock.GetUtcNow(),
+            ExpiresAt = clock.GetUtcNow().AddMinutes(5)
+        });
+        db.DevelopmentWorkspaceGatewaySessions.Add(new()
+        {
+            Id = "session-force", OrganizationId = "org", WorkspaceId = workspace.Id, VmId = vm.Id,
+            Generation = vm.Generation, Service = "t3", LaunchDigest = "launch-force", SessionDigest = "session-force",
+            LaunchExpiresAt = clock.GetUtcNow().AddMinutes(1), SessionExpiresAt = clock.GetUtcNow().AddMinutes(5)
+        });
+        await db.SaveChangesAsync();
+
+        var deleting = await Service().ForceDeleteAsync(workspace.Id, "org", "actor", default);
+
+        Assert.Equal("deleting", deleting.VolumeStatus);
+        Assert.Equal("deleting", Primary(deleting).Phase);
+        Assert.True(Primary(deleting).ComputeReserved);
+        Assert.Equal("superseded", (await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == start.Id)).Status);
+        Assert.Equal(deleting.PrimaryVmId, (await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Kind == "delete-workspace")).VmId);
+        Assert.NotNull((await db.DevelopmentWorkspaceGatewayRoutes.SingleAsync()).RevokedAt);
+        Assert.NotNull((await db.DevelopmentWorkspaceGatewaySessions.SingleAsync()).RevokedAt);
+        Assert.Equal(72, Service().ToResponse(deleting).EstimatedMonthlyCompute);
+    }
+
+    [Fact]
+    public async Task ForceDeleteRejectsLiveOperationLeaseWithoutFencingIt()
+    {
+        var workspace = await Service().CreateAsync(Create() with { ExternalStorage = false, StartPrimaryVm = true },
+            "actor", default);
+        var vm = Primary(workspace);
+        var start = await db.DevelopmentWorkspaceOperations.SingleAsync(x => x.Id == vm.OperationId);
+        start.Status = "running";
+        start.LeaseToken = "live-lease";
+        start.LeaseOwner = "worker";
+        start.LeaseExpiresAt = clock.GetUtcNow().AddMinutes(1);
+        await db.SaveChangesAsync();
+
+        await AssertCode("workspace_force_delete_operation_leased",
+            () => Service().ForceDeleteAsync(workspace.Id, "org", "actor", default));
+
+        Assert.Equal("running", start.Status);
+        Assert.Equal("live-lease", start.LeaseToken);
+        Assert.Equal("local", (await Service().GetAsync(workspace.Id, "org", default))!.VolumeStatus);
+    }
+
+    [Fact]
     public async Task DiscoveryReturnsStableCompatibleSubmissionIdsAndLabelsWithoutTrackingOrMutating()
     {
         db.ChangeTracker.Clear();
@@ -206,7 +282,8 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
     public async Task StockUbuntuImageTakesItsIdentityFromThePinnedRecipeAndUnknownSourcesAreHidden()
     {
         var image = policy.Images["qualified"];
-        image.Source = WorkspaceRecipe.UbuntuSource; image.ManifestSha256 = ""; image.T3Version = "0.0.1"; image.Agents = [];
+        image.Source = WorkspaceRecipe.UbuntuSource; image.ProviderImageId = "123";
+        image.ManifestSha256 = ""; image.T3Version = "0.0.1"; image.Agents = [];
         WorkspaceRecipe.Apply(policy);
         Assert.Equal(WorkspaceRecipe.Sha256, image.ManifestSha256);
         Assert.Equal(WorkspaceRecipe.T3Version, image.T3Version);
@@ -703,6 +780,87 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
         var choices = await Service().GetSelectionsAsync("org", null, default);
         Assert.Contains(choices.Options, x => x.Profile == "standard" && x.PlanId == "plan");
         Assert.NotNull(await Workspace());
+    }
+
+    [Fact]
+    public async Task AddedHetznerPlanIsSelectableBesideSeededVultrWithPinnedUbuntuAndLocalStorage()
+    {
+        var vultr = await db.ProviderAccounts.SingleAsync();
+        vultr.ProviderType = CloudProvider.Vultr;
+        var hetzner = new ProviderAccount
+        {
+            Id = "hetzner-account", OrganizationId = "org", Name = "Team Hetzner",
+            ProviderType = CloudProvider.Hetzner, CredentialPath = "synthetic-hetzner", CredentialGeneration = "test"
+        };
+        db.ProviderAccounts.Add(hetzner);
+        db.ProviderPlans.Add(new ProviderPlan
+        {
+            Id = "hetzner-plan", OrganizationId = "org", ProviderAccountId = hetzner.Id, ProviderAccount = hetzner,
+            Name = "Helsinki CPX32", NormalizedName = "HELSINKI CPX32", Region = "fsn1", Sku = "cpx32"
+        });
+        var profile = policy.Profiles["standard"];
+        profile.AllowedPlanIds = ["plan", "hetzner-plan"];
+        profile.AllowedSkus = ["cx-test", "cpx32"];
+        profile.AllowedRegions = ["nbg1", "fsn1"];
+        policy.Images.Clear();
+        policy.Images["vultr-ubuntu"] = new()
+        {
+            Source = WorkspaceRecipe.UbuntuSource, DisplayName = "Ubuntu 24.04", Enabled = true,
+            RuntimeQualified = true, QualifiedAt = clock.GetUtcNow().AddMinutes(-1), T3ConnectForNewWorkspaces = true,
+            ProviderAccountId = vultr.Id, ProviderImageId = "2284", AllowedRegions = ["nbg1"]
+        };
+        policy.Images["hetzner-ubuntu"] = new()
+        {
+            Source = WorkspaceRecipe.UbuntuSource, DisplayName = "Ubuntu 24.04", Enabled = true,
+            RuntimeQualified = true, QualifiedAt = clock.GetUtcNow().AddMinutes(-1), T3ConnectForNewWorkspaces = true,
+            ProviderAccountId = hetzner.Id, ProviderImageId = "161547269", AllowedRegions = ["fsn1"]
+        };
+        WorkspaceRecipe.Apply(policy);
+        policy.VolumeMonthlyRatePerGb = 0;
+        await db.SaveChangesAsync();
+
+        var selections = await Service().GetSelectionsAsync("org", null, default);
+        Assert.Contains(selections.Options, option => option.PlanId == "plan" && option.ImageId == "vultr-ubuntu");
+        Assert.Contains(selections.Options, option => option.PlanId == "hetzner-plan" && option.ImageId == "hetzner-ubuntu");
+
+        var workspace = await Service().CreateAsync(Create() with
+        {
+            ImageId = "hetzner-ubuntu", PlanId = "hetzner-plan", ExternalStorage = false, VolumeSizeGb = 0
+        }, "actor", default);
+        Assert.Equal(hetzner.Id, workspace.ProviderAccountId);
+        Assert.Equal("161547269", Primary(workspace).ProviderImage);
+        Assert.Equal(3, workspace.StorageLayout);
+        Assert.Equal("local", workspace.VolumeStatus);
+        Assert.Equal(0, workspace.VolumeSizeGb);
+        Assert.Null(workspace.ProviderVolumeId);
+        Assert.Empty(await db.DevelopmentWorkspaceOperations.ToListAsync());
+    }
+
+    [Theory]
+    [InlineData(CloudProvider.Hetzner, "ubuntu-24.04")]
+    [InlineData(CloudProvider.Hetzner, "")]
+    [InlineData(CloudProvider.Vultr, "ubuntu-24.04")]
+    [InlineData(CloudProvider.Hetzner, "00123")]
+    [InlineData(CloudProvider.DigitalOcean, "00123")]
+    [InlineData(CloudProvider.Vultr, "00123")]
+    public async Task NonCanonicalStockUbuntuImageIdsAreRejectedBeforeAdmission(
+        CloudProvider provider, string imageId)
+    {
+        (await db.ProviderAccounts.SingleAsync()).ProviderType = provider;
+        policy.Images["qualified"].Source = WorkspaceRecipe.UbuntuSource;
+        policy.Images["qualified"].ProviderImageId = imageId;
+        WorkspaceRecipe.Apply(policy);
+        await db.SaveChangesAsync();
+
+        var selections = await Service().GetSelectionsAsync("org", null, default);
+        Assert.DoesNotContain(selections.Options, option => option.PlanId == "plan");
+        Assert.Contains(selections.UnavailablePlans!, plan =>
+            plan.PlanId == "plan" && plan.Reason.Contains("canonical positive numeric provider image ID", StringComparison.Ordinal));
+
+        var error = await Assert.ThrowsAsync<DevelopmentWorkspaceException>(() => Workspace());
+        Assert.Equal("workspace_image_invalid", error.Code);
+        Assert.Contains("canonical positive numeric image ID", error.Message);
+        Assert.Empty(await db.DevelopmentWorkspaces.ToListAsync());
     }
 
     [Fact]

@@ -70,6 +70,64 @@ to verify what the organization can select. Rotation of provider credentials
 requires completed workspace operations and retired compute. Replacement
 credentials must still verify any retained volumes.
 
+### Enable an additional provider's stock Ubuntu workspace plan
+
+Provider accounts and plans are organization-scoped catalog records; workspace
+admission additionally requires an explicit deployment-policy image and size
+profile. Add one image entry per provider account and update a profile to allow
+the new plan ID, SKU, and region. For stock Ubuntu, use `Source: "ubuntu"` so
+the API and worker take the T3 version, protocol, manifest digest, and coding
+agent list from this release's pinned workspace recipe. Set
+`ProviderImageId` to the provider's actual positive numeric Ubuntu 24.04 system
+image/OS ID, not its display name or slug. Obtain that ID from the provider's
+image catalog; for Hetzner, use the `id` from its available Ubuntu 24.04 x86
+system-image entry. Image IDs are scoped to a provider account's configuration
+and are not interchangeable between providers.
+
+For example, after creating the `plan_helsinki` Hetzner plan and obtaining its
+numeric image ID, merge these entries into the installed
+`DevelopmentWorkspaces` policy:
+
+```json
+{
+  "DevelopmentWorkspaces": {
+    "Profiles": {
+      "standard": {
+        "MemoryGiB": 8,
+        "CpuCount": 4,
+        "ComputeHourlyRate": 0.05,
+        "AllowedPlanIds": ["plan_seed", "plan_helsinki"],
+        "AllowedSkus": ["vc2-4c-8gb", "cpx32"],
+        "AllowedRegions": ["ewr", "fsn1"]
+      }
+    },
+    "Images": {
+      "ubuntu-hetzner": {
+        "DisplayName": "Ubuntu 24.04",
+        "Source": "ubuntu",
+        "ProviderAccountId": "provider_hetzner",
+        "ProviderImageId": "161547269",
+        "AllowedRegions": ["fsn1"],
+        "Enabled": true,
+        "RuntimeQualified": true,
+        "QualifiedAt": "2026-11-29T00:00:00Z",
+        "T3ConnectForNewWorkspaces": true
+      }
+    }
+  }
+}
+```
+
+Replace the example IDs, image ID, region, SKU, and rate with the values for
+the registered account and its current catalog. Keep any existing profile
+entries when merging. Use the same `DevelopmentWorkspaces` policy file the API
+and worker load, then restart both services. The selections endpoint returns
+the options admitted by that policy and explains enabled plans that are still
+unavailable, including missing image/profile mappings and invalid stock image
+identities. The dashboard exposes those reasons alongside selectable plans.
+New workspaces use the VPS's local disk by default; `VolumeMonthlyRatePerGb` is
+needed only when an organization opts into external storage.
+
 Set `GitHub:ApiUrl` to the canonical public HTTPS API origin for GitHub App callbacks.
 For ephemeral Git workflows, add an explicit tenant/repository/base-ref push
 policy in `DevelopmentWorkspaces:Repositories`. A GitHub App connection created
@@ -136,6 +194,30 @@ mutations use `X-Municode-CSRF`. Scoped API keys use `workspaces:read` and
 `workspaces:write`. Provider, plan, and GitHub administration have their own
 scopes. CLI device login exchanges an approved session once and persists only
 the generated API key's hash.
+
+For a blocked start whose provider state needs reconciliation, an authorized
+workspace writer may request `POST
+/api/development-workspaces/{workspaceId}/vms/{vmId}/reconcile-start?organizationId=…`
+with `{"generation": 1}` (use the VM's current generation). The request is
+durable and handled by the worker; it is not a declaration that resources are
+absent. The worker releases the compute reservation only when no allocation was
+attempted or provider inventory confirms the exact generation-owned VM is
+absent, all recorded provider actions are terminal, and any retained volume is
+not recorded as attached (when provider verification is required, the worker
+also confirms retained-volume ownership and detachment). If firewall creation
+was attempted, the worker confirms its exact ownership and removes it only when
+unattached, then verifies firewall absence. A live VM, pending action, stale
+operation, ambiguous inventory, or ownership mismatch leaves the reservation
+blocked for manual investigation.
+
+For a Hetzner server-create HTTP 403, the blocked operation reports a fixed,
+sanitized reason when the provider supplies a recognized code; otherwise it
+reports a generic denial. A `resource_limit_exceeded` code calls for checking
+account or project resource limits, while a generic 403 does not identify its cause. The worker
+pauses the start without releasing its reservation or retrying the create.
+Investigate in the Hetzner Console or with support, then use the explicit
+reconciliation flow above; it still verifies resource absence before releasing
+quota. Provider messages and response details are never displayed.
 
 Runtime projects in this repository can reference `Municode.Common` for
 `WorkspaceDbContext`, workspace services, DTOs, gateway options and

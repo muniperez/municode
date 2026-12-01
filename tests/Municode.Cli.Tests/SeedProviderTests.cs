@@ -13,6 +13,46 @@ namespace Municode.Cli.Tests;
 public sealed class SeedProviderTests
 {
     [Theory]
+    [InlineData("hetzner", true)]
+    [InlineData("digitalocean", true)]
+    [InlineData("vultr", false)]
+    public async Task ProviderCloudInitClearsVendorRootExpiryWithoutChangingOtherProvidersOrSshHardening(
+        string provider, bool clearExpiredRootPassword)
+    {
+        var handler = new ProviderHandler(provider);
+        using var subject = new SeedProvider(provider, "synthetic-credential", handler);
+        var quote = await subject.QuoteAsync(
+            Selection(provider), new string('a', 32), false, CancellationToken.None);
+        await subject.CreateServerAsync(
+            State(provider, quote), "ssh-ed25519 AAAAsynthetic municode-seed", CancellationToken.None);
+
+        using var request = JsonDocument.Parse(handler.CreateBodies.Single());
+        var userData = request.RootElement.GetProperty("user_data").GetString()!;
+        var cloudInit = provider == "vultr"
+            ? Encoding.UTF8.GetString(Convert.FromBase64String(userData))
+            : userData;
+
+        var expected = """
+#cloud-config
+users:
+  - name: root
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAsynthetic municode-seed
+disable_root: false
+ssh_pwauth: false
+""";
+        if (clearExpiredRootPassword)
+            expected += "\n" + """
+runcmd:
+  - 'chage -d "$(date +%F)" root'
+""";
+        Assert.Equal(expected, cloudInit);
+        if (provider == "vultr")
+            Assert.Equal(Convert.ToBase64String(Encoding.UTF8.GetBytes(expected)), userData);
+    }
+
+    [Theory]
     [InlineData("hetzner")]
     [InlineData("digitalocean")]
     [InlineData("vultr")]
@@ -207,7 +247,7 @@ public sealed class SeedProviderTests
             using var journal = new SeedJournal(root, state.Id, true);
             var lifecycle = new SeedLifecycle(subject, new SeedHost(), journal, root, _ => { });
             var error = await Assert.ThrowsAsync<CliCommandException>(() =>
-                lifecycle.ResumeAsync(state, null, null, CancellationToken.None));
+                lifecycle.ResumeAsync(state, null, CancellationToken.None));
             Assert.Contains(field == "public_net" ? "public IPv4 changed" : "immutable operation", error.Message);
             Assert.Single(handler.CreateBodies);
         }

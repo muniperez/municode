@@ -496,7 +496,9 @@ public sealed partial class DevelopmentWorkspaceApiTests
         var actor = new ActorIdentity("browser_session", "member", null, null, new HashSet<string>());
         Assert.True(await authorization.CanAccessOrganizationAsync(actor, "org", OrganizationAction.ReadBudgets, default));
         Assert.Equal(manage, await authorization.CanAccessOrganizationAsync(actor, "org", OrganizationAction.ManageBudgets, default));
+        Assert.Equal(manage, await authorization.CanAccessOrganizationAsync(actor, "org", OrganizationAction.DeleteWorkspaces, default));
         Assert.False(await authorization.CanAccessOrganizationAsync(actor, "other", OrganizationAction.ReadBudgets, default));
+        Assert.False(await authorization.CanAccessOrganizationAsync(actor, "other", OrganizationAction.DeleteWorkspaces, default));
     }
 
     private static async Task<DevelopmentWorkspaceResponse> CreateNamed(HttpClient client, string name)

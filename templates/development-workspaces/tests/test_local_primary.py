@@ -270,6 +270,7 @@ class LocalBootTests(unittest.TestCase):
         self.state = dict(identity={key: self.config[key] for key in ("vmId", "generation", "kind")},
                           configDigest=rt.digest(self.config), phase="Ready")
         self.adapter = Mock(spec=rt.Linux)
+        self.adapter.has_local_mount.return_value = False
         for patcher in (patch.object(rt, "Linux", return_value=self.adapter),
                         patch.object(rt, "load_config", return_value=self.state)):
             patcher.start()
@@ -284,6 +285,20 @@ class LocalBootTests(unittest.TestCase):
         self.assertEqual(2, self.adapter.mount_local.call_count)
         self.adapter.volume_device.assert_not_called()
         self.adapter.mount.assert_not_called()
+
+    def test_service_recovery_reuses_same_filesystem_bind_without_lock_or_mount(self):
+        self.adapter.has_local_mount.return_value = True
+        with patch.object(rt.os.path, "ismount", return_value=False):
+            rt.mount_for_services(self.config, self.root)
+        self.adapter.verify_local_mount.assert_called_once_with(writable=True)
+        self.adapter.mount_local.assert_not_called()
+        self.assertFalse((self.root / "control.lock").exists())
+
+    def test_service_recovery_refuses_unverifiable_mount(self):
+        self.adapter.has_local_mount.side_effect = rt.Blocked("Cannot inspect mount table")
+        with self.assertRaisesRegex(rt.Blocked, "mount table"):
+            rt.mount_for_services(self.config, self.root)
+        self.adapter.mount_local.assert_not_called()
 
     def test_stopped_reboot_rebuilds_readonly_and_freezer_but_never_reopens_t3(self):
         for phase in ("Frozen", "Fenced", "Resuming"):
@@ -325,8 +340,6 @@ class LocalBindTests(unittest.TestCase):
         self.options = "rw,nodev,nosuid"
         self.commands = []
         original_stat, original_lstat = Path.stat, Path.lstat
-        original_subprocess_run = rt.subprocess.run
-
         def stat_path(path, *args, **kwargs):
             if path == self.workspace and self.mounted:
                 return original_stat(self.backing, *args, **kwargs)
@@ -350,18 +363,12 @@ class LocalBindTests(unittest.TestCase):
                 return self.options if argv[-1] == "OPTIONS" else str(self.workspace)
             return ""
 
-        def subprocess_run(argv, **kwargs):
-            if argv[:5] == ["findmnt", "-rn", "-M", str(self.workspace), "-o"] and argv[5:] == ["TARGET"]:
-                return SimpleNamespace(
-                    returncode=0 if self.mounted else 1,
-                    stdout=f"{self.workspace}\n" if self.mounted else "",
-                    stderr="",
-                )
-            return original_subprocess_run(argv, **kwargs)
+        def mount_entries():
+            return ([("8:1", "/", str(self.workspace), self.options)] if self.mounted else [])
 
         for patcher in (patch.object(self.adapter, "system_disk_root", return_value=self.backing),
                         patch.object(Path, "stat", stat_path), patch.object(Path, "lstat", lstat_path),
-                        patch.object(rt.subprocess, "run", side_effect=subprocess_run),
+                        patch.object(rt, "mount_entries", side_effect=mount_entries),
                         patch.object(rt, "run", side_effect=command)):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -442,11 +449,25 @@ class LocalBindTests(unittest.TestCase):
         with self.assertRaisesRegex(rt.Blocked, "bind mount is missing"):
             self.adapter.verify_workspace_mount()
         self.mounted = True
-        with patch.object(rt, "run", side_effect=lambda argv, **kwargs:
-                          str(self.workspace) + "\n" + str(self.workspace / "repos")
-                          if argv[-1] == "TARGET" else self.options):
+        with patch.object(rt, "mount_entries", return_value=[
+                ("8:1", "/", str(self.workspace), self.options),
+                ("8:1", "/foreign", str(self.workspace / "repos"), "rw")]):
             with self.assertRaisesRegex(rt.Blocked, "nested mounts"):
                 self.adapter.verify_workspace_mount()
+
+    def test_layout_two_nested_checkout_bind_is_allowed_but_stacked_is_not(self):
+        self.adapter.mount_local(create=True)
+        self.adapter.config["storageLayout"] = 2
+        (self.backing / rt.LAYOUT_MARKER).unlink()
+        self.adapter.local_marker(self.backing, create=True)
+        entries = [("8:1", "/", str(self.workspace), self.options),
+                   ("8:1", "/local/repos", str(self.workspace / "repos"), "rw,nodev,nosuid")]
+        with patch.object(rt.os.path, "ismount", return_value=False), \
+                patch.object(rt, "mount_entries", return_value=entries):
+            self.adapter.verify_local_mount(writable=True)
+        with patch.object(rt, "mount_entries", return_value=entries + entries[1:]), \
+                self.assertRaisesRegex(rt.Blocked, "stacked"):
+            self.adapter.verify_local_mount(writable=True)
 
     def test_system_disk_root_refuses_external_device_filesystem_and_symlink(self):
         original_stat = os.stat

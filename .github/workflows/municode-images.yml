@@ -4,11 +4,15 @@ on:
   pull_request:
     paths:
       - .github/workflows/municode-images.yml
+      - .github/workflows/delivery.yml
       - src/Municode.Api/**
       - src/Municode.Worker/**
       - src/Municode.Gateway/**
       - src/Municode.Common/**
   push:
+    branches:
+      - main
+      - release/1.0
     tags:
       - municode-v*
 
@@ -16,6 +20,47 @@ permissions:
   contents: read
 
 jobs:
+  candidate:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Confirm and report tested source revision
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tested_sha="$(git rev-parse HEAD)"
+          test "$tested_sha" = "$GITHUB_SHA"
+          echo "sha=$tested_sha" >> "$GITHUB_OUTPUT"
+          echo "Building non-published component images from \`$tested_sha\`." >> "$GITHUB_STEP_SUMMARY"
+      - name: Build exact-SHA API, worker, and gateway images without publishing
+        shell: bash
+        env:
+          TESTED_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          build_candidate() {
+            local component="$1"
+            local dockerfile="$2"
+            local image="municode-${component}:ci-${TESTED_SHA}"
+            docker build \
+              --file "$dockerfile" \
+              --label "org.opencontainers.image.revision=${TESTED_SHA}" \
+              --tag "$image" .
+            local revision
+            revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+            test "$revision" = "$TESTED_SHA"
+            local image_id
+            image_id="$(docker image inspect --format '{{.Id}}' "$image")"
+            printf '| %s | `%s` | `%s` |\n' "$component" "$revision" "$image_id" >> "$GITHUB_STEP_SUMMARY"
+          }
+          printf '\n| Component | Source revision | Local image ID |\n| --- | --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          build_candidate api src/Municode.Api/Dockerfile
+          build_candidate worker src/Municode.Worker/Dockerfile
+          build_candidate gateway src/Municode.Gateway/Dockerfile
+
   publish:
     if: github.repository == 'muniperez/municode' && startsWith(github.ref, 'refs/tags/municode-v')
     runs-on: ubuntu-24.04
@@ -48,13 +93,3 @@ jobs:
           docker buildx build --platform linux/amd64,linux/arm64 --push \
             --file src/Municode.Gateway/Dockerfile \
             --tag "ghcr.io/muniperez/municode-gateway:$version" .
-
-  contracts:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: |
-          test -f src/Municode.Api/Dockerfile
-          test -f src/Municode.Worker/Dockerfile
-          test -f src/Municode.Gateway/Dockerfile

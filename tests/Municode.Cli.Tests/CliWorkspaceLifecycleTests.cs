@@ -119,6 +119,20 @@ public sealed class CliWorkspaceLifecycleTests
     }
 
     [Fact]
+    public async Task ForceDeleteUsesExplicitConfirmationAndWarnsAboutVpsAndRetainedData()
+    {
+        using var context = new CliTestContext();
+        Assert.Equal(CliExitCodes.ValidationError, await context.Run("delete", "workspace", "--force=false"));
+        Assert.Empty(context.Handler.Requests);
+        Assert.Equal(CliExitCodes.Success, await context.Run("delete", "workspace", "--force", "--organization", "org"));
+        var request = context.Handler.Requests.Last();
+        Assert.Equal("DELETE", request.Method);
+        Assert.Equal("/api/development-workspaces/workspace?organizationId=org&force=true", request.Path);
+        Assert.Contains("destroys its VPS/local disk", context.Console.Output);
+        Assert.Contains("bypasses the clean-stop requirement", context.Console.Output);
+    }
+
+    [Fact]
     public async Task LocalDeletionInProgressDoesNotNeedVolumeStatus()
     {
         using var context = new CliTestContext();
@@ -175,6 +189,15 @@ public sealed class CliWorkspaceLifecycleTests
         Assert.Equal(CliExitCodes.ValidationError, await context.Run([.. options]));
         Assert.Empty(context.Handler.Requests);
         Assert.Contains("--confirm-permanent-deletion", context.Console.Error);
+    }
+
+    [Fact]
+    public async Task ForceAndNormalDeleteConfirmationsCannotBeCombined()
+    {
+        using var context = new CliTestContext();
+        Assert.Equal(CliExitCodes.ValidationError,
+            await context.Run("delete", "workspace", "--force", "--confirm-permanent-deletion"));
+        Assert.Empty(context.Handler.Requests);
     }
 
     [Theory]

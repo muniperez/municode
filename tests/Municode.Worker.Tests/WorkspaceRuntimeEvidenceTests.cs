@@ -8,6 +8,84 @@ namespace Municode.Worker.Tests.DevelopmentWorkspaces;
 public sealed class WorkspaceRuntimeEvidenceTests
 {
     [Theory]
+    [InlineData("""{"diagnostic":{"stage":"supervisor-action","failureType":"blocked","supervisor":{"stage":"request","failureType":"tool_exit","tool":"systemctl","toolAction":"start","exitCode":3,"errno":13}}}""",
+        "supervisor-action", "blocked", "request", "tool_exit")]
+    [InlineData("""{"diagnostic":{"stage":"enrollment","failureType":"enrollment_ambiguous"}}""",
+        "enrollment", "enrollment_ambiguous", null, null)]
+    [InlineData("""{"diagnostic":{"stage":"t3-readiness","failureType":"blocked"}}""",
+        "t3-readiness", "blocked", null, null)]
+    public void BootstrapRejectionCapturesKnownCategories(string json, string stage, string failure,
+        string? supervisorStage, string? supervisorFailure)
+    {
+        using var document = JsonDocument.Parse(json);
+        var result = WorkspaceBootstrapRejection.Capture(document.RootElement, DateTimeOffset.UtcNow);
+        Assert.Equal(stage, result.Diagnostic.Stage);
+        Assert.Equal(failure, result.Diagnostic.FailureType);
+        Assert.Equal(supervisorStage, result.Supervisor?.Stage);
+        Assert.Equal(supervisorFailure, result.Supervisor?.FailureType);
+    }
+
+    [Theory]
+    [InlineData("Checkout mount is missing", "checkout_mount_missing")]
+    [InlineData("Checkout mount options are unsafe", "checkout_mount_unsafe")]
+    [InlineData("Tool unavailable or failed: findmnt", "findmnt_failed")]
+    public void BootstrapSupervisorReasonUsesExistingRuntimeTaxonomy(string reason, string code)
+    {
+        using var runtime = JsonDocument.Parse(JsonSerializer.Serialize(new { reason }));
+        Assert.Equal(code, WorkspaceRuntimeRejection.ReadReasonCode(runtime.RootElement));
+        using var bootstrap = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            diagnostic = new { stage = "supervisor-action", supervisor = new { reasonCode = code } }
+        }));
+        var result = WorkspaceBootstrapRejection.Capture(bootstrap.RootElement, DateTimeOffset.UtcNow);
+        Assert.Equal(code, result.Supervisor?.ReasonCode);
+        Assert.Contains(code, result.Summary);
+    }
+
+    [Theory]
+    [InlineData("""{"reasonCode":"secret-token"}""")]
+    [InlineData("""{"reasonCode":"checkout_mount_missing:secret-token"}""")]
+    [InlineData("""{"reasonCode":"checkout_mount_missing","reasonCode":"secret-token"}""")]
+    [InlineData("""{"reasonCode":{"secret":"secret-token"}}""")]
+    [InlineData("{}")]
+    public void BootstrapSupervisorReasonRejectsUnknownOrAmbiguousCodes(string supervisor)
+    {
+        using var document = JsonDocument.Parse("{\"diagnostic\":{\"supervisor\":" + supervisor + "}}");
+        var result = WorkspaceBootstrapRejection.Capture(document.RootElement, DateTimeOffset.UtcNow);
+        Assert.Equal("unrecognized_runtime_rejection", result.Supervisor?.ReasonCode);
+        Assert.DoesNotContain("secret", JsonSerializer.Serialize(result));
+        Assert.DoesNotContain("secret", result.Summary);
+    }
+
+    [Theory]
+    [InlineData("""{"reason":"secret","diagnostic":{"stage":"secret","failureType":"enrollment_ambiguous","tool":"secret","toolAction":"secret","exitCode":999,"errno":-1,"supervisor":{"stage":"secret","failureType":"secret","tool":"secret","exitCode":true}}}""")]
+    [InlineData("""{"diagnostic":{"stage":"enrollment","stage":"secret","failureType":"secret","supervisor":"secret"}}""")]
+    [InlineData("null")]
+    public void BootstrapRejectionWithholdsUntrustedAndMalformedFields(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var result = WorkspaceBootstrapRejection.Capture(document.RootElement, DateTimeOffset.UtcNow);
+        Assert.Equal("unknown", result.Diagnostic.Stage);
+        Assert.Equal("unknown", result.Diagnostic.FailureType);
+        Assert.Null(result.Diagnostic.Tool);
+        Assert.Null(result.Diagnostic.ExitCode);
+        Assert.Null(result.Diagnostic.Errno);
+        Assert.DoesNotContain("secret", JsonSerializer.Serialize(result));
+        Assert.DoesNotContain("secret", result.Summary);
+    }
+
+    [Theory]
+    [InlineData("""{"ok":true}""", true)]
+    [InlineData("""{"ok":false,"ok":true}""", false)]
+    [InlineData("""{"ok":"true"}""", false)]
+    [InlineData("null", false)]
+    public void BootstrapSuccessRequiresAnUnambiguousBoolean(string json, bool expected)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(expected, WorkspaceBootstrapRejection.IsSuccess(document.RootElement));
+    }
+
+    [Theory]
     [InlineData("""{"ok":false,"state":"private bearer","reason":"/private/key","diagnostic":{"stage":"private bearer","failureType":"/private/key","tool":"private bearer","toolAction":"/private/key","exitCode":99999999999,"errno":-1},"password":"private bearer"}""")]
     [InlineData("""{"ok":false,"state":{},"reason":[],"diagnostic":{"stage":false,"failureType":{},"tool":[],"exitCode":"13","errno":{}}}""")]
     [InlineData("""{"ok":false,"diagnostic":"private bearer"}""")]
@@ -123,6 +201,19 @@ public sealed class WorkspaceRuntimeEvidenceTests
         Assert.Contains("KbdInteractiveAuthentication no\n", sshPolicy);
         Assert.Contains("PermitRootLogin prohibit-password\n", sshPolicy);
         Assert.DoesNotContain("UsePAM no", sshPolicy);
+        var first = payload.GetProperty("runcmd")[0];
+        Assert.Equal(["/bin/sh", "-c", "passwd -l root && chage -d \"$(date +%F)\" root"],
+            first.EnumerateArray().Select(x => x.GetString()).ToArray());
+        Assert.False(payload.TryGetProperty("bootcmd", out _));
+    }
+
+    [Theory]
+    [InlineData("You are required to change your password immediately (administrator enforced).\nWARNING: Your password has expired.\nPassword change required but no TTY available.\n", true)]
+    [InlineData("Permission denied\n", false)]
+    [InlineData(null, false)]
+    public void ProvisionProbeTreatsPendingRootPasswordChangeAsTransient(string? error, bool pending)
+    {
+        Assert.Equal(pending, WorkspaceRuntimeTransport.IsPasswordChangePending(error));
     }
 
     [Theory]
@@ -160,7 +251,7 @@ public sealed class WorkspaceRuntimeEvidenceTests
         Assert.Equal("root:root", launcher.GetProperty("owner").GetString());
         Assert.Equal("0755", launcher.GetProperty("permissions").GetString());
         Assert.Contains("set -- login --device-auth", launcher.GetProperty("content").GetString());
-        Assert.Contains("readlink /usr/local/bin/codex", payload.GetProperty("runcmd")[0][2].GetString());
+        Assert.Contains("readlink /usr/local/bin/codex", payload.GetProperty("runcmd")[1][2].GetString());
     }
 
     [Theory]

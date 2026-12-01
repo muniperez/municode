@@ -52,24 +52,34 @@ public sealed partial class DevelopmentWorkspaceProcessor
     {
         db.ChangeTracker.Clear();
         var vm = await db.DevelopmentWorkspaceVms.AsNoTracking().SingleOrDefaultAsync(x => x.Id == job.VmId, ct);
-        if (vm is null || vm.Generation != job.Generation || vm.Phase != "ready")
+        if (vm is null || vm.Generation != job.Generation)
         {
             // The runtime stops folder jobs before it stops the dev environment.
             await lifecycle.RecordFilesystemJobAsync(job.Id, null, "dev_environment_stopped", ct);
             return;
         }
+        var deleting = vm.Phase == "deleting";
+        if (vm.Phase != "ready" && !deleting)
+        {
+            // Existing stop flows stop the runtime before changing the VM phase.
+            await lifecycle.RecordFilesystemJobAsync(job.Id, null, "dev_environment_stopped", ct);
+            return;
+        }
         var budget = job.Kind == DevelopmentWorkspaceFilesystemJobKinds.DirectoryDeletion ? FilesystemDeleteBudget : FilesystemScanBudget;
         var overdue = job.StartedAt is { } started && started.Add(budget + FilesystemGrace) < Now;
-        var cancel = job.CancelRequested || overdue || vm.DesiredState != "running";
+        var cancel = deleting || job.CancelRequested || overdue || vm.DesiredState != "running";
         try
         {
             var report = Result(await runtime.CallAsync(Target(vm), job.Id, cancel ? "fs-job-cancel" : "fs-job-status",
                 new { jobId = job.Id }, ct));
+            if (deleting && (!report.TryGetProperty("state", out var state)
+                    || state.GetString() is not ("completed" or "lost")))
+                return;
             await lifecycle.RecordFilesystemJobAsync(job.Id, report, null, ct);
         }
         catch (Exception error) when (!ct.IsCancellationRequested && error is not DevelopmentWorkspaceException)
         {
-            if (job.StartedAt is { } started2 && started2.Add(budget + FilesystemGrace * 4) < Now)
+            if (!deleting && job.StartedAt is { } started2 && started2.Add(budget + FilesystemGrace * 4) < Now)
                 await lifecycle.RecordFilesystemJobAsync(job.Id, null, "runtime_unreachable", ct);
         }
     }

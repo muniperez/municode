@@ -97,12 +97,17 @@ public sealed class DevelopmentWorkspacesController(
 
     [HttpDelete("{id}")]
     public async Task<IResult> Delete(string id, [FromQuery] string organizationId,
-        [FromQuery] bool confirmPermanentDeletion, CancellationToken ct)
+        [FromQuery] bool confirmPermanentDeletion, [FromQuery] bool force, CancellationToken ct)
     {
-        if (!await CanAsync(organizationId, OrganizationAction.WriteWorkspaces, ct)) return EndpointResults.Forbidden();
+        if (!await CanAsync(organizationId,
+                force ? OrganizationAction.DeleteWorkspaces : OrganizationAction.WriteWorkspaces, ct))
+            return EndpointResults.Forbidden();
         try
         {
-            var response = workspaces.ToResponse(await workspaces.DeleteAsync(id, organizationId, confirmPermanentDeletion, ActorId(), ct));
+            var deleted = force
+                ? await workspaces.ForceDeleteAsync(id, organizationId, ActorId(), ct)
+                : await workspaces.DeleteAsync(id, organizationId, confirmPermanentDeletion, ActorId(), ct);
+            var response = workspaces.ToResponse(deleted);
             return response.Phase == "deleted" ? Results.Ok(response)
                 : Results.Accepted($"/api/development-workspaces/{Uri.EscapeDataString(id)}?organizationId={Uri.EscapeDataString(organizationId)}", response);
         }
@@ -135,6 +140,12 @@ public sealed class DevelopmentWorkspacesController(
     public Task<IResult> StartVm(string id, string vmId, [FromQuery] string organizationId,
         [FromBody] DevelopmentWorkspaceGenerationRequest request, CancellationToken ct) =>
         MutateAsync(organizationId, () => workspaces.StartVmAsync(id, organizationId, vmId, request.Generation, ct), ct);
+
+    [HttpPost("{id}/vms/{vmId}/reconcile-start")]
+    public Task<IResult> ReconcileStart(string id, string vmId, [FromQuery] string organizationId,
+        [FromBody] DevelopmentWorkspaceGenerationRequest request, CancellationToken ct) =>
+        MutateAsync(organizationId, () => workspaces.RequestStartReconciliationAsync(
+            id, organizationId, vmId, request.Generation, ct), ct);
 
     [HttpPost("{id}/vms/{vmId}/stop")]
     public Task<IResult> StopVm(string id, string vmId, [FromQuery] string organizationId,

@@ -35,6 +35,10 @@ follow a short first-run wizard: create the organization, then optionally connec
 a GitHub App. Skipping leaves GitHub setup available later in **Settings →
 GitHub**.
 
+The getting-started guide offers first-workspace setup when the selected
+organization has no workspaces. If it already has a workspace, the guide opens
+the Workspaces list instead.
+
 When an operator enables workspace maintenance during a deploy, the dashboard
 shows an accessible maintenance banner on workspace pages. Workspace changes
 are paused while the banner is active, but workspace reads and existing T3 or
@@ -66,16 +70,22 @@ For the common upgrade, register an existing host (including one not created
 with seed), review a plan, then approve exactly that plan:
 
 ```sh
-municode instance add production --ssh ops@control.example.com \
-  --confirm-host-fingerprint SHA256:...
+municode instance add production --ssh ops@control.example.com
 municode deploy plan --instance production --release latest
 municode deploy apply <operation> --approve <digest>
 ```
 
-Verify the fingerprint independently. Deploy uses pinned SSH and requires root
-or passwordless `sudo -n`. Plan stages the release and checks whether it can be
-deployed; it does not switch services, run migrations or change operator
-configuration.
+Before the first authenticated probe, registration automatically pins the first
+host key observed over SSH without independently authenticating it (trust on
+first use). An attacker intercepting that first connection could impersonate the
+host, so register on a trusted network. If a failed or interrupted attempt
+publishes no registration, a retry is a new first-use attempt. For a registered
+instance, later connections strictly check the saved key against its recorded
+fingerprint and the remote host; probes also check the installation ID. Missing,
+invalid or mismatched saved keys and changed remote keys are rejected, not
+replaced; investigate unexpected changes. Deploy requires root or passwordless
+`sudo -n`. Plan stages the release and checks whether it can be deployed; it
+does not switch services, run migrations or change operator configuration.
 
 | Command | Effect |
 | --- | --- |
@@ -142,6 +152,8 @@ transport errors before a result is available are reported on stderr.
 
 Use the API URL and a short-lived or scoped key issued by your installation.
 Use `workspaces:read` for inspection and `workspaces:write` only for mutations.
+Force deletion requires an organization owner/admin user session; API keys cannot
+authorize this destructive operation.
 Do not enter provider credentials on the command line where process inspection
 can expose them.
 
@@ -160,18 +172,83 @@ only copy: provider deletion or replacement loses it. Automatic replacement and
 next-start resize are not supported for local-only primary VMs (a resize change
 returns `workspace_local_resize_unsupported`). Only separately confirmed
 workspace **Delete** destroys the VPS and disk and ends its compute billing.
-The dashboard requires typing the workspace name; CLI deletion requires
-`--confirm-permanent-deletion`. Stop is not a substitute for Delete.
+Normal CLI deletion requires `--confirm-permanent-deletion`; the dashboard
+requires typing the workspace name. Stop is not a substitute for Delete.
+
+Normal deletion requires every VM to be cleanly stopped. If a stale workspace
+cannot complete a clean stop, an organization owner or admin can use the
+explicitly destructive force path:
+
+```sh
+municode workspaces delete <workspace-id> --force
+```
+
+`--force` is the confirmation. It bypasses the clean-stop precondition, destroys
+the workspace VPS (including its local disk and all local-only data) and any
+workspace-owned retained volume, and releases reserved compute/storage only
+after provider cleanup is verified. It revokes gateway routes and sessions
+before cleanup, and waits for existing folder jobs to stop before provider
+cleanup. A live worker lease must finish first. If provider identity,
+ownership or a deletion outcome is uncertain, Municode preserves the remaining
+state and quota; resolve the blocker and retry with `--force`. Normal confirmed
+delete behavior is unchanged. Force deletion waits for a recorded provider
+deletion action before reconciling the VPS again; a surviving VPS must still
+pass exact ownership checks, and provider absence must still be confirmed.
+DigitalOcean and Vultr report deletion completion here by VPS absence, not by
+an independently tracked provider action.
+
+If the first start of a VM fails before enrollment after its VPS exists (during
+allocation, server readiness, stock image provisioning, SSH readiness, volume
+attach or mount, or bootstrap) on a workspace with external storage, a
+normal stop skips the unreachable runtime and fences the guest by deleting its
+exactly owned VPS. The retained volume is kept, compute quota is released, and
+the stop records `unenrolled_bootstrap_failure_fenced_by_server_delete`. The
+workspace can then restart or be deleted normally. If the VPS or volume lacks
+exact ownership proof, the stop reports `workspace_unenrolled_ownership_unconfirmed`
+and deletes nothing. If no volume is recorded, it reports
+`workspace_unenrolled_volume_unrecorded`. A start records the volume before it
+creates the VPS, so this indicates a reconciliation gap. If the start failed
+during allocation and more than one owned VPS is found, the stop reports
+`workspace_unenrolled_allocation_unconfirmed` and deletes nothing.
+
+If you stop a workspace before its start sent the request to create the VPS, for
+example right after creating it, the stop deletes any firewall that start
+created, releases the VM reservation, and finishes as `stopped`. When the create
+request may already have been sent, the stop first confirms over a short settle
+period that no owned VPS appeared. While it waits, it reports
+`workspace_allocation_settling`. If a VPS does appear, the stop deletes it as
+described above. If the stop can't match provider state to the interrupted
+start, it reports `workspace_allocation_unconfirmed`. For an ephemeral VM, it
+reports `workspace_unallocated_saved_source_unconfirmed`. In both cases it
+deletes nothing and keeps the reservation.
+
+A local-disk workspace (the default) keeps its data on the VPS disk, so stop
+never deletes that VPS. If the workspace's first VPS never enrolled, the
+workspace never had a gateway route, session, task, folder job, resumed run, or
+saved stop. In that case the stop reports `workspace_unenrolled_delete_required`.
+Run a normal `municode workspaces delete`. It deletes the exactly owned VPS
+without contacting the guest, removes its IP and firewall, releases quota, and
+records `unenrolled_bootstrap_failure_fenced_by_server_delete`.
+
+For any other unenrolled local-disk VM, or an ephemeral VM, the stop reports
+`workspace_unenrolled_data_unconfirmed`. The VPS and any data remain reserved
+and billed because missing enrollment does not prove that the disk is empty.
+An operator must reconcile the data and provider resources. Force deletion is
+destructive and requires explicit confirmation.
 
 To opt into a separately billed retained volume, choose **Customize → Use
 external storage** in the create dialog, or pass `--external-storage --volume-gb
 20` to `municode workspaces create`. Without opt-in, `--volume-gb` is ignored and
 the local workspace's stored volume size is zero. Local cost estimates need no
 storage GB or volume price; they include billed stopped compute. Existing
-volume-backed workspaces remain unchanged (`storageLayout: 1` or `2`): Stop
-retains the volume and releases compute, and Start restores a new generation
-(with checkpoint restore for layout 2). External storage remains billed while
-stopped and is not a backup. Deletion is permanent and separately confirmed.
+external-storage workspaces keep `/workspace` on the VPS system disk; the
+separate retained volume stores repository checkpoints only. If its device is
+unavailable, local work stays usable while checkpointing reports **Unavailable**.
+Stop must save a final checkpoint before the VPS can be replaced. Start may use a
+new VPS and restores repositories only; T3 state, home, artifacts and other local
+files are not included. External storage remains billed while stopped. Optional
+encrypted checkpoint export also covers repositories only, not the whole VPS.
+Deletion is permanent and separately confirmed.
 External storage opt-in is unavailable in the dashboard when volume pricing is
 missing or reported as zero; local-only creation remains available.
 

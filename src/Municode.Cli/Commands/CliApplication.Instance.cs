@@ -27,7 +27,7 @@ public sealed partial class CliApplication
                 continue;
             }
             SeedGuard.Require(action == "add"
-                && option is "--ssh" or "--identity-file" or "--confirm-host-fingerprint",
+                && option is "--ssh" or "--identity-file",
                 "Unknown instance option. See 'municode help instance'.");
             SeedGuard.Require(index + 1 < args.Length && !string.IsNullOrWhiteSpace(args[index + 1])
                 && !args[index + 1].StartsWith("--", StringComparison.Ordinal), $"{option} requires a value.");
@@ -52,9 +52,7 @@ public sealed partial class CliApplication
                 "add" => await _instances.AddAsync(name!,
                     options.GetValueOrDefault("--ssh") ?? throw new CliCommandException(
                         CliExitCodes.ValidationError, "Instance add requires --ssh <destination>."),
-                    options.GetValueOrDefault("--identity-file"),
-                    options.GetValueOrDefault("--confirm-host-fingerprint"),
-                    _console.IsInteractive ? ConfirmInstanceFingerprint : null, ct),
+                    options.GetValueOrDefault("--identity-file"), ct),
                 "show" => await _instances.ShowAsync(name!, ct),
                 _ => _instances.Remove(name!)
             };
@@ -73,13 +71,6 @@ public sealed partial class CliApplication
         }
     }
 
-    private bool ConfirmInstanceFingerprint(string fingerprint)
-    {
-        _console.WriteError($"SSH host fingerprint: {fingerprint}");
-        _console.WriteError("Verify it independently, then type the exact fingerprint to continue:");
-        return _console.ReadLine()?.Trim() == fingerprint;
-    }
-
     private void PrintInstance(InstanceEntry entry, bool details)
     {
         _console.WriteLine($"Instance {entry.Name}: {entry.Host.ApiHostname}, SSH {entry.Ssh.Destination} "
@@ -95,11 +86,11 @@ public sealed partial class CliApplication
     private void PrintInstanceHelp()
     {
         _console.WriteLine("Usage:");
-        _console.WriteLine("  municode instance add <name> --ssh <destination> [--identity-file <path>]");
-        _console.WriteLine("    [--confirm-host-fingerprint SHA256:...] [--json]");
+        _console.WriteLine("  municode instance add <name> --ssh <destination> [--identity-file <path>] [--json]");
         _console.WriteLine("  municode instance list [--json]");
         _console.WriteLine("  municode instance show <name> [--json]");
         _console.WriteLine("  municode instance remove <name> [--json]");
+        _console.WriteLine("Add trusts and pins the first observed SSH host key; use a trusted network.");
         _console.WriteLine("Add and show probe the host read-only. List and remove only access the local registry.");
     }
 }

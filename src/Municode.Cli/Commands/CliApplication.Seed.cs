@@ -13,7 +13,7 @@ public sealed partial class CliApplication
     [
         "--provider", "--region", "--size", "--dashboard-hostname", "--api-hostname",
         "--gateway-domain", "--release", "--credential-file", "--approve",
-        "--confirm-console-fingerprint", "--instance-name", "--workspace-provider",
+        "--instance-name", "--workspace-provider",
         "--bundle-dir", "--trust"
     ];
 
@@ -30,10 +30,10 @@ public sealed partial class CliApplication
                 "Supply the recorded seed operation ID.");
         var options = ParseSeedOptions(args.Skip(optionOffset).ToArray());
         var allowed = action == "plan"
-            ? SeedValues.Except(["--approve", "--confirm-console-fingerprint"]).ToHashSet()
+            ? SeedValues.Except(["--approve"]).ToHashSet()
             : action is "status" or "rotate-setup-token" or "clean-staging" or "prepare-host"
                 ? []
-                : new HashSet<string>(["--credential-file", "--approve", "--confirm-console-fingerprint"]);
+                : new HashSet<string>(["--credential-file", "--approve"]);
         SeedGuard.Require(options.Keys.All(allowed.Contains),
             "That option is not valid for this seed action. Selection is immutable after plan.");
         if (action == "status")
@@ -121,7 +121,8 @@ public sealed partial class CliApplication
             {
                 SeedGuard.Require(state.IsComplete && state.HostFingerprint is not null && state.Server?.Address is not null,
                     "Host preparation requires a completed seed with a pinned SSH host.");
-                await _seed.Host().PrepareAsync(state, journal.DirectoryPath, cancellationToken);
+                var host = await PinnedSeedHostAsync(state, journal, cancellationToken);
+                await host.PrepareAsync(state, journal.DirectoryPath, cancellationToken);
                 _console.WriteLine("Control-plane host prerequisites verified.");
                 return CliExitCodes.Success;
             }
@@ -129,7 +130,8 @@ public sealed partial class CliApplication
             {
                 SeedGuard.Require(state.IsComplete && state.HostFingerprint is not null && state.Server?.Address is not null,
                     "Staging cleanup requires a completed seed with a pinned SSH host.");
-                await _seed.Host().CleanStagingAsync(state, journal.DirectoryPath, cancellationToken);
+                var host = await PinnedSeedHostAsync(state, journal, cancellationToken);
+                await host.CleanStagingAsync(state, journal.DirectoryPath, cancellationToken);
                 _console.WriteLine("Completed seed release staging removed.");
                 return CliExitCodes.Success;
             }
@@ -138,7 +140,8 @@ public sealed partial class CliApplication
                 SeedGuard.Require(state.IsComplete && state.InstallationId is not null
                     && state.HostFingerprint is not null && state.Server?.Address is not null,
                     "Setup token rotation requires a completed seed with a pinned SSH host.");
-                await _seed.Host().RotateSetupTokenAsync(state, journal.DirectoryPath, cancellationToken);
+                var host = await PinnedSeedHostAsync(state, journal, cancellationToken);
+                await host.RotateSetupTokenAsync(state, journal.DirectoryPath, cancellationToken);
                 var tokenPath = Path.Combine(journal.DirectoryPath, "setup-token");
                 var dashboard = state.Plan.Selection.DashboardHostname;
                 if (_console.IsInteractive && SeedLifecycle.SetupLink(dashboard, tokenPath) is { } link)
@@ -169,13 +172,17 @@ public sealed partial class CliApplication
             var lifecycle = new SeedLifecycle(provider, _seed.Host(), journal, release.Directory,
                 _console.WriteLine, state.RegisterWorkspaceProvider ? credential : null,
                 _console.IsInteractive && _console.IsOutputTerminal);
-            await lifecycle.ResumeAsync(state,
-                options.GetValueOrDefault("--approve"),
-                options.GetValueOrDefault("--confirm-console-fingerprint"),
-                cancellationToken);
+            await lifecycle.ResumeAsync(state, options.GetValueOrDefault("--approve"), cancellationToken);
             if (state.IsComplete) await RegisterCompletedSeedAsync(state, journal, cancellationToken);
             return state.IsComplete ? CliExitCodes.Success : CliExitCodes.ValidationError;
         }
+    }
+
+    private async Task<ISeedHost> PinnedSeedHostAsync(SeedState state, SeedJournal journal, CancellationToken ct)
+    {
+        var host = _seed.Host();
+        await host.TrustAsync(state, journal.DirectoryPath, ct);
+        return host;
     }
 
     private bool WorkspaceProviderChoice(string? option, string provider)
@@ -250,7 +257,7 @@ public sealed partial class CliApplication
         _console.WriteLine("    --credential-file <owner-only-path>");
         _console.WriteLine("    [--instance-name <name>] (defaults to the dashboard hostname) [--workspace-provider <yes|no>]");
         _console.WriteLine("  municode seed apply <operation> --credential-file <path> --approve <digest>");
-        _console.WriteLine("  municode seed resume <operation> --credential-file <path> [--confirm-console-fingerprint <SHA256:...>]");
+        _console.WriteLine("  municode seed resume <operation> --credential-file <path>");
         _console.WriteLine("  municode seed status <operation>");
         _console.WriteLine("  municode seed rotate-setup-token <operation>");
         _console.WriteLine("  municode seed clean-staging <operation>");
@@ -259,6 +266,7 @@ public sealed partial class CliApplication
         _console.WriteLine("--bundle-dir --trust local-build seeds an unsigned scripts/delivery/build-release.sh output");
         _console.WriteLine("after the same manifest, checksum, image and archive checks as deploy; signed releases are the default.");
         _console.WriteLine("Seed provisions one control-plane VPS only and never creates coding VMs.");
+        _console.WriteLine("Seed pins the first SSH host key automatically after verifying provider ownership; later key changes are rejected.");
         _console.WriteLine("Plan asks whether to reuse the same provider account for coding VMs (default yes); unattended plan keeps the default.");
         _console.WriteLine("On yes, the control plane registers it as 'Default provider' with a default stock-Ubuntu workspace plan");
         _console.WriteLine("after first-owner setup, so users can launch coding VMs immediately. --workspace-provider no opts out.");

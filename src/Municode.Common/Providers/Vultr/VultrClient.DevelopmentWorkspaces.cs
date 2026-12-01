@@ -110,18 +110,21 @@ public sealed partial class VultrClient : IDevelopmentWorkspaceProvider
         if (doc is null) return null;
         var snapshot = doc.RootElement.GetProperty("snapshot");
         string? family = null, architecture = null;
-        if (snapshot.TryGetProperty("os_id", out var osId) && osId.ValueKind == JsonValueKind.Number)
+        int? providerOsId = snapshot.TryGetProperty("os_id", out var osId) && osId.ValueKind == JsonValueKind.Number && osId.TryGetInt32(out var parsedOsId)
+            ? parsedOsId : null;
+        if (providerOsId is { } snapshotOsId)
         {
             foreach (var os in await VultrListAsync("os", "os", ct))
             {
-                if (os.GetProperty("id").GetInt32() != osId.GetInt32()) continue;
+                if (os.GetProperty("id").GetInt32() != snapshotOsId) continue;
                 family = os.TryGetProperty("family", out var f) ? f.GetString() : null;
                 architecture = os.TryGetProperty("arch", out var a) ? a.GetString() : null;
             }
         }
+        var status = snapshot.GetProperty("status").GetString();
         return new(snapshot.GetProperty("id").GetString()!,
-            snapshot.GetProperty("status").GetString() == "complete" ? "available" : snapshot.GetProperty("status").GetString()!,
-            "snapshot", architecture == "x64" ? "x86" : architecture ?? "", family, new Dictionary<string, string>());
+            status == "complete" ? "available" : status!,
+            "snapshot", architecture == "x64" ? "x86" : architecture ?? "", family, new Dictionary<string, string>(), providerOsId, architecture, status);
     }
 
     public async Task<WorkspaceCloudAction> GetWorkspaceActionAsync(string resource, string id, CancellationToken ct)
@@ -281,7 +284,8 @@ public sealed partial class VultrClient : IDevelopmentWorkspaceProvider
         if (group is null) return;
         if (group.Description != FirewallDescription(labels))
             throw new InvalidOperationException("Workspace provider ownership does not match the recorded resource identity.");
-        if (group.Instances != 0) throw new InvalidOperationException("Workspace firewall still protects a server.");
+        // Vultr reports only a count, so attachments cannot be confirmed absent and are never waited out.
+        if (group.Instances != 0) throw new WorkspaceFirewallAttachedException(null);
         using var deleted = await VultrRequestAsync(HttpMethod.Delete, "firewalls/" + VultrResourceId(id), null, ct);
     }
 

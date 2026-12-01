@@ -16,7 +16,9 @@ service credential and private network access to the API and worker.
    For an optional [prepared image](../../templates/development-workspaces/README.md#prepared-image),
    use the **installed** manifest's SHA-256, matching provider snapshot ID, account, region, T3
    version and protocol in the image registration. Set current pricing before enabling workspace
-   lifecycle requests.
+   lifecycle requests. The narrowly scoped, default-deny opt-in for Vultr `Custom`/`iso`
+   OS ID 159 snapshots and its operator trust requirements are documented in
+   [provider images](../../templates/development-workspaces/README.md#register-the-captured-image).
 2. Create a dedicated Municode worker SSH keypair, for example with
    `ssh-keygen -t ed25519 -f <protected-directory>/worker-ssh`. Set
    `WorkspaceSsh:PrivateKeyFile` to its absolute owner-only path and
@@ -81,10 +83,13 @@ node scripts/workspace-image-release-acceptance.mjs \
   --profile TEST_PROFILE_ID --plan TEST_PLAN_ID
 ```
 
-The runner creates one disposable workspace, writes a known file as the coding user over the
-normal T3 gateway, closes the terminal and session, stops the VM, starts a new generation
-on the same volume, compares the file byte for byte through a fresh T3 session, then stops
-and permanently deletes the workspace. Its sanitized JSON report is in
+The runner creates one disposable external-storage (layout 2) workspace, writes a known file
+under `/workspace/repos/` as the coding user over the normal T3 gateway, closes the terminal
+and session, and stops the VM, which checkpoints the repository tree to the retained volume.
+It then starts a new generation, compares the restored file byte for byte through a fresh T3
+session, then stops and permanently deletes the workspace. Only `/workspace/repos` is expected
+to survive Stop and Start; home, T3 state and other local files follow the VPS disk lifecycle
+(see [Local primary storage](../local-primary-storage.md)). Its sanitized JSON report is in
 `.local/artifacts/workspace-image-release/`. The provider snapshot ID is operator-supplied;
 the API exposes the workspace's registered image key, not the underlying snapshot ID.
 The runner checks that key on both generations. On failure it records the failed step and
@@ -136,7 +141,12 @@ record the image ID and failed step, and keep the previous approved image availa
   the billed VPS/system disk; Start resumes the same server and generation. Reboot preserves
   data and the paused state. Confirmed permanent deletion destroys the local copy. Missing
   compute is a reconciliation error, never an automatic replacement. Set
-  `externalStorage: true` on creation to opt into retained storage, including the existing layout 2 feature.
+  `externalStorage: true` on creation to allocate a separate repository-checkpoint volume.
+  Workspace files stay on the VPS disk; see [storage and lifecycle](../local-primary-storage.md)
+  for checkpoint and replacement limits.
+- Local workspace and checkout bind mounts are checked against the Linux mount table, including
+  same-filesystem binds. Missing, stacked, unverifiable or unexpected mounts block recovery and
+  fencing rather than falling back to an unmounted directory.
 - For volume-backed workspaces, the worker pins the retained primary volume's identity and filesystem UUID and retires just
   compute on ordinary stop. Resume allocates a new generation and remounts the same volume.
   Permanent deletion requires all generations to stop and verifies provider identity and
@@ -165,10 +175,13 @@ dotnet publish src/Municode.Worker -c Release -o .local/artifacts/publish/worker
 dotnet publish src/Municode.Gateway -c Release -o .local/artifacts/publish/gateway
 ```
 
-The PostgreSQL matrix is optional. Set `MUNICODE_TEST_POSTGRES_PORT` to the TCP port
-of a **disposable loopback** PostgreSQL instance with trust authentication for the test
-superuser `postgres`. The suite creates, migrates and drops isolated test databases.
-SQLite tests exercise the Municode initial migration and run by default.
+Delivery CI requires the PostgreSQL integration tests on pull requests, `main`, and
+`release/1.0`. Locally, run `scripts/delivery/run-postgres-tests.sh "$(git rev-parse HEAD)"`
+with Docker. It starts a fresh trust-authenticated PostgreSQL 16 container, runs the
+API and worker PostgreSQL test categories, rejects skipped or missing tests, and removes
+the database container and data on exit. Test reports remain under ignored
+`.local/artifacts/postgres-tests/`. SQLite tests continue to run as part of the normal
+synthetic suite.
 
 Run the gateway benchmark in Release mode. It starts synthetic loopback control and guest
 endpoints and prints JSON to stdout.

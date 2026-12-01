@@ -13,6 +13,9 @@ required.
 
 ## Seed a control plane
 
+Beta testers seeding from a local build of `main` can follow the
+[beta quickstart](docs/setup/beta-quickstart.md).
+
 From a released standalone CLI on an operator workstation:
 
 ```sh
@@ -31,9 +34,10 @@ municode seed apply <operation> \
 Seed is a signed-release, one-control-plane-VPS workflow for Hetzner, DigitalOcean
 or Vultr. It prints authoritative recurring costs and creates nothing before the
 exact plan digest is approved. The durable journal safely resumes an uncertain
-provider response, but pauses for an independently checked SSH console
-fingerprint and exact DNS records. `municode seed resume <operation>` continues
-preparation, bundle verification, HTTPS/health checks and first-owner setup.
+provider response, automatically pins the first ed25519 host key for the
+operation-owned VPS, and waits for exact DNS records. Later SSH connections
+strictly check that pin. `municode seed resume <operation>` continues preparation,
+bundle verification, HTTPS/health checks and first-owner setup.
 
 The bootstrap provider token is read only from a protected local file. It is
 never copied into the control-plane journal, release, server or provider-account
@@ -47,14 +51,14 @@ For the common upgrade, register any existing control plane you can reach over
 SSH (including hosts not created with seed), then plan and approve the release:
 
 ```sh
-municode instance add production --ssh ops@control.example.com \
-  --confirm-host-fingerprint SHA256:...
+municode instance add production --ssh ops@control.example.com
 municode deploy plan --instance production --release latest
 municode deploy apply <operation> --approve <digest>
 ```
 
-Verify the SSH fingerprint independently; non-root users need passwordless
-`sudo -n`. Use `municode deploy status <operation>` to inspect progress and
+Registration pins the first SSH host key it sees, so use a trusted network.
+Non-root users need passwordless `sudo -n`. Use
+`municode deploy status <operation>` to inspect progress and
 `municode deploy resume <operation>` after interruption. See the
 [operator guide](docs/operator.md#operate-and-upgrade) and
 [deploy command reference](docs/user.md#cli) for local builds, backups and
@@ -77,8 +81,12 @@ python3 -B -m unittest discover -s scripts/delivery -p 'test_*.py' -v
 ```
 
 Tests use synthetic identities, repositories, secrets, HTTP transports and client
-payloads. To include the optional PostgreSQL test, set
-`MUNICODE_TEST_POSTGRES` to a fresh disposable database.
+payloads. Delivery CI also gates pull requests, `main`, and `release/1.0` on the
+PostgreSQL integration tests and builds all three component images from the
+checked-out source SHA without publishing them. Run the same PostgreSQL gate
+locally with Docker using `scripts/delivery/run-postgres-tests.sh "$(git rev-parse HEAD)"`.
+Run it from a clean checkout; it creates and removes a disposable PostgreSQL
+database and writes test results under ignored `.local/artifacts/`.
 
 ## Package
 

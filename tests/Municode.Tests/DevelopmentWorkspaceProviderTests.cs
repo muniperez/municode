@@ -48,6 +48,57 @@ public sealed class DevelopmentWorkspaceProviderTests
         Assert.DoesNotContain("provider-secret", error.ToString());
     }
 
+    [Theory]
+    [InlineData("""{"error":{"code":"resource_limit_exceeded","message":"secret-bootstrap","details":{"secret":"provider-secret"}}}""", "resource_limit_exceeded")]
+    [InlineData("""{"error":{"code":"unknown-secret-bootstrap","message":"provider-secret"}}""", "denied")]
+    [InlineData("""{"error":{"code":"resource_limit_exceeded","code":"secret-bootstrap"}}""", "denied")]
+    [InlineData("""{"error":{"code":"resource_limit_exceeded"},"error":{}}""", "denied")]
+    [InlineData("""{"error":{"code":"resource_limit_exceeded","message":""", "denied")]
+    [InlineData("""{"error":[],"message":"secret-bootstrap"}""", "denied")]
+    public async Task HetznerCreateDenialOnlyExposesAllowlistedReason(string body, string expected)
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse(body, HttpStatusCode.Forbidden);
+        var error = await Assert.ThrowsAsync<HetznerWorkspaceCreateDeniedException>(() => Client(handler).CreateWorkspaceServerAsync(
+            new("mc-devvm-test-g1", "standard-test", "ash", "501", "secret-bootstrap", "601", Labels()), default));
+        Assert.Equal(expected, error.Reason);
+        Assert.Equal(HetznerWorkspaceCreateDeniedException.Describe(expected), error.Message);
+        if (expected == HetznerWorkspaceCreateDeniedException.ResourceLimit)
+            Assert.Contains("account or project resource limits", error.Message);
+        else
+            Assert.DoesNotContain("resource limits", error.Message);
+        Assert.True(string.IsNullOrEmpty(error.ResponseBody));
+        Assert.DoesNotContain("secret-bootstrap", error.ToString());
+        Assert.DoesNotContain("provider-secret", error.ToString());
+        Assert.Single(handler.RecordedRequests);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task HetznerCreateDenialFallsBackWhenBodyIsOversizedOrUnreadable(bool streamBody, bool failRead)
+    {
+        var handler = new TestHttpMessageHandler();
+        var body = "{\"error\":{\"code\":\"resource_limit_exceeded\",\"message\":\"" + new string('x', 8192) + "\"}}";
+        HttpContent content = streamBody
+            ? new StreamContent(new ErrorBodyStream(System.Text.Encoding.UTF8.GetBytes(body), failRead))
+            : new StringContent(body);
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = content });
+        var error = await Assert.ThrowsAsync<HetznerWorkspaceCreateDeniedException>(() => Client(handler).CreateWorkspaceServerAsync(
+            new("mc-devvm-test-g1", "standard-test", "ash", "501", "synthetic", "601", Labels()), default));
+        Assert.Equal(HetznerWorkspaceCreateDeniedException.Generic, error.Reason);
+        Assert.True(string.IsNullOrEmpty(error.ResponseBody));
+    }
+
+    private sealed class ErrorBodyStream(byte[] body, bool failRead) : MemoryStream(body)
+    {
+        public override bool CanSeek => false;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            failRead ? ValueTask.FromException<int>(new IOException("synthetic-secret"))
+                : base.ReadAsync(buffer, cancellationToken);
+    }
+
     [Fact]
     public async Task AllocationCarriesFirewallAndNoStorageOrPrivateNetwork()
     {
@@ -201,6 +252,23 @@ public sealed class DevelopmentWorkspaceProviderTests
     }
 
     [Fact]
+    public async Task FirewallDeletionNamesServersStillListedInAppliedTo()
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse(JsonSerializer.Serialize(new { firewall = new { id = 601, name = "mc-devvm-test-g1", labels = Labels(),
+            applied_to = new object[] { new { type = "server", server = new { id = 178565646 } } } } }));
+        handler.QueueJsonResponse(JsonSerializer.Serialize(new { firewall = new { id = 601, name = "mc-devvm-test-g1", labels = Labels(),
+            applied_to = new object[] { new { type = "server", server = new { id = 1 } }, new { type = "label_selector", label_selector = new { selector = "x" } } } } }));
+        var client = Client(handler);
+
+        var named = await Assert.ThrowsAsync<WorkspaceFirewallAttachedException>(() => client.DeleteWorkspaceFirewallAsync("601", Labels(), default));
+        Assert.Equal(["178565646"], named.ServerIds);
+        var unnamed = await Assert.ThrowsAsync<WorkspaceFirewallAttachedException>(() => client.DeleteWorkspaceFirewallAsync("601", Labels(), default));
+        Assert.Null(unnamed.ServerIds);
+        Assert.DoesNotContain(handler.RecordedRequests, request => request.Method == HttpMethod.Delete);
+    }
+
+    [Fact]
     public async Task FirewallAllowsOnlyManagementSshAndBoundedEgressProtocols()
     {
         var handler = new TestHttpMessageHandler();
@@ -237,5 +305,19 @@ public sealed class DevelopmentWorkspaceProviderTests
         handler.QueueJsonResponse(JsonSerializer.Serialize(new { primary_ip = new { id = 401, assignee_id = 301, labels = Labels() } }));
         await Assert.ThrowsAsync<InvalidOperationException>(() => Client(handler).DeleteWorkspacePrimaryIpAsync("401", Labels(), default));
         Assert.Single(handler.RecordedRequests);
+    }
+
+    [Fact]
+    public async Task HetznerPrimaryIpDeletionVerifiesProviderAbsence()
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse("""{"primary_ip":{"id":401,"assignee_id":null,"labels":{"managed-by":"municode","organization":"org_test","workspace":"workspace_test","kind":"primary"}}}""");
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NoContent));
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.NotFound));
+
+        await Client(handler).DeleteWorkspacePrimaryIpAsync("401", Labels(), default);
+
+        Assert.Equal([HttpMethod.Get, HttpMethod.Delete, HttpMethod.Get],
+            handler.RecordedRequests.Select(request => request.Method));
     }
 }

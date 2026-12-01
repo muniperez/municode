@@ -122,10 +122,20 @@ export type WorkspaceSelectionOption = {
 
 export type WorkspaceAgent = { id: string; name: string; version: string };
 
+export type WorkspaceUnavailablePlan = {
+  planId: string;
+  planName: string;
+  providerAccountName: string;
+  region: string;
+  sku: string;
+  reason: string;
+};
+
 export type WorkspaceSelections = {
   available: boolean;
   unavailableReason?: string | null;
   options: WorkspaceSelectionOption[];
+  unavailablePlans?: WorkspaceUnavailablePlan[] | null;
   missingConfiguration?: string | null;
   currency?: string | null;
   volumeMonthlyRatePerGb?: number | null;

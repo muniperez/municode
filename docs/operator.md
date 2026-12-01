@@ -82,6 +82,15 @@ of the same type. A rejected credential is discarded and logged without its
 value. Releases without `stage-provider` or `--workspace-defaults` print a
 warning or skip the defaults and continue. Seed itself creates no coding VM.
 
+To make plans on another registered provider selectable, add a matching image
+and profile entry to the host's `DevelopmentWorkspaces` policy. Stock Ubuntu
+entries use `Source: ubuntu` and the provider's numeric Ubuntu system-image ID;
+the release applies its pinned toolchain metadata. See the
+[additional-provider policy example](setup/control-plane.md#enable-an-additional-providers-stock-ubuntu-workspace-plan).
+The dashboard lists enabled plans that remain unavailable and the policy
+prerequisite to correct. New workspaces use local VPS storage unless the user
+explicitly opts into a separately priced external volume.
+
 ```sh
 municode seed apply <operation> \
   --credential-file /protected/provider.token --approve <approval-digest>
@@ -95,53 +104,16 @@ exactly one matching control-plane VPS and continues from the durable journal.
 `municode seed status <operation>` is local state only and never proves live
 provider health. Created resources remain billable.
 
-After public IPv4 assignment, apply or resume intentionally pauses for independent
-SSH identity confirmation and returns without running SSH host commands or
-transferring secrets. This is expected, not an installation failure; the VPS
-remains billable. Resume without a confirmed fingerprint repeats the pause.
-Obtain the ed25519 host fingerprint only from the provider's authenticated console.
-
-For Hetzner, use the [browser console procedure](https://docs.hetzner.com/cloud/servers/getting-started/vnc-console/):
-
-1. Sign in to the Hetzner Console, open the project used by seed, and select the
-   server. Match its server ID and public IPv4 to the values printed by seed, and
-   verify its seed operation ownership marker before continuing.
-2. Select the console icon at the top right of the server page to open the VNC
-   console. Use the installed Ubuntu system, not a booted rescue system: rescue
-   has a different SSH host identity.
-3. At the login prompt, log in as `root` with the initial password supplied by
-   Hetzner. If the server was created with an SSH key or the password is unavailable,
-   use the server's **Rescue** tab, **Root password**, **Reset root password**;
-   Hetzner displays the new password in its authenticated Console. This resets
-   the installed system's root password; do not enable or boot Rescue.
-4. Ubuntu may require changing the initial root password before granting a shell.
-   Follow the current-password, new-password and confirmation prompts, then log
-   in again if prompted. Password input is not echoed. Seed disables SSH password
-   login; this password is for the provider console, not password-based SSH.
-   Do not re-enable SSH password authentication to get the fingerprint.
-5. In the root shell on that server, run this literal command (preserve the
-   underscores in `ssh_host_ed25519_key.pub`):
-
-```sh
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-```
-
-Read the exact `SHA256:...` field from the `(ED25519)` output, not the key comment
-or entire output line. On the operator workstation, pass that value to resume:
-
-```sh
-municode seed resume <operation> \
-  --credential-file /protected/provider.token \
-  --confirm-console-fingerprint SHA256:...
-```
-
-The CLI compares the SSH key offered by the recorded VPS public IPv4 against
-that independently obtained console fingerprint, then pins the matching key in
-a protected `known_hosts` entry. Network-observed keys alone are not a trust
-source. A changed or different candidate fails before any SSH host command or
-secret transfer; stop and reconcile the server identity rather than accepting
-the candidate or replacing the pin. Resume prints these
-exact records and waits for them to resolve only to the new VPS:
+After the provider confirms exactly one VPS with the seed operation's ownership
+marker and public IPv4, apply or resume automatically observes and pins its first
+ed25519 SSH host key in a protected `known_hosts` file. No provider-console
+fingerprint handoff is needed. This is trust on first use: a network attacker
+present during the initial key scan could impersonate the host, so protect the
+provider account and use a trusted network during first setup. The seed sends no
+bootstrap secrets until the key is pinned. All later SSH connections use strict
+host-key checking; a changed key fails before host commands or secret transfer.
+Do not delete or replace the pin to work around an identity mismatch. Seed
+prints these exact records and waits for them to resolve only to the new VPS:
 
 | Record | Value |
 | --- | --- |
@@ -149,8 +121,8 @@ exact records and waits for them to resolve only to the new VPS:
 | `api.example.com` A | control-plane public IPv4 |
 | `*.workspaces.example.net` A | control-plane public IPv4 |
 
-After DNS propagation, resume prepares Docker/Compose/Python, installs the exact
-archive, configures Caddy and starts API, worker, gateway, dashboard, PostgreSQL,
+Seed prepares Docker/Compose/Python before checking DNS. After DNS propagation,
+resume installs the exact archive, configures Caddy and starts API, worker, gateway, dashboard, PostgreSQL,
 Kratos and OpenBao. It verifies the dashboard, `/health` and setup endpoint over
 trusted public HTTPS. Caddy issues the API/dashboard certificates; the wildcard
 gateway certificate is acquired on demand only for valid workspace hosts after a
@@ -354,16 +326,29 @@ output and the one-time token immediately after success. Test the private candid
 an isolated provider registration and plan before enabling user workspace admission. See
 [control-plane policy](setup/control-plane.md) and [runtime setup](setup/runtime.md).
 
+DigitalOcean workspace failures report the HTTP status and only recognized,
+fixed provider error details; unknown, malformed or oversized responses are
+withheld. Check the DigitalOcean Console or contact support when no detail is
+recognized. A rejected allocation still requires ownership reconciliation before
+retrying; compute remains reserved until absence is verified. Do not copy
+provider credentials or bootstrap data into support reports.
+
+Workspace bootstrap refusals record an allowlisted stage and failure category in
+operation evidence and logs, including bounded supervisor diagnostics when
+available. Recognized supervisor refusals include fixed reason codes, such as
+`checkout_mount_missing`; unknown guest details are withheld. An ambiguous
+enrollment still requires control-plane reconciliation; do not replay it.
+
 ## Register a control plane
 
 Register any deploy-capable control plane reachable over SSH as root or as a
 user with passwordless `sudo -n`. Use a host, `user@host`, `host:port`, or an
-SSH config alias. Verify the SHA256 fingerprint independently before confirming
-it; non-interactive use requires the flag.
+SSH config alias. Registration automatically pins the first observed host key
+and later connections reject a changed key. This is trust on first use, so use
+a trusted network when registering a new host.
 
 ```sh
-municode instance add production --ssh ops@control.example.com \
-  --confirm-host-fingerprint "$verified_fingerprint"
+municode instance add production --ssh ops@control.example.com
 municode instance list
 municode instance show production
 municode instance remove production
@@ -383,8 +368,17 @@ workspace services but retains the VPS and its full ongoing compute charge;
 Start resumes that same VPS. Only separately confirmed permanent deletion
 destroys its local data. Reboot preserves files; provider-side deletion or
 replacement does not. Local primary resize/replacement is unsupported. External
-storage is an explicit creation opt-in; existing volume-backed workspaces retain
-their stop/replacement and checkpoint behavior. See the
+storage is an explicit creation opt-in. It keeps `/workspace` on the VPS disk and
+mounts the retained volume separately at `/var/lib/municode/retained` for
+repository checkpoints only. If that device is unavailable or fails identity
+verification, local workspace access continues while checkpointing reports
+`Unavailable`; no writes reach the unmounted mountpoint. This applies when the
+VPS has a verified local checkout. A fresh or replacement VPS without one stays
+blocked from Ready/T3 until the volume returns and bootstrap restores the
+checkpoint. Replacement restores only repositories covered by the checkpoint
+contract. T3 state, home, artifacts and other local files follow the VPS disk
+lifecycle; this is not whole-VM backup.
+See the
 [storage and lifecycle contract](local-primary-storage.md).
 Stock Ubuntu provisioning installs the current guest recipe. Prepared images
 must be rebuilt and qualified with layout 3 support before being used for new
@@ -395,18 +389,16 @@ external storage or replace local data.
 ### Quick path: register and deploy
 
 ```sh
-municode instance add production --ssh ops@control.example.com \
-  --confirm-host-fingerprint SHA256:...
+municode instance add production --ssh ops@control.example.com
 municode deploy plan --instance production --release latest
 municode deploy apply <operation> --approve <digest>
 ```
 
 This registers any deploy-capable host you can reach over SSH, including one
-installed with `install.sh` rather than `seed`. Verify the host fingerprint
-independently before confirming it. For a non-root SSH user, the host must allow
-passwordless `sudo -n`. Review the plan and use its exact operation and approval
-digest. `latest` selects the newest eligible published signed release; drafts
-and prereleases are excluded unless `--prerelease` is used.
+installed with `install.sh` rather than `seed`. For a non-root SSH user, the
+host must allow passwordless `sudo -n`. Review the plan and use its exact
+operation and approval digest. `latest` selects the newest eligible published
+signed release; drafts and prereleases are excluded unless `--prerelease` is used.
 
 ### Plan, apply and inspect
 

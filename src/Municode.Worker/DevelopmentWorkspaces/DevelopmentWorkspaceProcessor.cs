@@ -7,6 +7,8 @@ using Microsoft.Extensions.Options;
 using Municode.Common.Data;
 using Municode.Common.Models;
 using Municode.Common.Providers;
+using Municode.Common.Providers.DigitalOcean;
+using Municode.Common.Providers.Hetzner;
 using Municode.Common.Services;
 
 namespace Municode.Worker.DevelopmentWorkspaces;
@@ -31,26 +33,62 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         public string? VolumeDeviceId { get; set; }
         public bool FirewallAttempted { get; set; }
         public bool AllocationAttempted { get; set; }
+        public string? HetznerCreateDenial { get; set; }
+        public int? DigitalOceanFailureStatus { get; set; }
+        public string? DigitalOceanFailureReason { get; set; }
+        public string? DigitalOceanFailureStep { get; set; }
+        public bool ReconcileRequested { get; set; }
         public DateTimeOffset? SshReadinessDeadline { get; set; }
         public DateTimeOffset? SshReadyAt { get; set; }
         public DateTimeOffset? ProvisionDeadline { get; set; }
         public bool ProvisionStarted { get; set; }
+        public bool VultrCustomIso159Snapshot { get; set; }
         public List<WorkspaceCloudAction> Actions { get; set; } = [];
         public DateTimeOffset? GatewayRevokedAt { get; set; }
         public string? ReceiptId { get; set; }
         public string? EnvironmentId { get; set; }
         public bool DeleteCommitted { get; set; }
+        // Bounded category only; set when provider deletion replaces runtime quiescence as the stop fence.
+        public string? ComputeFence { get; set; }
         public string? RequestedBy { get; set; }
         public DateTimeOffset? RequestedAt { get; set; }
         public string? LocalDeleteServerId { get; set; }
         public string? LocalDeleteIpId { get; set; }
         public string? LocalDeleteFirewallId { get; set; }
         public string? LocalDeleteAllocationId { get; set; }
+        public bool Force { get; set; }
+        public bool ForceTargetsCaptured { get; set; }
+        public List<ForceDeleteTarget> ForceTargets { get; set; } = [];
+        public List<WorkspaceCloudAction> ForcePreviousActions { get; set; } = [];
+        public int ForceVmIndex { get; set; }
+        public int ForceVmPhase { get; set; }
+        public WorkspaceCloudAction? ForceAction { get; set; }
+        public AbsenceObservation? DeleteAbsence { get; set; }
+        public OwnershipReadback? OwnershipReadback { get; set; }
+        public FirewallDetach? FirewallDetach { get; set; }
+        public string? ForceVolumeId { get; set; }
+        public bool ForceVolumeDone { get; set; }
         public bool RepositoryCredentialRevoked { get; set; }
         public long? T3SnapshotSequence { get; set; }
         public WorkspaceRuntimeRejection? LastRuntimeRejection { get; set; }
         public WorkspaceRuntimeRejection? LastRuntimeRecoveryRejection { get; set; }
+        public WorkspaceBootstrapRejection? LastBootstrapRejection { get; set; }
         public DevelopmentWorkspaceGitRecoverySource? GitRecovery { get; set; }
+    }
+    private sealed class ForceDeleteTarget
+    {
+        public string VmId { get; set; } = "";
+        public long Generation { get; set; }
+        public string Kind { get; set; } = "";
+        public string? ServerId { get; set; }
+        public string? IpId { get; set; }
+        public string? FirewallId { get; set; }
+        public string? AllocationOperationId { get; set; }
+        public string Region { get; set; } = "";
+        public string Sku { get; set; } = "";
+        public string ProviderImage { get; set; } = "";
+        public string? IpAddress { get; set; }
+        public bool IpOwnershipSecured { get; set; }
     }
 
     public async Task<bool> ProcessNextAsync(CancellationToken ct)
@@ -79,13 +117,18 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 || vm.ProviderAccountId != operation.ProviderAccountId || vm.OrganizationId != workspace.OrganizationId
                 || operation.ProviderResourceId != workspace.ProviderVolumeId || workspace.VolumeStatus != "deleting"))
                 throw DeleteBlocked("workspace_delete_identity_mismatch", "The recorded workspace provider account or volume changed. Contact an operator; no volume was deleted.");
-            var cloud = await providers.CreateAsync(vm.OrganizationId, operation.ProviderAccountId, ct,
-                allowDisabled: operation.Kind != "start" || vm.ProviderServerId is not null);
             var evidence = operationEvidence = JsonSerializer.Deserialize<Evidence>(operation.ProviderEvidenceJson ?? "{}", Json)!;
-            if (operation.Kind == "start") await StartStepAsync(cloud, workspace, vm, operation, evidence, ct);
-            else if (operation.Kind == "resume-local") await ResumeLocalStepAsync(cloud, workspace, vm, operation, evidence, ct);
-            else if (operation.Kind == "stop") await StopStepAsync(cloud, workspace, vm, operation, evidence, ct);
-            else if (operation.Kind == "delete-workspace") await DeleteStepAsync(cloud, workspace, vm, operation, ct);
+            var reconciliationWithoutProvider = operation.Kind == "start" && evidence.ReconcileRequested
+                && CanReconcileWithoutProvider(workspace, vm, operation, evidence);
+            var cloud = reconciliationWithoutProvider ? null : await providers.CreateAsync(
+                vm.OrganizationId, operation.ProviderAccountId, ct,
+                allowDisabled: operation.Kind != "start" || vm.ProviderServerId is not null || evidence.ReconcileRequested);
+            if (operation.Kind == "start" && evidence.ReconcileRequested)
+                await ReconcileStartAsync(cloud, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "start") await StartStepAsync(cloud!, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "resume-local") await ResumeLocalStepAsync(cloud!, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "stop") await StopStepAsync(cloud!, workspace, vm, operation, evidence, ct);
+            else if (operation.Kind == "delete-workspace") await DeleteStepAsync(cloud!, workspace, vm, operation, ct);
             else throw new InvalidOperationException("Unsupported workspace operation.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -102,24 +145,52 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 {
                     if (op.Kind == "delete-workspace")
                     {
-                        RecordDeleteFailure(op, vm, error);
+                        RecordDeleteFailure(op, vm, error, operationEvidence?.Force == true);
                         return;
                     }
                     var recoveryError = error is DevelopmentWorkspaceException { Code:
                         "workspace_git_recovery_source_changed" or "workspace_git_recovery_source_unavailable" } recovery
                         ? recovery.Code : null;
+                    if (op.Kind == "start" && op.Step == "allocate"
+                        && error is HetznerWorkspaceCreateDeniedException denial && operationEvidence is not null)
+                    {
+                        operationEvidence.HetznerCreateDenial = denial.Reason;
+                        op.ProviderEvidenceJson = JsonSerializer.Serialize(operationEvidence, Json);
+                    }
+                    if (op.Kind == "start" && error is DigitalOceanWorkspaceApiException digitalOcean
+                        && operationEvidence is not null)
+                    {
+                        operationEvidence.DigitalOceanFailureStatus = (int)digitalOcean.StatusCode!.Value;
+                        operationEvidence.DigitalOceanFailureReason = digitalOcean.Reason;
+                        operationEvidence.DigitalOceanFailureStep = op.Step;
+                        op.ProviderEvidenceJson = JsonSerializer.Serialize(operationEvidence, Json);
+                    }
+                    var createDenial = op.Kind == "start"
+                        ? HetznerWorkspaceCreateDeniedException.Describe(operationEvidence?.HetznerCreateDenial) : null;
+                    var digitalOceanDetail = op.Kind == "start" && operationEvidence?.DigitalOceanFailureStep == op.Step
+                        && operationEvidence.DigitalOceanFailureStatus is { } failureStatus
+                        ? DigitalOceanWorkspaceApiException.Describe(failureStatus, operationEvidence.DigitalOceanFailureReason) : null;
                     vm.Phase = "blocked"; vm.GatewayReady = false;
                     vm.ErrorCode = recoveryError ?? "workspace_reconciliation_required";
                     vm.ErrorMessage = recoveryError is null
                         ? "Provider/runtime state is unconfirmed. Resources remain reserved and billed; inspect the operation before retrying."
                         : "The saved Git remote source changed or could not be verified. Recovery remains reserved and billed; no original-base fallback was performed.";
+                    if (createDenial is not null) vm.ErrorMessage += " " + createDenial;
+                    if (digitalOceanDetail is not null) vm.ErrorMessage += " " + digitalOceanDetail;
                     if (operationEvidence?.LastRuntimeRejection is { } rejection)
                         vm.ErrorMessage += " Last recorded rejection: " + rejection.Summary;
+                    if (op.Step == "bootstrap" && operationEvidence?.LastBootstrapRejection is { } bootstrapRejection)
+                        vm.ErrorMessage += " Last recorded rejection: " + bootstrapRejection.Summary;
                     if (error is WorkspaceProvisionException provisioning)
                         vm.ErrorMessage += " Stock VM provisioning: " + provisioning.Message;
+                    if (error is WorkspaceVolumeRefusedException volumeRefusal)
+                        vm.ErrorMessage += " Retained volume refused: " + volumeRefusal.Message + " No data was formatted; delete or reconcile the workspace.";
                     op.ErrorCode = vm.ErrorCode; op.ErrorMessage = vm.ErrorMessage;
                     Release(op);
-                    if (op.Kind == "start" && op.Step == "ssh-ready") op.Status = "failed";
+                    if (op.Kind == "start" && (op.Step == "ssh-ready" || operationEvidence?.ReconcileRequested == true
+                        || error is WorkspaceVolumeRefusedException
+                        || op.Step == "allocate" && createDenial is not null))
+                        op.Status = "failed";
                 }, ct);
             }
             catch (DevelopmentWorkspaceException) { }
@@ -172,13 +243,36 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         return response.GetProperty("result").Clone();
     }
 
-    private async Task<bool> WaitActionsAsync(IDevelopmentWorkspaceProvider cloud, Evidence evidence, CancellationToken ct)
+    // Deterministic guest refusals end the start; anything else (for example a format still running) stays retryable.
+    private static readonly IReadOnlyDictionary<string, string> VolumeRefusals = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["Existing ext4 required"] = "the attached volume has no ext4 filesystem and was not formatted.",
+        ["Refusing to format a volume that already has a signature"] = "the new volume already has a non-ext4 signature and was not formatted.",
+        ["Refusing to format a mounted device"] = "the volume is already mounted in the guest and was not formatted.",
+        ["Expected provider device identity required"] = "the guest device does not match the provider volume identity.",
+    };
+
+    private static JsonElement VolumeResult(JsonElement response)
+    {
+        if (response.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False &&
+            response.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String &&
+            VolumeRefusals.TryGetValue(reason.GetString()!, out var summary))
+            throw new WorkspaceVolumeRefusedException(summary);
+        return Result(response);
+    }
+
+    // Messages are fixed worker text; guest output is never copied into them.
+    private sealed class WorkspaceVolumeRefusedException(string message) : Exception(message);
+
+    private async Task<bool> WaitActionsAsync(IDevelopmentWorkspaceProvider cloud, Evidence evidence, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? serverLabels = null)
     {
         if (evidence.Actions.Count == 0) return true;
         var pending = evidence.Actions[0];
-        var current = await cloud.GetWorkspaceActionAsync(pending.Resource, pending.Id, ct);
-        if (current.Status == "error") throw new InvalidOperationException("Workspace provider action failed.");
-        if (current.Status == "success") evidence.Actions.RemoveAt(0);
+        var status = await PollProviderActionAsync(cloud, evidence, pending,
+            serverLabels is null ? [] : [(serverLabels, true)], ct);
+        if (status == "error") throw new InvalidOperationException("Workspace provider action failed.");
+        if (status == "success") evidence.Actions.RemoveAt(0);
         return evidence.Actions.Count == 0;
     }
 
@@ -193,6 +287,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
             throw new InvalidOperationException("Pinned saved Git source differs from the generation being started.");
         if (op.Step == "git-recovery-pending" && evidence.GitRecovery is null)
             throw new InvalidOperationException("Saved Git recovery evidence is missing.");
+        if (evidence.VultrCustomIso159Snapshot)
+            await RequireVultrCustomRegistrationAsync(workspace, vm, op, ct);
         switch (op.Step)
         {
             case "pending":
@@ -207,7 +303,13 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 }
                 var image = await cloud.GetWorkspaceImageAsync(op.ProviderImage, ct);
                 var stockImage = StockImage(vm, op);
-                if (image is null || image.Status != "available" || image.Architecture != "x86" || image.OsFlavor != "ubuntu"
+                var custom = IsVultrCustomIso159(image, op.ProviderImage);
+                if (custom)
+                {
+                    await RequireVultrCustomRegistrationAsync(workspace, vm, op, ct);
+                    evidence.VultrCustomIso159Snapshot = true;
+                }
+                else if (image is null || image.Status != "available" || image.Architecture != "x86" || image.OsFlavor != "ubuntu"
                     || (stockImage ? image.Type is not ("system" or "base") : image.Type != "snapshot"))
                     throw new InvalidOperationException(stockImage
                         ? "The provider's stock Ubuntu amd64 image is unavailable."
@@ -281,6 +383,9 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 var firewallId = firewall.Id;
                 await SaveAsync(op, evidence, "allocate", (_, fresh, _) => fresh.ProviderFirewallId = firewallId, ct); break;
             case "allocate":
+                if (evidence.VultrCustomIso159Snapshot &&
+                    !IsVultrCustomIso159(await cloud.GetWorkspaceImageAsync(op.ProviderImage, ct), op.ProviderImage))
+                    throw new InvalidOperationException("The trusted Vultr custom snapshot metadata changed.");
                 var matches = await cloud.FindWorkspaceServersAsync(ComputeLabels(workspace, vm), ct);
                 if (matches.Count > 1) throw new InvalidOperationException("Workspace compute allocation is ambiguous.");
                 var server = matches.SingleOrDefault();
@@ -349,17 +454,19 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 WorkspaceOwnership.Require(attached.Labels, VolumeLabels(workspace));
                 // Raw block storage carries no provider-side filesystem record; the guest probe verifies ext4 and its UUID.
                 var guestFilesystem = cloud.WorkspaceVolumesFormatInGuest && attached.Filesystem is null;
-                if (attached.ServerId != vm.ProviderServerId || attached.Filesystem != "ext4" && !guestFilesystem)
-                    throw new InvalidOperationException("Retained volume attachment or filesystem is unconfirmed.");
+                if (attached.ServerId != vm.ProviderServerId)
+                    throw new InvalidOperationException("Retained volume attachment is unconfirmed.");
+                if (attached.Filesystem != "ext4" && !guestFilesystem)
+                    throw new WorkspaceVolumeRefusedException("the provider reports no ext4 filesystem and this provider does not format in the guest.");
                 var deviceId = cloud.GetWorkspaceVolumeDeviceId(attached);
                 // Only a volume this operation created may be formatted, and the guest refuses any existing signature.
                 var guestFormat = guestFilesystem && evidence.NewVolume && workspace.VolumeFilesystemUuid is null;
-                var probe = Result(guestFormat
+                var probe = VolumeResult(guestFormat
                     ? await runtime.VolumeFormatAsync(Target(vm), deviceId, ct)
                     : await runtime.VolumeProbeAsync(Target(vm), deviceId, ct));
                 var uuid = probe.GetProperty("filesystemUuid").GetString()!;
                 if (string.IsNullOrWhiteSpace(uuid) || workspace.VolumeFilesystemUuid is not null && workspace.VolumeFilesystemUuid != uuid)
-                    throw new InvalidOperationException("Retained volume filesystem UUID differs from its recorded identity.");
+                    throw new WorkspaceVolumeRefusedException("the filesystem UUID differs from its recorded identity.");
                 evidence.VolumeDeviceId = deviceId;
                 evidence.MigrateStorageLayout = workspace.StorageLayout == 1 && !evidence.NewVolume &&
                     options.Value.LocalCheckouts && options.Value.MigrateExistingCheckouts;
@@ -393,11 +500,21 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 if (evidence.GitRecovery is null) await RefreshRepositoryCredentialAsync(vm, ct, force: true);
                 var endpoint = new Uri(new Uri(options.Value.ApiBaseUrl.TrimEnd('/') + "/"), "api/development-workspaces/runtime/enroll");
                 if (endpoint.Scheme != "https") throw new InvalidOperationException("VM enrollment requires public authenticated HTTPS.");
-                Result(await runtime.BootstrapAsync(Target(vm), RuntimeConfig(workspace, vm, evidence), new
+                var bootstrapResponse = await runtime.BootstrapAsync(Target(vm), RuntimeConfig(workspace, vm, evidence), new
                 {
                     url = endpoint.AbsoluteUri, token = identity.EnrollmentToken, vmId = vm.Id, generation = vm.Generation,
                     operationId = op.Id, expiresAt = vm.EnrollmentTokenExpiresAt!.Value.ToUnixTimeSeconds()
-                }, ct));
+                }, ct);
+                if (!WorkspaceBootstrapRejection.IsSuccess(bootstrapResponse))
+                {
+                    var rejection = WorkspaceBootstrapRejection.Capture(bootstrapResponse, Now);
+                    evidence.LastBootstrapRejection = rejection;
+                    logger?.LogWarning("Workspace operation {OperationId} bootstrap rejection: {BootstrapRejection}",
+                        op.Id, JsonSerializer.Serialize(rejection, Json));
+                    await SaveAsync(op, evidence, op.Step, null, ct, release: false);
+                    throw new InvalidOperationException("Workspace bootstrap refused the action.");
+                }
+                Result(bootstrapResponse);
                 await SaveAsync(op, evidence, "session", (_, machine, owner) => FinishBootstrap(machine, owner, evidence), ct); break;
             case "session":
                 await RefreshRuntimeAsync(workspace, vm, op.Id, ct);
@@ -412,6 +529,34 @@ public sealed partial class DevelopmentWorkspaceProcessor(
     }
 
     internal const int ProvisionMinutes = 45;
+
+    private static bool IsVultrCustomIso159(WorkspaceCloudImage? image, string id) =>
+        image is { Status: "available", Type: "snapshot", Architecture: "x86", OsFlavor: "iso",
+            ProviderOsId: 159, ProviderArchitecture: "x64", ProviderStatus: "complete" }
+        && image.Id == id;
+
+    private async Task RequireVultrCustomRegistrationAsync(DevelopmentWorkspace workspace, DevelopmentWorkspaceVm vm,
+        DevelopmentWorkspaceOperation op, CancellationToken ct)
+    {
+        if (workspace.Id != vm.WorkspaceId || workspace.Id != op.WorkspaceId || vm.Id != op.VmId ||
+            workspace.OrganizationId != vm.OrganizationId || workspace.ProviderAccountId != vm.ProviderAccountId ||
+            vm.ProviderAccountId != op.ProviderAccountId || vm.ImageId != op.ImageId ||
+            vm.ProviderImage != op.ProviderImage ||
+            !string.Equals(vm.ImageManifestSha256, op.ImageManifestSha256, StringComparison.OrdinalIgnoreCase) ||
+            vm.Architecture != "linux/amd64" ||
+            !policy.Value.Images.TryGetValue(op.ImageId, out var image) ||
+            !image.AllowVultrCustomIso159Snapshot || image.Source != WorkspaceRecipe.SnapshotSource ||
+            !image.Enabled || !image.RuntimeQualified || image.QualifiedAt is null || image.QualifiedAt > Now ||
+            image.Architecture != "linux/amd64" || !image.HasSupportedT3Protocol() ||
+            image.ProviderAccountId != op.ProviderAccountId || image.ProviderImageId != op.ProviderImage ||
+            !string.Equals(image.ManifestSha256, op.ImageManifestSha256, StringComparison.OrdinalIgnoreCase) ||
+            op.ImageManifestSha256.Length != 64 || !op.ImageManifestSha256.All(Uri.IsHexDigit) ||
+            !image.AllowedRegions.Contains(op.Region, StringComparer.Ordinal) ||
+            workspace.Region != op.Region || vm.Region != op.Region ||
+            !await db.ProviderAccounts.AsNoTracking().AnyAsync(x => x.Id == op.ProviderAccountId &&
+                x.OrganizationId == vm.OrganizationId && x.ProviderType == CloudProvider.Vultr && x.Enabled, ct))
+            throw new InvalidOperationException("The trusted Vultr custom snapshot has no matching qualified registration and reservation.");
+    }
 
     // Policy images keep their source; a stock image is only trusted for the exact provider image it names.
     private bool StockImage(DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op) =>

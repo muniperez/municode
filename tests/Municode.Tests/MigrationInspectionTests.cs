@@ -53,4 +53,21 @@ public sealed class MigrationInspectionTests
         Assert.Empty(migrated.Pending);
         Assert.Equal([unknownId], migrated.UnknownApplied);
     }
+
+    [Fact]
+    public async Task MigrateCommandReportsFailureAndExitsNonZeroInsteadOfThrowing()
+    {
+        await using var db = new SqliteSchemaFactory().CreateDbContext([]);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.ExecuteSqlRawAsync("CREATE TABLE unrelated (id INTEGER)");
+        using var error = new StringWriter();
+
+        Assert.Equal(1, await DatabaseMigrationCommand.ExecuteAsync(db, error));
+
+        Assert.Equal(
+            "Database migration failed: InvalidOperationException: Municode requires a dedicated, empty database for its first migration."
+                + Environment.NewLine,
+            error.ToString());
+        Assert.Empty(await db.Database.GetAppliedMigrationsAsync());
+    }
 }
