@@ -22,8 +22,11 @@ or validation gates for this release.
   volume must not block local workspace use or allow checkpoints to write into
   the unmounted directory on the VPS. Document that data outside the checkpoint
   contract is not restored when a VPS is replaced.
-- Docker/Buildx inside coding workspaces (#274), automatic SSH key pinning
-  (#264), and Python delivery-tool replacement (#214) are deferred.
+- Automatically pin the first SSH host key when seeding or registering a
+  control-plane instance, without requiring the operator to copy a fingerprint
+  (#264, #317). Subsequent connections must reject a changed key.
+- Docker/Buildx inside coding workspaces (#274) and Python delivery-tool
+  replacement (#214) are deferred.
 
 “Layout 3” is the implementation's storage-mode identifier for local-only VPS
 storage; it is not a user-facing layout or a release version.
@@ -80,6 +83,9 @@ CLI, and iOS changes within their existing component ownership and tests.
 8. Every disposable resource created for validation is reconciled and removed
    unless the operator explicitly elects to retain it. No provider credentials,
    private keys, bearer URLs, or backup contents are recorded in issues.
+9. Fresh seed and existing-instance registration do not require a fingerprint
+   handoff. The first observed SSH key is pinned, resumed operations preserve
+   that pin, and changed keys are rejected before host commands or secrets.
 
 ## Execution order
 

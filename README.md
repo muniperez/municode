@@ -31,9 +31,10 @@ municode seed apply <operation> \
 Seed is a signed-release, one-control-plane-VPS workflow for Hetzner, DigitalOcean
 or Vultr. It prints authoritative recurring costs and creates nothing before the
 exact plan digest is approved. The durable journal safely resumes an uncertain
-provider response, but pauses for an independently checked SSH console
-fingerprint and exact DNS records. `municode seed resume <operation>` continues
-preparation, bundle verification, HTTPS/health checks and first-owner setup.
+provider response, automatically pins the first ed25519 host key for the
+operation-owned VPS, and waits for exact DNS records. Later SSH connections
+strictly check that pin. `municode seed resume <operation>` continues preparation,
+bundle verification, HTTPS/health checks and first-owner setup.
 
 The bootstrap provider token is read only from a protected local file. It is
 never copied into the control-plane journal, release, server or provider-account

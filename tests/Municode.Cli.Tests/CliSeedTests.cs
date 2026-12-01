@@ -64,7 +64,7 @@ public sealed class CliSeedTests
             Assert.Equal("reconciliation_required", journal.Load().Phase);
 
         fixture.Providers.FailNextCreate = false;
-        Assert.Equal(CliExitCodes.ValidationError, await fixture.Application.RunAsync(
+        Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
         [
             "seed", "resume", operation, "--credential-file", fixture.CredentialPath
         ], CancellationToken.None));
@@ -77,24 +77,18 @@ public sealed class CliSeedTests
     [Theory]
     [InlineData(null, "console.example.com")]
     [InlineData("production", "production")]
-    public async Task ResumePinsSshThenInstallsVerifiesAndRegistersInstance(string? instanceName, string expectedName)
+    public async Task FreshSeedAutomaticallyPinsSshThenInstallsVerifiesAndRegistersInstance(string? instanceName, string expectedName)
     {
         using var fixture = new SeedCliFixture();
         var operation = await fixture.PlanAsync(instanceName);
-        Assert.Equal(CliExitCodes.ValidationError, await fixture.Application.RunAsync(
+        Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
         [
             "seed", "apply", operation,
             "--credential-file", fixture.CredentialPath, "--approve", fixture.Approval()
         ], CancellationToken.None));
         Assert.Equal(1, fixture.Providers.CreateCalls);
-        Assert.Contains("confirm-console-fingerprint", fixture.Console.Output);
-
-        Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
-        [
-            "seed", "resume", operation, "--credential-file", fixture.CredentialPath,
-            "--confirm-console-fingerprint", FakeInstanceSsh.Fingerprint
-        ], CancellationToken.None));
-        Assert.Equal(1, fixture.Providers.CreateCalls);
+        Assert.DoesNotContain("confirm-console-fingerprint", fixture.Console.Output);
+        Assert.Contains("Pinned the first ed25519 SSH host key", fixture.Console.Output);
         Assert.Equal(1, fixture.Host.InstallCalls);
         Assert.Equal(1, fixture.Host.HealthCalls);
         Assert.DoesNotContain(SeedCliFixture.Credential, fixture.Host.UploadedText, StringComparison.Ordinal);
@@ -116,6 +110,98 @@ public sealed class CliSeedTests
     }
 
     [Fact]
+    public async Task InterruptedSeedResumesAfterAutomaticHostKeyPinning()
+    {
+        using var fixture = new SeedCliFixture();
+        fixture.Host.FailNextPrepare = true;
+        var operation = await fixture.PlanAsync();
+
+        Assert.Equal(CliExitCodes.NetworkOrApiUnavailable, await fixture.Application.RunAsync(
+        [
+            "seed", "apply", operation, "--credential-file", fixture.CredentialPath,
+            "--approve", fixture.Approval()
+        ], CancellationToken.None));
+        using (var journal = new SeedJournal(fixture.Environment.ConfigHome, operation))
+        {
+            var state = journal.Load();
+            Assert.NotNull(state.HostFingerprint);
+            Assert.Equal("failed", state.Phase);
+        }
+
+        Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
+            ["seed", "resume", operation, "--credential-file", fixture.CredentialPath],
+            CancellationToken.None));
+        Assert.Equal(1, fixture.Providers.CreateCalls);
+        Assert.Equal(1, fixture.Host.InstallCalls);
+    }
+
+    [Fact]
+    public async Task ResumeRejectsAReplacedSavedPinBeforeInstallation()
+    {
+        using var fixture = new SeedCliFixture();
+        fixture.Host.FailNextPrepare = true;
+        var operation = await fixture.PlanAsync();
+        Assert.Equal(CliExitCodes.NetworkOrApiUnavailable, await fixture.Application.RunAsync(
+        [
+            "seed", "apply", operation, "--credential-file", fixture.CredentialPath,
+            "--approve", fixture.Approval()
+        ], CancellationToken.None));
+
+        var pin = Path.Combine(fixture.Environment.ConfigHome, "seed", operation, "known_hosts");
+        var fields = File.ReadAllText(pin).Trim().Split(' ');
+        var key = Convert.FromBase64String(fields[2]);
+        key[^1] ^= 1;
+        File.WriteAllText(pin, $"{fields[0]} {fields[1]} {Convert.ToBase64String(key)}\n");
+
+        Assert.Equal(CliExitCodes.ValidationError, await fixture.Application.RunAsync(
+            ["seed", "resume", operation, "--credential-file", fixture.CredentialPath],
+            CancellationToken.None));
+        Assert.Contains("pinned SSH host identity changed", fixture.Console.Error);
+        Assert.Equal(0, fixture.Host.InstallCalls);
+        Assert.Empty(fixture.Host.StagedCredentials);
+        Assert.Equal(1, fixture.Providers.CreateCalls);
+    }
+
+    [Theory]
+    [InlineData("prepare-host")]
+    [InlineData("clean-staging")]
+    [InlineData("rotate-setup-token")]
+    public async Task CompletedSeedActionsRejectAReplacedSavedPin(string action)
+    {
+        using var fixture = new SeedCliFixture();
+        var operation = await fixture.PlanAsync();
+        Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
+        [
+            "seed", "apply", operation, "--credential-file", fixture.CredentialPath,
+            "--approve", fixture.Approval()
+        ], CancellationToken.None));
+
+        var pin = Path.Combine(fixture.Environment.ConfigHome, "seed", operation, "known_hosts");
+        var fields = File.ReadAllText(pin).Trim().Split(' ');
+        var key = Convert.FromBase64String(fields[2]);
+        key[^1] ^= 1;
+        File.WriteAllText(pin, $"{fields[0]} {fields[1]} {Convert.ToBase64String(key)}\n");
+
+        Assert.Equal(CliExitCodes.ValidationError, await fixture.Application.RunAsync(
+            ["seed", action, operation], CancellationToken.None));
+        Assert.Contains("pinned SSH host identity changed", fixture.Console.Error);
+    }
+
+    [Fact]
+    public async Task SeedResumeRejectsRemovedConsoleFingerprintOption()
+    {
+        using var fixture = new SeedCliFixture();
+        var operation = await fixture.PlanAsync();
+
+        Assert.Equal(CliExitCodes.ValidationError, await fixture.Application.RunAsync(
+        [
+            "seed", "resume", operation, "--credential-file", fixture.CredentialPath,
+            "--confirm-console-fingerprint", FakeInstanceSsh.Fingerprint
+        ], CancellationToken.None));
+        Assert.Contains("Unknown seed option", fixture.Console.Error);
+    }
+
+    [Fact]
     public async Task SeedRegistrationFailureCanBeRetriedWithoutInstallingAgain()
     {
         using var fixture = new SeedCliFixture();
@@ -124,7 +210,7 @@ public sealed class CliSeedTests
         Assert.Equal(CliExitCodes.ValidationError, await fixture.Application.RunAsync(
         [
             "seed", "apply", operation, "--credential-file", fixture.CredentialPath,
-            "--approve", fixture.Approval(), "--confirm-console-fingerprint", FakeInstanceSsh.Fingerprint
+            "--approve", fixture.Approval()
         ], CancellationToken.None));
         Assert.Contains("Seed installation completed, but local instance registration failed", fixture.Console.Error);
         fixture.Ssh.Probe = null;
@@ -210,7 +296,7 @@ public sealed class CliSeedTests
         Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
         [
             "seed", "apply", operation, "--credential-file", fixture.CredentialPath,
-            "--approve", fixture.Approval(), "--confirm-console-fingerprint", FakeInstanceSsh.Fingerprint
+            "--approve", fixture.Approval()
         ], CancellationToken.None));
         Assert.Equal(expected ? [SeedCliFixture.Credential] : [], fixture.Host.StagedCredentials);
         Assert.Equal(1, fixture.Host.InstallCalls);
@@ -234,7 +320,7 @@ public sealed class CliSeedTests
         Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
         [
             "seed", "apply", operation, "--credential-file", fixture.CredentialPath,
-            "--approve", fixture.Approval(), "--confirm-console-fingerprint", FakeInstanceSsh.Fingerprint
+            "--approve", fixture.Approval()
         ], CancellationToken.None));
         Assert.Equal(printed, fixture.Console.Output.Contains(
             "https://console.example.com/setup#token=synthetic-first-owner-token", StringComparison.Ordinal));
@@ -261,16 +347,15 @@ public sealed class CliSeedTests
             Assert.Equal(bundle, state.LocalBundleDirectory);
         }
 
-        Assert.Equal(CliExitCodes.ValidationError, await fixture.Application.RunAsync(
+        Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
             ["seed", "apply", operation, "--credential-file", fixture.CredentialPath, "--approve", fixture.Approval()],
             CancellationToken.None));
         Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
         [
-            "seed", "resume", operation, "--credential-file", fixture.CredentialPath,
-            "--confirm-console-fingerprint", FakeInstanceSsh.Fingerprint
+            "seed", "resume", operation, "--credential-file", fixture.CredentialPath
         ], CancellationToken.None));
         Assert.Equal(0, fixture.Release.SignedCalls);
-        Assert.Equal([bundle, bundle, bundle], fixture.Release.LocalDirectories);
+        Assert.Equal([bundle, bundle], fixture.Release.LocalDirectories);
         Assert.Equal(1, fixture.Host.InstallCalls);
     }
 
@@ -324,7 +409,7 @@ public sealed class CliSeedTests
         Assert.Equal(CliExitCodes.Success, await fixture.Application.RunAsync(
         [
             "seed", "apply", operation, "--credential-file", fixture.CredentialPath,
-            "--approve", fixture.Approval(), "--confirm-console-fingerprint", FakeInstanceSsh.Fingerprint
+            "--approve", fixture.Approval()
         ], CancellationToken.None));
         Assert.Contains("could not stage the workspace provider registration", fixture.Console.Output);
         Assert.Contains("seed did not register it", fixture.Console.Output);
@@ -487,6 +572,7 @@ public sealed class CliSeedTests
         public int InstallCalls { get; private set; }
         public int HealthCalls { get; private set; }
         public string UploadedText { get; private set; } = "";
+        public bool FailNextPrepare { get; set; }
         public Task CheckPrerequisitesAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public Task GenerateSshKeyAsync(string directory, CancellationToken cancellationToken)
         {
@@ -495,16 +581,29 @@ public sealed class CliSeedTests
                 Encoding.UTF8.GetBytes("ssh-ed25519 AAAAsynthetic key\n"));
             return Task.CompletedTask;
         }
-        public Task TrustAsync(SeedState state, string directory, string independentFingerprint,
+        public Task TrustAsync(SeedState state, string directory,
             CancellationToken cancellationToken)
         {
-            state.HostFingerprint = independentFingerprint;
-            SeedFiles.WriteNew(Path.Combine(directory, "known_hosts"),
-                Encoding.ASCII.GetBytes(FakeInstanceSsh.KnownHost(state.Server!.Address!)));
+            var knownHosts = Path.Combine(directory, "known_hosts");
+            if (File.Exists(knownHosts))
+            {
+                var saved = SeedHost.Fingerprint(File.ReadAllText(knownHosts), state.Server!.Address!);
+                SeedGuard.Require(state.HostFingerprint is null || state.HostFingerprint == saved,
+                    "The pinned SSH host identity changed.");
+                state.HostFingerprint = saved;
+                return Task.CompletedTask;
+            }
+            SeedGuard.Require(state.HostFingerprint is null, "The saved SSH host key is missing.");
+            state.HostFingerprint = FakeInstanceSsh.Fingerprint;
+            SeedFiles.WriteNew(knownHosts, Encoding.ASCII.GetBytes(FakeInstanceSsh.KnownHost(state.Server!.Address!)));
             return Task.CompletedTask;
         }
-        public Task PrepareAsync(SeedState state, string directory, CancellationToken cancellationToken) =>
-            Task.CompletedTask;
+        public Task PrepareAsync(SeedState state, string directory, CancellationToken cancellationToken)
+        {
+            if (!FailNextPrepare) return Task.CompletedTask;
+            FailNextPrepare = false;
+            throw new CliCommandException(CliExitCodes.NetworkOrApiUnavailable, "synthetic interrupted preparation");
+        }
         public Task<bool> DnsReadyAsync(SeedState state, CancellationToken cancellationToken) =>
             Task.FromResult(true);
         public Task InstallAsync(SeedState state, string directory, string releaseDirectory,

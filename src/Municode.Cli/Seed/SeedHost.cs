@@ -11,9 +11,11 @@ using Municode.Cli.Deploy;
 
 namespace Municode.Cli.Seed;
 
-internal sealed class SeedHost(ISeedProcess? runner = null) : ISeedHost
+internal sealed class SeedHost(ISeedProcess? runner = null, TimeSpan? retryDelay = null) : ISeedHost
 {
     private readonly ISeedProcess _process = runner ?? SeedProcess.Default;
+    private readonly TimeSpan _retryDelay = retryDelay ?? TimeSpan.FromSeconds(2);
+    private const int SshReadyAttempts = 60;
 
     internal static string RemoteDirectory(SeedState state) => "/var/lib/municode-seed/" + state.Id;
 
@@ -46,30 +48,45 @@ internal sealed class SeedHost(ISeedProcess? runner = null) : ISeedHost
     public async Task TrustAsync(
         SeedState state,
         string directory,
-        string independentFingerprint,
         CancellationToken cancellationToken)
     {
-        SeedGuard.Require(Regex.IsMatch(independentFingerprint, @"^SHA256:[A-Za-z0-9+/]{43}$"),
-            "Confirm the exact ed25519 SSH host fingerprint independently from the provider console.");
         var knownHosts = Path.Combine(directory, "known_hosts");
-        var existing = File.Exists(knownHosts) ? File.ReadAllText(knownHosts) : null;
-        if (existing is not null)
+        if (File.Exists(knownHosts))
         {
             SeedFiles.Check(knownHosts);
-            SeedGuard.Require(Fingerprint(existing, state.Server!.Address!) == independentFingerprint,
+            var pinnedFingerprint = Fingerprint(File.ReadAllText(knownHosts), state.Server!.Address!);
+            SeedGuard.Require(state.HostFingerprint is null || state.HostFingerprint == pinnedFingerprint,
                 "The pinned SSH host identity changed. No command or secret was sent.");
-            state.HostFingerprint = independentFingerprint;
+            state.HostFingerprint = pinnedFingerprint;
             return;
         }
-        var scan = await RequireAsync("ssh-keyscan",
-            ["-T", "15", "-t", "ed25519", state.Server!.Address!], null, cancellationToken);
-        var candidates = scan.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(line => !line.StartsWith('#')).Distinct(StringComparer.Ordinal).ToArray();
-        SeedGuard.Require(candidates.Length == 1
-            && Fingerprint(candidates[0], state.Server.Address!) == independentFingerprint,
-            "The SSH candidate differs from the independently obtained provider-console fingerprint. Nothing was pinned.");
-        SeedFiles.WriteNew(knownHosts, Encoding.UTF8.GetBytes(candidates[0] + "\n"));
-        state.HostFingerprint = independentFingerprint;
+        SeedGuard.Require(state.HostFingerprint is null,
+            "The saved SSH host key is missing. No command or secret was sent; reconcile the original pin.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(2));
+        try
+        {
+            for (var attempt = 0; attempt < SshReadyAttempts; attempt++)
+            {
+                var scan = await _process.RunAsync("ssh-keyscan",
+                    ["-T", "5", "-t", "ed25519", state.Server!.Address!], null, timeout.Token);
+                var candidates = scan.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(line => !line.StartsWith('#')).Distinct(StringComparer.Ordinal).ToArray();
+                if (scan.ExitCode == 0 && candidates.Length > 0)
+                {
+                    SeedGuard.Require(candidates.Length == 1,
+                        "Could not identify one SSH host key for the operation-owned VPS. Nothing was pinned.");
+                    var fingerprint = Fingerprint(candidates[0], state.Server.Address!);
+                    SeedFiles.WriteNew(knownHosts, Encoding.UTF8.GetBytes(candidates[0] + "\n"));
+                    state.HostFingerprint = fingerprint;
+                    return;
+                }
+                if (attempt + 1 < SshReadyAttempts) await Task.Delay(_retryDelay, timeout.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+        throw new CliCommandException(CliExitCodes.NetworkOrApiUnavailable,
+            "SSH on the operation-owned VPS is not ready. The billable VPS is retained; resume later.");
     }
 
     public async Task PrepareAsync(
@@ -77,6 +94,25 @@ internal sealed class SeedHost(ISeedProcess? runner = null) : ISeedHost
         string directory,
         CancellationToken cancellationToken)
     {
+        var ready = false;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(2));
+        try
+        {
+            for (var attempt = 0; attempt < SshReadyAttempts; attempt++)
+            {
+                if ((await SshAsync(state, directory, "true", timeout.Token)).ExitCode == 0)
+                {
+                    ready = true;
+                    break;
+                }
+                if (attempt + 1 < SshReadyAttempts) await Task.Delay(_retryDelay, timeout.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+        if (!ready)
+            throw new CliCommandException(CliExitCodes.NetworkOrApiUnavailable,
+                "Pinned SSH is not ready for the generated key. The billable VPS is retained; resume later.");
         const string script = """
 set -eu
 export DEBIAN_FRONTEND=noninteractive

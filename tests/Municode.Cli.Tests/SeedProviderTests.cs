@@ -247,7 +247,7 @@ runcmd:
             using var journal = new SeedJournal(root, state.Id, true);
             var lifecycle = new SeedLifecycle(subject, new SeedHost(), journal, root, _ => { });
             var error = await Assert.ThrowsAsync<CliCommandException>(() =>
-                lifecycle.ResumeAsync(state, null, null, CancellationToken.None));
+                lifecycle.ResumeAsync(state, null, CancellationToken.None));
             Assert.Contains(field == "public_net" ? "public IPv4 changed" : "immutable operation", error.Message);
             Assert.Single(handler.CreateBodies);
         }

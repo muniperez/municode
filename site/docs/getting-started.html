@@ -84,7 +84,7 @@
         <section id="seed-workflow">
           <h2>1. Provisioning with <code>municode seed</code></h2>
           <p>
-            <code>municode seed</code> provisions one control-plane host from a signed release. It quotes recurring costs before creating resources, records progress in a local journal so interrupted runs can resume, and pauses for out-of-band SSH host fingerprint verification and DNS setup.
+            <code>municode seed</code> provisions one control-plane host from a signed release. It quotes recurring costs before creating resources, records progress in a local journal so interrupted runs can resume, automatically pins the first SSH host key after verifying provider ownership, and waits for DNS setup. This first-use trust requires a trusted network; later SSH connections strictly check the saved key.
           </p>
 
           <div class="callout">
@@ -96,7 +96,7 @@
           <figure id="seed-diagram" class="diagram-figure">
             <div class="diagram-canvas">
               <svg viewBox="0 0 920 510" role="img" aria-labelledby="diag-seed-title">
-                <title id="diag-seed-title">Five-step workflow for municode seed across Workstation CLI, Verification Gates, and Control-Plane Host: 1. Plan and cost quote, 2. Provision host with approval digest, 3. Verify console SSH fingerprint out of band, 4. Point DNS records and start services over HTTPS, 5. Complete first-owner setup.</title>
+                <title id="diag-seed-title">Five-step workflow for municode seed across Workstation CLI, Verification Gates, and Control-Plane Host: 1. Plan and cost quote, 2. Provision host with approval digest, 3. Pin the operation-owned host's first SSH key, 4. Point DNS records and start services over HTTPS, 5. Complete first-owner setup.</title>
                 <defs>
                   <marker id="arr-s" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
                     <path d="M1 1.5L8.5 5L1 8.5Z" class="svg-arrow"/>
@@ -142,21 +142,21 @@
 
                 <rect x="600" y="160" width="304" height="74" rx="6" class="svg-node"/>
                 <text x="614" y="182" class="svg-title">Host provisioned</text>
-                <text x="614" y="201" class="svg-subtitle">Public IP assigned; pauses</text>
-                <text x="614" y="218" class="svg-subtitle">before any SSH connection</text>
+                <text x="614" y="201" class="svg-subtitle">Public IP assigned; ownership</text>
+                <text x="614" y="218" class="svg-subtitle">verified before SSH setup</text>
 
                 <!-- Phase 3 -->
                 <rect x="304" y="254" width="276" height="78" rx="6" class="svg-node-emphasis"/>
-                <text x="318" y="276" class="svg-title">Console host key pin</text>
-                <text x="318" y="295" class="svg-subtitle">Read SSH fingerprint from</text>
-                <text x="318" y="313" class="svg-subtitle">provider console out of band</text>
+                <text x="318" y="276" class="svg-title">Automatic SSH key pin</text>
+                <text x="318" y="295" class="svg-subtitle">Pins first key for the</text>
+                <text x="318" y="313" class="svg-subtitle">operation-owned host</text>
 
                 <line x1="600" y1="220" x2="582" y2="272" class="svg-edge svg-edge-dashed" marker-end="url(#arr-s)"/>
                 <line x1="304" y1="293" x2="286" y2="293" class="svg-edge-accent" marker-end="url(#arr-sa)"/>
 
                 <rect x="16" y="254" width="268" height="78" rx="6" class="svg-node"/>
-                <text x="30" y="276" class="svg-title">3. seed resume</text>
-                <text x="30" y="295" class="svg-subtitle">Pins verified SSH host key &amp;</text>
+                <text x="30" y="276" class="svg-title">3. Automatic SSH setup</text>
+                <text x="30" y="295" class="svg-subtitle">Pins SSH host key &amp;</text>
                 <text x="30" y="313" class="svg-subtitle">prints required DNS records</text>
 
                 <!-- Phase 4 -->
@@ -211,8 +211,7 @@
     --credential-file /protected/provider.token \
     --approve &lt;approval-digest&gt;
 <span class="term-prompt">$ </span>municode seed resume &lt;operation&gt; \
-    --credential-file /protected/provider.token \
-    --confirm-console-fingerprint SHA256:...</code></pre>
+    --credential-file /protected/provider.token</code></pre>
           </div>
 
           <h3 id="dns-records">Required DNS records</h3>

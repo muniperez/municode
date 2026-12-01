@@ -169,7 +169,7 @@ internal sealed class SeedJournal : IDisposable
             && state.Plan.Quote.Costs is { Length: > 0 }
             && state.Plan.Quote.Costs.All(cost => cost.Monthly > 0 && !string.IsNullOrWhiteSpace(cost.Currency)),
             "The seed plan is incomplete or corrupt.");
-        SeedGuard.Require(state.Phase is "planned" or "creating" or "awaiting_fingerprint" or "preparing"
+        SeedGuard.Require(state.Phase is "planned" or "creating" or "awaiting_fingerprint" or "pinning_ssh" or "preparing"
             or "awaiting_dns" or "installing" or "verifying" or "complete" or "reconciliation_required" or "failed",
             "The seed journal has an unknown lifecycle phase.");
         SeedGuard.Require(state.Server is null || state.ServerCreateStarted,
