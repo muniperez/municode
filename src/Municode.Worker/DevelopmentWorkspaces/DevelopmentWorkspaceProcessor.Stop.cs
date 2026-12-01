@@ -44,7 +44,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
                         x.Kind == "start" && x.Step == "bootstrap" &&
                         (x.Status == "superseded" || x.Status == "failed"), ct))
                 {
-                    // A missing enrollment does not prove that bootstrap left the guest or its data untouched.
+                    // Even a Ready guest does not prove a timed-out bootstrap cannot later restart services.
                     await SaveAsync(op, evidence, op.Step, (operation, fresh, _) =>
                     {
                         operation.Status = "blocked";

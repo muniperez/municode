@@ -1465,6 +1465,33 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ReadyUnenrolledGuestCannotProveBootstrapHasFinishedBeforeStop()
+    {
+        var (workspace, vm, start) = await Seed("bootstrap");
+        workspace.StorageLayout = 2;
+        vm.ProviderServerId = "server-owned"; vm.ProviderIpId = "ip-owned"; vm.IpAddress = "198.51.100.10";
+        vm.Phase = "blocked"; start.Status = "failed";
+        cloud.Servers["server-owned"] = cloud.Server(cloud.NextLabels);
+        runtime.Phase = "Ready";
+        runtime.Checkpoint = (target, operationId) =>
+            FinalCheckpoint(workspace, target, operationId, target.Generation, workspace.ProviderVolumeId!);
+        await db.SaveChangesAsync();
+
+        await lifecycle.StopVmAsync(workspace.Id, "org", vm.Id, vm.Generation, default);
+        await Hop();
+
+        var machine = await CurrentVm(vm.Id);
+        var stop = await CurrentOperation(machine.OperationId!);
+        Assert.Equal(("blocked", "workspace_unenrolled_data_unconfirmed"), (stop.Status, stop.ErrorCode));
+        Assert.True(machine.ComputeReserved);
+        Assert.Null(machine.QuiescenceReceipt);
+        Assert.Empty(runtime.Actions);
+        Assert.Empty(cloud.DeletedServers);
+        Assert.Empty(cloud.DetachedVolumes);
+        Assert.Equal("server-owned", cloud.Volume!.ServerId);
+    }
+
+    [Fact]
     public async Task PrimaryStopDeletesOnlyOwnedComputeAndRestartReusesRetainedVolume()
     {
         var (workspace, vm, operation) = await SeedStop("quiesce");
