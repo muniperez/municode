@@ -193,6 +193,12 @@ ownership or a deletion outcome is uncertain, Municode preserves the remaining
 state and quota; resolve the blocker and retry with `--force`. Normal confirmed
 delete behavior is unchanged.
 
+If bootstrap fails before enrollment, a normal stop may report
+`workspace_unenrolled_data_unconfirmed`: the VPS and any data remain reserved
+and billed because missing enrollment does not prove that the disk is empty.
+An operator must reconcile the data and provider resources; force deletion is
+destructive and requires explicit confirmation.
+
 To opt into a separately billed retained volume, choose **Customize → Use
 external storage** in the create dialog, or pass `--external-storage --volume-gb
 20` to `municode workspaces create`. Without opt-in, `--volume-gb` is ignored and

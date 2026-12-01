@@ -38,6 +38,22 @@ public sealed partial class DevelopmentWorkspaceProcessor
             case "pending":
             case "wait-for-tasks":
             case "wait-for-save":
+                if (vm.EnrolledAt is null && vm.AllocationOperationId is not null &&
+                    await db.DevelopmentWorkspaceOperations.AsNoTracking().AnyAsync(x =>
+                        x.Id == vm.AllocationOperationId && x.VmId == vm.Id && x.Generation == vm.Generation &&
+                        x.Kind == "start" && x.Step == "bootstrap" &&
+                        (x.Status == "superseded" || x.Status == "failed"), ct))
+                {
+                    // Even a Ready guest does not prove a timed-out bootstrap cannot later restart services.
+                    await SaveAsync(op, evidence, op.Step, (operation, fresh, _) =>
+                    {
+                        operation.Status = "blocked";
+                        operation.LeaseToken = null; operation.LeaseOwner = null; operation.LeaseExpiresAt = null;
+                        fresh.Phase = "blocked"; fresh.GatewayReady = false;
+                    }, ct, release: false, blocker: new DrainBlocker("workspace_unenrolled_data_unconfirmed",
+                        "Bootstrap did not enroll this VM. Its data and provider resources remain reserved; reconcile them before destructive cleanup."));
+                    break;
+                }
                 if (vm.Phase == "blocked")
                     await SaveAsync(op, evidence, op.Step, (_, fresh, _) =>
                         fresh.Phase = op.Step == "wait-for-save" ? "awaiting_git_save" : "draining", ct, release: false);
