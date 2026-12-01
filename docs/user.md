@@ -197,10 +197,28 @@ pass exact ownership checks, and provider absence must still be confirmed.
 DigitalOcean and Vultr report deletion completion here by VPS absence, not by
 an independently tracked provider action.
 
-If bootstrap fails before enrollment, a normal stop may report
-`workspace_unenrolled_data_unconfirmed`: the VPS and any data remain reserved
+If bootstrap fails before enrollment on a workspace with external storage, a
+normal stop skips the unreachable runtime and fences the guest by deleting its
+exactly owned VPS. The retained volume is kept, compute quota is released, and
+the stop records `unenrolled_bootstrap_failure_fenced_by_server_delete`. The
+workspace can then restart or be deleted normally. If the VPS or volume lacks
+exact ownership proof, the stop reports `workspace_unenrolled_ownership_unconfirmed`
+and deletes nothing. If no volume is recorded, it reports
+`workspace_unenrolled_volume_unrecorded`. A start records the volume before it
+creates the VPS, so this indicates a reconciliation gap.
+
+A local-disk workspace (the default) keeps its data on the VPS disk, so stop
+never deletes that VPS. If the workspace's first VPS never enrolled, the
+workspace never had a gateway route, session, task, folder job, resumed run, or
+saved stop. In that case the stop reports `workspace_unenrolled_delete_required`.
+Run a normal `municode workspaces delete`. It deletes the exactly owned VPS
+without contacting the guest, removes its IP and firewall, releases quota, and
+records `unenrolled_bootstrap_failure_fenced_by_server_delete`.
+
+For any other unenrolled local-disk VM, or an ephemeral VM, the stop reports
+`workspace_unenrolled_data_unconfirmed`. The VPS and any data remain reserved
 and billed because missing enrollment does not prove that the disk is empty.
-An operator must reconcile the data and provider resources; force deletion is
+An operator must reconcile the data and provider resources. Force deletion is
 destructive and requires explicit confirmation.
 
 To opt into a separately billed retained volume, choose **Customize → Use

@@ -85,16 +85,26 @@ public sealed partial class DevelopmentWorkspaceProcessor
         }
         else
         {
-            if (vm.ProviderServerId is null || !vm.ComputeReserved || vm.AllocationOperationId is null ||
-                vm.QuiescedGeneration != vm.Generation || vm.QuiescedOperationId is null || vm.QuiescenceReceipt is null)
+            // A first boot that never enrolled has no frozen receipt to validate; the VPS is deleted unseen.
+            var fenced = evidence.ComputeFence == DevelopmentWorkspaceService.UnenrolledBootstrapFence;
+            if (fenced && !await lifecycle.IsNeverEnrolledLocalPrimaryAsync(vm, ct))
+                throw DeleteBlocked("workspace_unenrolled_data_unconfirmed", "This local VPS may hold workspace data. Nothing was deleted; reconcile it or use force deletion.");
+            if (vm.ProviderServerId is null || !vm.ComputeReserved || vm.AllocationOperationId is null || !fenced &&
+                (vm.QuiescedGeneration != vm.Generation || vm.QuiescedOperationId is null || vm.QuiescenceReceipt is null))
                 throw DeleteBlocked("workspace_delete_quiescence_missing", "Local disk deletion requires the original retained VPS and frozen stop receipt.");
-            var stop = await db.DevelopmentWorkspaceOperations.AsNoTracking()
-                .SingleAsync(x => x.Id == vm.QuiescedOperationId, ct);
-            if (stop.Kind != "stop" || stop.Status != "completed" || stop.Step != "stopped" ||
-                stop.VmId != vm.Id || stop.WorkspaceId != workspace.Id || stop.Generation != vm.Generation)
-                throw DeleteBlocked("workspace_delete_quiescence_missing", "The local disk stop receipt has no completed matching stop operation.");
-            using var receipt = JsonDocument.Parse(vm.QuiescenceReceipt);
-            ValidateReceipt(receipt.RootElement, vm, stop, workspace, false);
+            DevelopmentWorkspaceOperation? stop = null;
+            JsonDocument? receipt = null;
+            if (!fenced)
+            {
+                stop = await db.DevelopmentWorkspaceOperations.AsNoTracking()
+                    .SingleAsync(x => x.Id == vm.QuiescedOperationId, ct);
+                if (stop.Kind != "stop" || stop.Status != "completed" || stop.Step != "stopped" ||
+                    stop.VmId != vm.Id || stop.WorkspaceId != workspace.Id || stop.Generation != vm.Generation)
+                    throw DeleteBlocked("workspace_delete_quiescence_missing", "The local disk stop receipt has no completed matching stop operation.");
+                receipt = JsonDocument.Parse(vm.QuiescenceReceipt!);
+                ValidateReceipt(receipt.RootElement, vm, stop, workspace, false);
+            }
+            using var receiptScope = receipt;
             var labels = ComputeLabels(workspace, vm);
             if (op.Step == "pending")
             {
@@ -107,14 +117,20 @@ public sealed partial class DevelopmentWorkspaceProcessor
                 if ((await cloud.FindWorkspaceServersAsync(labels, ct)).Any(x => x.Id != server.Id) ||
                     (await cloud.FindWorkspaceFirewallsAsync(labels, ct)).Any(x => x.Id != vm.ProviderFirewallId))
                     throw DeleteBlocked("workspace_delete_identity_mismatch", "Provider inventory contains unexpected local compute resources.");
-                var frozen = Result(await runtime.CallAsync(Target(vm), stop.Id, "status", null, ct));
-                if (frozen.GetProperty("phase").GetString() != "Frozen" ||
-                    frozen.GetProperty("vmId").GetString() != vm.Id ||
-                    frozen.GetProperty("generation").GetInt64() != vm.Generation ||
-                    frozen.GetProperty("kind").GetString() != vm.Kind)
-                    throw DeleteBlocked("workspace_delete_quiescence_missing", "The retained local guest is not frozen under the recorded stop.");
-                Result(await runtime.CallAsync(Target(vm), stop.Id, "receipt-validate",
-                    new { receiptId = receipt.RootElement.GetProperty("receiptId").GetString() }, ct));
+                if (stop is not null && receipt is not null)
+                {
+                    var frozen = Result(await runtime.CallAsync(Target(vm), stop.Id, "status", null, ct));
+                    if (frozen.GetProperty("phase").GetString() != "Frozen" ||
+                        frozen.GetProperty("vmId").GetString() != vm.Id ||
+                        frozen.GetProperty("generation").GetInt64() != vm.Generation ||
+                        frozen.GetProperty("kind").GetString() != vm.Kind)
+                        throw DeleteBlocked("workspace_delete_quiescence_missing", "The retained local guest is not frozen under the recorded stop.");
+                    Result(await runtime.CallAsync(Target(vm), stop.Id, "receipt-validate",
+                        new { receiptId = receipt.RootElement.GetProperty("receiptId").GetString() }, ct));
+                }
+                else
+                    logger?.LogInformation("Workspace operation {OperationId} fences unenrolled local VM {VmId} by provider deletion: {Fence}",
+                        op.Id, vm.Id, evidence.ComputeFence);
                 evidence.DeleteCommitted = true;
                 evidence.LocalDeleteServerId = vm.ProviderServerId;
                 evidence.LocalDeleteIpId = vm.ProviderIpId;

@@ -177,4 +177,51 @@ public sealed partial class DevelopmentWorkspaceService
             && vm.VerifiedRemoteRef == $"refs/heads/{vm.WorkBranch}" && vm.GitStatus == "saved";
         return discard || gitSaved;
     }
+
+    public const string UnenrolledBootstrapFence = "unenrolled_bootstrap_failure_fenced_by_server_delete";
+
+    // A local-only primary keeps all workspace data on its VPS disk. The disk can hold no user data only when
+    // the VM's single (first) start failed at bootstrap and nothing ever admitted, ran or wrote work on it.
+    public async Task<bool> IsNeverEnrolledLocalPrimaryAsync(DevelopmentWorkspaceVm vm, CancellationToken ct)
+    {
+        if (vm.Kind != DevelopmentWorkspaceVmKinds.Primary || vm.Generation != 1 || vm.EnrolledAt is not null
+            || vm.AllocationOperationId is null || vm.GatewayReady || vm.RuntimeTokenHash is not null
+            || vm.QuiescedGeneration is not null || vm.QuiescenceReceipt is not null || vm.GitSavedGeneration is not null)
+            return false;
+        if (!await db.DevelopmentWorkspaces.AnyAsync(x => x.Id == vm.WorkspaceId && x.PrimaryVmId == vm.Id
+                && x.StorageLayout == 3 && x.ProviderVolumeId == null && x.LastCheckpointAt == null && x.LastBackupAt == null, ct))
+            return false;
+        var operations = await db.DevelopmentWorkspaceOperations.AsNoTracking().Where(x => x.VmId == vm.Id)
+            .Select(x => new { x.Id, x.Kind, x.Step, x.Status, x.Generation }).ToListAsync(ct);
+        if (operations.Any(x => x.Kind == "resume-local"
+                || x.Kind == "start" && x.Id != vm.AllocationOperationId
+                || x.Kind == "stop" && x.Status == "completed"))
+            return false;
+        if (!operations.Any(x => x.Id == vm.AllocationOperationId && x.Kind == "start" && x.Generation == 1
+                && x.Step == "bootstrap" && x.Status is "failed" or "superseded"))
+            return false;
+        return !await db.DevelopmentWorkspaceGatewayRoutes.AnyAsync(x => x.VmId == vm.Id, ct)
+            && !await db.DevelopmentWorkspaceGatewaySessions.AnyAsync(x => x.VmId == vm.Id, ct)
+            && !await db.DevelopmentWorkspaceTaskLeases.AnyAsync(x => x.VmId == vm.Id, ct)
+            && !await db.DevelopmentWorkspaceFilesystemJobs.AnyAsync(x => x.VmId == vm.Id, ct);
+    }
+
+    // Provider deletion fences a never-enrolled generation: it never had a gateway route, session or task.
+    public async Task<bool> CanFenceUnenrolledComputeAsync(DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation operation, CancellationToken ct)
+    {
+        if (operation.VmId != vm.Id || operation.Generation != vm.Generation || vm.OperationId != operation.Id
+            || operation.Status != "running" || operation.LeaseExpiresAt is null || operation.LeaseExpiresAt <= Now
+            || operation.Kind != "stop" || vm.DesiredState != "stopped" || vm.EnrolledAt is not null
+            || vm.Kind != DevelopmentWorkspaceVmKinds.Primary
+            || vm.AllocationOperationId is null || vm.GatewayReady || await HasUnresolvedTasksAsync(vm, ct))
+            return false;
+        if (await db.DevelopmentWorkspaces.AnyAsync(x => x.Id == vm.WorkspaceId && x.StorageLayout == 3, ct))
+            return false;
+        if (await db.DevelopmentWorkspaceGatewayRoutes.AnyAsync(x => x.VmId == vm.Id && x.Generation == vm.Generation && x.RevokedAt == null, ct)
+            || await db.DevelopmentWorkspaceGatewaySessions.AnyAsync(x => x.VmId == vm.Id && x.Generation == vm.Generation && x.RevokedAt == null, ct))
+            return false;
+        return await db.DevelopmentWorkspaceOperations.AnyAsync(x => x.Id == vm.AllocationOperationId && x.VmId == vm.Id
+            && x.Generation == vm.Generation && x.Kind == "start" && x.Step == "bootstrap"
+            && (x.Status == "superseded" || x.Status == "failed"), ct);
+    }
 }
