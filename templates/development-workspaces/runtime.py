@@ -1899,11 +1899,13 @@ class Linux:
             self.verify_t3_stopped()
             return
         if self.local_layout():
-            self.verify_local_mount(writable=not unmounted)
-            if exact_mount(self.workspace / "repos"):
-                self.verify_repos_mount(writable=not unmounted)
-            elif not unmounted:
-                raise Blocked("Checkout mount is missing")
+            # The system-disk bind stays mounted read-only on the fenced VM; only the checkout
+            # bind and the retained volume are detached after quiescence.
+            self.verify_local_mount(writable=False)
+            if unmounted:
+                require(not exact_mount(self.workspace / "repos"), "Checkout remounted after quiescence")
+            else:
+                self.verify_repos_mount(writable=False)
             if unmounted:
                 require(self.mount_source(RETAINED_ROOT) is None,
                         "Retained checkpoint volume is still mounted")
