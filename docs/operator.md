@@ -333,6 +333,12 @@ recognized. A rejected allocation still requires ownership reconciliation before
 retrying; compute remains reserved until absence is verified. Do not copy
 provider credentials or bootstrap data into support reports.
 
+Workspace bootstrap refusals record an allowlisted stage and failure category in
+operation evidence and logs, including bounded supervisor diagnostics when
+available. Recognized supervisor refusals include fixed reason codes, such as
+`checkout_mount_missing`; unknown guest details are withheld. An ambiguous
+enrollment still requires control-plane reconciliation; do not replay it.
+
 ## Register a control plane
 
 Register any deploy-capable control plane reachable over SSH as root or as a

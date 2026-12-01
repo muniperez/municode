@@ -12,16 +12,97 @@ import time
 import urllib.error
 import urllib.request
 
-from runtime import (Blocked, atomic_json, canonical_remote, image_identity, load_config, qualified_t3,
-                     read_image_manifest, require, run, t3_descriptor_matches)
+from runtime import (Blocked, DIAGNOSTIC_STAGES, atomic_json, canonical_remote, failure_response,
+                     image_identity, load_config, qualified_t3, read_image_manifest, require, run,
+                     t3_descriptor_matches)
 
 
 GIT_CREDENTIAL_HELPER = "/opt/municode-workspace/git-credential.py"
+
+FAILURE_TYPES = frozenset({"blocked", "tool_exit", "tool_timeout", "permission_denied",
+                           "file_missing", "filesystem_error", "sqlite_error", "missing_field",
+                           "invalid_type", "invalid_value", "missing_attribute", "adapter_error"})
+TOOLS = frozenset({"systemctl", "mount", "findmnt", "umount", "git", "runuser", "age"})
+TOOL_ACTIONS = frozenset({"show", "stop", "start", "freeze", "thaw"})
+
+# Codes match the worker's existing runtime rejection taxonomy. Never forward the reason.
+SUPERVISOR_REASONS = {
+    "Checkout mount is missing": "checkout_mount_missing",
+    "Checkout mount options are unsafe": "checkout_mount_unsafe",
+    "Workspace did not become read-only": "filesystem_readonly_failed",
+    "No registered checkouts": "git_no_registered_checkouts",
+    "Checkout outside workspace": "git_checkout_outside_workspace",
+    "Symlink checkout is unsupported": "git_checkout_symlink",
+    "Repository origin changed": "git_origin_changed",
+    "Work branch changed": "git_branch_changed",
+    "Stale VM/generation": "runtime_identity_stale",
+    "Tool unavailable or failed: systemctl": "systemctl_failed",
+    "Tool unavailable or failed: mount": "mount_failed",
+    "Tool unavailable or failed: findmnt": "findmnt_failed",
+    "Tool unavailable or failed: umount": "umount_failed",
+    "Tool unavailable or failed: git": "git_failed",
+    "Tool unavailable or failed: runuser": "runuser_failed",
+    "Invalid request or adapter failure": "runtime_adapter_failed",
+}
+
+
+def sanitize_detail(value, stages):
+    value = value if isinstance(value, dict) else {}
+    def allowed(key, choices, fallback=None):
+        item = value.get(key)
+        return item if isinstance(item, str) and item in choices else fallback
+    result = dict(stage=allowed("stage", stages, "unknown"),
+                  failureType=allowed("failureType", FAILURE_TYPES, "unknown"))
+    for key, choices in (("tool", TOOLS), ("toolAction", TOOL_ACTIONS)):
+        if (item := allowed(key, choices)) is not None:
+            result[key] = item
+    for key, low, high in (("exitCode", -255, 255), ("errno", 1, 4095)):
+        item = value.get(key)
+        if type(item) is int and low <= item <= high:
+            result[key] = item
+    return result
+
+
+class SupervisorRefusal(Blocked):
+    def __init__(self, response):
+        super().__init__("Runtime supervisor refused bootstrap")
+        detail = response.get("diagnostic") if isinstance(response, dict) else None
+        self.diagnostic = sanitize_detail(detail, DIAGNOSTIC_STAGES)
+        reason = response.get("reason") if isinstance(response, dict) else None
+        self.diagnostic["reasonCode"] = (
+            SUPERVISOR_REASONS.get(reason, "unrecognized_runtime_rejection")
+            if isinstance(reason, str) and len(reason) <= 256 else "unrecognized_runtime_rejection")
+
+
+class BootstrapFailure(Blocked):
+    def __init__(self, error, stage):
+        super().__init__(str(error))
+        self.stage = stage
+        self.error = error
+
+    def response(self):
+        if self.stage == "enrollment-ambiguous":
+            detail = dict(stage="enrollment", failureType="enrollment_ambiguous")
+        else:
+            detail = sanitize_detail(failure_response(self.error)["diagnostic"], DIAGNOSTIC_STAGES)
+            detail["stage"] = self.stage
+        if isinstance(self.error, SupervisorRefusal):
+            detail["supervisor"] = self.error.diagnostic
+        return dict(ok=False, state="Blocked", reason="Bootstrap failed", diagnostic=detail)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise Blocked("Enrollment redirects are forbidden")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate runtime response field")
+        result[key] = value
+    return result
 
 
 def call(request, socket_path="/run/municode-workspace/control.sock"):
@@ -54,8 +135,9 @@ def call(request, socket_path="/run/municode-workspace/control.sock"):
                 part = client.recv(65536)
                 require(part and len(data) + len(part) <= 1048576, "Invalid runtime response")
                 data += part
-            response = json.loads(data)
-            require(response.get("ok"), response.get("reason", "Runtime blocked"))
+            response = json.loads(data, object_pairs_hook=unique_object)
+            if not isinstance(response, dict) or response.get("ok") is not True:
+                raise SupervisorRefusal(response)
             return response["result"]
 
 
@@ -78,6 +160,14 @@ def configure_user_git(config):
 
 
 def bootstrap(config_path, enrollment_path, state_dir):
+    progress = ["configuration"]
+    try:
+        return _bootstrap(config_path, enrollment_path, state_dir, progress)
+    except Exception as error:
+        raise BootstrapFailure(error, progress[0]) from error
+
+
+def _bootstrap(config_path, enrollment_path, state_dir, progress):
     c, enrollment = load_config(config_path), load_config(enrollment_path)
     require(enrollment["vmId"] == c["vmId"] and enrollment["generation"] == c["generation"],
             "Enrollment generation mismatch")
@@ -86,17 +176,24 @@ def bootstrap(config_path, enrollment_path, state_dir):
     state = Path(state_dir)
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     intent = state / "enrollment-intent.json"
+    progress[0] = "enrollment-ambiguous"
     require(not intent.exists(), "Enrollment already attempted; reconcile ambiguous result, do not replay")
+    progress[0] = "image"
     manifest, manifest_bytes = read_image_manifest()
     image_digest = image_identity(manifest, manifest_bytes)
     t3 = qualified_t3(manifest)
     request = dict(vmId=c["vmId"], generation=c["generation"],
                    operationId=enrollment["operationId"], action="bootstrap")
+    progress[0] = "supervisor-start"
     run(["systemctl", "start", "municode-workspace.service"])
+    progress[0] = "supervisor-action"
     ready = call(request)
+    progress[0] = "git-config"
     configure_user_git(c)
     if c.get("startServices", True):
+        progress[0] = "t3-start"
         run(["systemctl", "start", "municode-t3.service"])
+        progress[0] = "t3-readiness"
         descriptor = None
         for attempt in range(30):
             try:
@@ -111,6 +208,7 @@ def bootstrap(config_path, enrollment_path, state_dir):
                 time.sleep(1)
         require(t3_descriptor_matches(descriptor, t3), "Qualified T3 version or protocol is not ready")
         if c["kind"] == "primary":
+            progress[0] = "t3-enable"
             # Only a successfully bootstrapped primary should start T3 automatically on this VM.
             run(["systemctl", "enable", "municode-t3.service"])
             try:
@@ -119,12 +217,14 @@ def bootstrap(config_path, enrollment_path, state_dir):
                 # Optional enrollment readiness is probed separately; never break routine Open T3.
                 pass
     # Enrollment means runtime ready, not T3 gateway authenticated. Parent registers the gateway later.
+    progress[0] = "enrollment"
     body = dict(schemaVersion=1, vmId=c["vmId"], generation=c["generation"], kind=c["kind"],
                 operationId=enrollment["operationId"],
                 imageManifestSha256=image_digest,
                 bootstrapReceipt=ready)
     atomic_json(intent, dict(vmId=c["vmId"], generation=c["generation"],
                              operationId=enrollment["operationId"], attemptedAt=time.time()))
+    progress[0] = "enrollment-ambiguous"
     try:
         context = ssl.create_default_context(cafile=enrollment.get("caFile"))
         opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=context))
@@ -229,6 +329,9 @@ def main():
         else:
             result = bootstrap(args.config, args.enrollment, args.state_dir)
         print(json.dumps(dict(ok=True, result=result), sort_keys=True))
+    except BootstrapFailure as error:
+        print(json.dumps(error.response(), sort_keys=True))
+        sys.exit(1)
     except Blocked as error:
         print(json.dumps(dict(ok=False, state=error.state, reason=str(error))))
         sys.exit(1)
