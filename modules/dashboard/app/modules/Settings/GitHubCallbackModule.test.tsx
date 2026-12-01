@@ -110,7 +110,7 @@ it.each([
   await mount(`/settings/github/${path}&continuation=onboarding`);
   expect(await screen.findByRole("link", { name: "Continue onboarding" }))
     .toHaveAttribute("href", "/onboarding?github=callback&organizationId=other");
-  expect(auth.selectOrganization).toHaveBeenCalledWith("other");
+  await waitFor(() => expect(auth.selectOrganization).toHaveBeenCalledWith("other"));
   expect(vi.mocked(apiRequest).mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(posts ? 1 : 0);
   expect(apiRequest).not.toHaveBeenCalledWith("/api/github-apps/setup", expect.anything());
 });
