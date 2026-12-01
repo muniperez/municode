@@ -21,9 +21,9 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
         ["vm"] = "devvm_test", ["generation"] = "g1", ["operation"] = "op_test"
     };
 
-    private static DigitalOceanClient Do(TestHttpMessageHandler handler) =>
+    private static DigitalOceanClient Do(HttpMessageHandler handler, string token = "provider-secret") =>
         new(new HttpClient(handler) { BaseAddress = new Uri("https://api.digitalocean.com/v2/") },
-            new DigitalOceanOptions { ApiToken = "provider-secret" });
+            new DigitalOceanOptions { ApiToken = token });
 
     private static VultrClient Vultr(TestHttpMessageHandler handler) =>
         new(new HttpClient(handler) { BaseAddress = new Uri("https://api.vultr.com/v2/") },
@@ -42,6 +42,115 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
     private static string DoFirewallName => "muw-" + WorkspaceOwnership.Digest(ComputeLabels());
     private const string FirewallId = "0d1f1c86-3e1b-4b66-9a33-7e1f6b2c0a11";
     private const string VolumeId = "506f78a4-e098-11e5-ad9f-000f53306ae1";
+
+    [Theory]
+    [InlineData("""{"id":"unprocessable_entity","message":"You specified an invalid image for Droplet creation.","detail":"provider-secret enrollment-secret"}""", DigitalOceanWorkspaceApiException.InvalidImage)]
+    [InlineData("""{"id":"unprocessable_entity","message":"provider-secret enrollment-secret"}""", DigitalOceanWorkspaceApiException.Unprocessable)]
+    [InlineData("""{"id":"provider-secret","message":"enrollment-secret"}""", DigitalOceanWorkspaceApiException.Unknown)]
+    [InlineData("""{"id":"unprocessable_entity","id":"provider-secret","message":"You specified an invalid image for Droplet creation."}""", DigitalOceanWorkspaceApiException.Unknown)]
+    [InlineData("""{"id":"unprocessable_entity","message":"You specified an invalid image for Droplet creation.","message":"provider-secret"}""", DigitalOceanWorkspaceApiException.Unknown)]
+    [InlineData("""{"id":"unprocessable_entity","message":""", DigitalOceanWorkspaceApiException.Unknown)]
+    public async Task DigitalOceanCreateRejectionOnlyExposesAllowlistedDiagnostics(string body, string reason)
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse($$$"""{"firewall":{"id":"{{{FirewallId}}}","name":"{{{DoFirewallName}}}","tags":["{{{DoFirewallTag}}}"],"droplet_ids":[]}}""");
+        handler.QueueJsonResponse(body, HttpStatusCode.UnprocessableEntity);
+        using var retry = new ResilientHttpRetryHandler(handler, baseDelay: TimeSpan.Zero);
+        var error = await Assert.ThrowsAsync<DigitalOceanWorkspaceApiException>(() => Do(retry).CreateWorkspaceServerAsync(
+            new("mc-devvm-test-g1", "s-4vcpu-8gb", "fra1", "501", "enrollment-secret", FirewallId, ComputeLabels()), default));
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, error.StatusCode);
+        Assert.Equal(CloudProvider.DigitalOcean, error.Provider);
+        Assert.Equal(reason, error.Reason);
+        Assert.Equal(DigitalOceanWorkspaceApiException.Describe(422, reason), error.Message);
+        Assert.True(string.IsNullOrEmpty(error.ResponseBody));
+        Assert.DoesNotContain("provider-secret", error.ToString());
+        Assert.DoesNotContain("enrollment-secret", error.ToString());
+        Assert.Equal(2, handler.RecordedRequests.Count);
+        Assert.Single(handler.RecordedRequests, request => request.Method == HttpMethod.Post);
+    }
+
+    [Theory]
+    [InlineData("unprocessable_entity", DigitalOceanWorkspaceApiException.Unknown)]
+    [InlineData("invalid image", DigitalOceanWorkspaceApiException.Unprocessable)]
+    public async Task DigitalOceanRedactsTheConfiguredTokenBeforeRecognizingProviderCodes(string token, string reason)
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse("""{"id":"unprocessable_entity","message":"You specified an invalid image for Droplet creation."}""",
+            HttpStatusCode.UnprocessableEntity);
+        var error = await Assert.ThrowsAsync<DigitalOceanWorkspaceApiException>(() =>
+            Do(handler, token).GetWorkspaceImageAsync("501", default));
+        Assert.Equal(reason, error.Reason);
+        Assert.DoesNotContain(token, error.ToString());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task DigitalOceanRejectionFallsBackForOversizedOrUnreadableBodies(bool streamBody, bool failRead)
+    {
+        var body = Encoding.UTF8.GetBytes("{\"id\":\"unprocessable_entity\",\"message\":\"" + new string('x', 1_000_000) + "\"}");
+        var stream = new ErrorBodyStream(body, failRead);
+        HttpContent content = streamBody ? new StreamContent(stream) : new ByteArrayContent(body);
+        var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.UnprocessableEntity) { Content = content });
+        var error = await Assert.ThrowsAsync<DigitalOceanWorkspaceApiException>(() => Do(handler).GetWorkspaceImageAsync("501", default));
+        Assert.Equal(DigitalOceanWorkspaceApiException.Unknown, error.Reason);
+        Assert.True(error.Message.Length < 512);
+        Assert.True(string.IsNullOrEmpty(error.ResponseBody));
+        Assert.DoesNotContain(new string('x', 100), error.ToString());
+        Assert.True(stream.BytesRead <= 8193);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, """{"id":"forbidden","message":"You do not have access for the attempted action."}""", DigitalOceanWorkspaceApiException.ForbiddenAccess)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, """{"id":"unprocessable_entity","message":"provider-secret"}""", DigitalOceanWorkspaceApiException.Unknown)]
+    [InlineData(HttpStatusCode.Redirect, "non-json", DigitalOceanWorkspaceApiException.Unknown)]
+    public async Task DigitalOceanWorkspaceErrorsRetainHttpStatusWithoutRawBody(HttpStatusCode status, string body, string reason)
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse(body, status);
+        var error = await Assert.ThrowsAsync<DigitalOceanWorkspaceApiException>(() => Do(handler).GetWorkspaceImageAsync("501", default));
+        Assert.Equal(status, error.StatusCode);
+        Assert.Equal(reason, error.Reason);
+        Assert.Contains(((int)status).ToString(), error.Message);
+        Assert.DoesNotContain("provider-secret", error.ToString());
+    }
+
+    [Fact]
+    public async Task DigitalOceanErrorBodyReadHonorsCallerCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var handler = new TestHttpMessageHandler();
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+            { Content = new StreamContent(new CancellingErrorStream(cancellation)) });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Do(handler).GetWorkspaceImageAsync("501", cancellation.Token));
+    }
+
+    private sealed class CancellingErrorStream(CancellationTokenSource cancellation) : MemoryStream
+    {
+        public override bool CanSeek => false;
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellation.Cancel();
+            return ValueTask.FromCanceled<int>(cancellation.Token);
+        }
+    }
+
+    private sealed class ErrorBodyStream(byte[] body, bool failRead) : MemoryStream(body)
+    {
+        public long BytesRead { get; private set; }
+        public override bool CanSeek => false;
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (failRead) throw new IOException("provider-secret");
+            var read = await base.ReadAsync(buffer, cancellationToken);
+            BytesRead += read;
+            return read;
+        }
+    }
 
     [Fact]
     public async Task DigitalOceanAndVultrReportMonthToDateChargesFromReadOnlyBillingEndpoints()
@@ -64,7 +173,7 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
 
         var denied = new TestHttpMessageHandler();
         denied.QueueJsonResponse("""{"id":"forbidden","message":"You are not authorized to perform this operation"}""", HttpStatusCode.Forbidden);
-        var error = await Assert.ThrowsAsync<ProviderApiException>(() => Do(denied).GetMonthToDateChargesAsync(default));
+        var error = await Assert.ThrowsAsync<DigitalOceanWorkspaceApiException>(() => Do(denied).GetMonthToDateChargesAsync(default));
         Assert.Equal(HttpStatusCode.Forbidden, error.StatusCode);
         var malformed = new TestHttpMessageHandler();
         malformed.QueueJsonResponse("""{"account":{"pending_charges":-1}}""");

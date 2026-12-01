@@ -363,6 +363,13 @@ output and the one-time token immediately after success. Test the private candid
 an isolated provider registration and plan before enabling user workspace admission. See
 [control-plane policy](setup/control-plane.md) and [runtime setup](setup/runtime.md).
 
+DigitalOcean workspace failures report the HTTP status and only recognized,
+fixed provider error details; unknown, malformed or oversized responses are
+withheld. Check the DigitalOcean Console or contact support when no detail is
+recognized. A rejected allocation still requires ownership reconciliation before
+retrying; compute remains reserved until absence is verified. Do not copy
+provider credentials or bootstrap data into support reports.
+
 ## Register a control plane
 
 Register any deploy-capable control plane reachable over SSH as root or as a
