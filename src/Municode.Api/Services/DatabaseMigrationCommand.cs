@@ -1,11 +1,41 @@
 using Microsoft.EntityFrameworkCore;
 using Municode.Common.Data;
+using Npgsql;
 
 namespace Municode.Api.Services;
 
 internal static class DatabaseMigrationCommand
 {
     private const long PostgresMigrationLock = 5577006791947779421;
+
+    // Report failures and exit normally: an unhandled exception aborts the runtime, and a container's
+    // PID 1 ignores SIGABRT, so glibc then faults (exit 139 on x64) or spins forever (arm64).
+    public static async Task<int> ExecuteAsync(WorkspaceDbContext db, TextWriter error, CancellationToken ct = default)
+    {
+        try
+        {
+            await RunAsync(db, ct);
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            await error.WriteLineAsync($"Database migration failed: {Describe(exception)}");
+            return 1;
+        }
+    }
+
+    private static string Describe(Exception exception)
+    {
+        var parts = new List<string>();
+        for (var current = exception; current is not null && parts.Count < 5; current = current.InnerException)
+        {
+            var message = current is PostgresException postgres
+                ? $"{postgres.SqlState}: {postgres.MessageText}"
+                : current.Message.Split('\n', 2)[0].Trim();
+            parts.Add($"{current.GetType().Name}: {message}");
+        }
+        return string.Join(" ---> ", parts);
+    }
 
     public static async Task RunAsync(WorkspaceDbContext db, CancellationToken ct = default)
     {
