@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: MPL-2.0
+"""Supervise a native deploy CLI operation on the simulator runner."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+MARKER = "MUNICODE_DEPLOY_OPERATION "
+TOKEN = re.compile(r"[0-9a-f]{32}\Z")
+REVISION = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})\Z")
+BUSY_STATES = frozenset(("inactive", "failed", "unknown"))
+
+
+def _private(path, payload):
+    temporary = path.with_name(path.name + ".tmp-" + str(os.getpid()))
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write((json.dumps(payload, sort_keys=True) + "\n").encode())
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _read(path):
+    with open(path, "rb") as handle:
+        value = json.loads(handle.read().decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("invalid deploy operation record")
+    return value
+
+
+def _validate(args):
+    if not TOKEN.fullmatch(args.guard_id or ""):
+        raise ValueError("invalid harness operation id")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", args.deploy_id or ""):
+        raise ValueError("invalid deploy operation id")
+    if not REVISION.fullmatch(args.expected_revision or ""):
+        raise ValueError("invalid expected source revision")
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", args.instance or ""):
+        raise ValueError("invalid instance name")
+    if args.mode != "supervise" and not args.argv:
+        raise ValueError("deploy command is missing")
+    if args.mode != "supervise" and args.argv[:2] != ["deploy", args.expected_action]:
+        raise ValueError("deploy command does not match the guarded action")
+    if (args.expected_action, args.expected_phase) not in (("apply", "committed"), ("rollback", "rolled-back")):
+        raise ValueError("deploy action and expected phase do not match")
+
+
+def _status(args, operation=None):
+    command = [args.cli, "deploy", "status"]
+    command += ["--instance", args.instance] if operation is None else [operation]
+    command.append("--json")
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=90, check=False)
+    if result.returncode != 0:
+        return None
+    try:
+        value = json.loads(result.stdout)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _host_operation(status):
+    host = status.get("hostOperation") if isinstance(status, dict) else None
+    return host if isinstance(host, dict) else None
+
+
+def _busy(host):
+    unit = host.get("unit") if isinstance(host, dict) else None
+    state = unit.get("activeState") if isinstance(unit, dict) else None
+    return isinstance(state, str) and state not in BUSY_STATES
+
+
+def _write_log(path, argv, *, timeout):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as output:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                              timeout=timeout, check=False).returncode
+
+
+def _supervise(args, directory):
+    request = _read(directory / "request.json")
+    mode = request["mode"]
+    expected_action = request["expected_action"]
+    expected_phase = request["expected_phase"]
+    command = [args.cli] + request["argv"]
+    if mode == "interrupt":
+        with open(directory / "apply.log", "wb") as output:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                                       stderr=subprocess.STDOUT, close_fds=True)
+        deadline = time.monotonic() + args.wait_timeout
+        active = None
+        while time.monotonic() < deadline:
+            status = _status(args)
+            host = _host_operation(status)
+            if host and host.get("operationId") == args.deploy_id and _busy(host):
+                active = {"operation_id": args.deploy_id, "phase": host.get("phase"),
+                          "active_state": host["unit"]["activeState"]}
+                if process.poll() is None:
+                    os.kill(process.pid, signal.SIGKILL)
+                    process.wait(timeout=30)
+                _private(directory / "active.json", active)
+                break
+            if process.poll() is not None:
+                raise RuntimeError("deploy apply exited before the host unit became active")
+            time.sleep(1)
+        if active is None:
+            if process.poll() is None:
+                os.kill(process.pid, signal.SIGKILL)
+                process.wait(timeout=30)
+            raise RuntimeError("deploy apply did not start a verifiable host unit")
+        release = Path(request["continue_file"])
+        release_deadline = time.monotonic() + args.wait_timeout
+        while not release.exists() and time.monotonic() < release_deadline:
+            time.sleep(0.25)
+        if not release.exists():
+            raise RuntimeError("scenario did not release the interrupted deploy")
+        resume_code = _write_log(directory / "resume.log",
+                                 [args.cli, "deploy", "resume", args.deploy_id, "--json"], timeout=3600)
+        apply_code = None
+        active_seen = active
+    else:
+        apply_code = _write_log(directory / "operation.log", command, timeout=3600)
+        resume_code = None
+        active_seen = None
+
+    status = _status(args, args.deploy_id)
+    host = _host_operation(status)
+    operation = status.get("operation") if isinstance(status, dict) else None
+    unit_active = _busy(host)
+    version = status.get("publicVersion") if isinstance(status, dict) else None
+    exact_revision = isinstance(version, dict) and version.get("sourceRevision") == args.expected_revision
+    complete = (isinstance(host, dict) and host.get("operationId") == args.deploy_id
+                and host.get("phase") == expected_phase and not unit_active and exact_revision)
+    if isinstance(operation, dict):
+        complete = complete and (operation.get("execution") or {}).get("action") == expected_action
+    else:
+        complete = False
+    command_succeeded = resume_code == 0 if mode == "interrupt" else apply_code == 0
+    receipt = {"schema": 1, "operation_id": args.guard_id, "operation": "upgrade", "state": "completed",
+               "outcome": "succeeded" if complete and command_succeeded else "failed",
+               "maintenance": "fenced" if unit_active else "clear"}
+    backup_dir = request.get("backup_dir")
+    backup_verified = False
+    if backup_dir:
+        expected_backup = os.path.join(backup_dir, args.deploy_id, "backup-manifest.json")
+        backup_verified = os.path.isfile(expected_backup) and os.path.getsize(expected_backup) > 0
+    _private(directory / "done.json", {
+        "receipt": receipt, "operation_id": args.deploy_id, "phase": host.get("phase") if host else None,
+        "source_revision": version.get("sourceRevision") if isinstance(version, dict) else None,
+        "unit_active": unit_active, "interrupted_client": mode == "interrupt",
+        "apply_client_exit": apply_code, "resume_exit": resume_code, "active_unit": active_seen,
+        "offhost_backup_verified": backup_verified})
+
+
+def _wait(args):
+    directory = Path(args.state_dir) / args.guard_id
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    os.chmod(directory, 0o700)
+    request = {"argv": args.argv, "mode": args.mode, "expected_action": args.expected_action,
+               "expected_phase": args.expected_phase, "continue_file": args.continue_file,
+               "backup_dir": args.backup_dir}
+    _private(directory / "request.json", request)
+    child = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "supervise",
+                              "--state-dir", args.state_dir, "--guard-id", args.guard_id,
+                              "--deploy-id", args.deploy_id, "--cli", args.cli,
+                              "--instance", args.instance, "--expected-revision", args.expected_revision,
+                              "--expected-action", args.expected_action, "--expected-phase", args.expected_phase,
+                              "--continue-file", args.continue_file,
+                              "--supervise-mode", args.mode,
+                              "--wait-timeout", str(args.wait_timeout)] +
+                             (["--backup-dir", args.backup_dir] if args.backup_dir else []),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             close_fds=True, start_new_session=True)
+    deadline = time.monotonic() + args.wait_timeout + 3700
+    done = directory / "done.json"
+    while not done.exists() and time.monotonic() < deadline:
+        if child.poll() is not None:
+            raise RuntimeError("deploy supervisor stopped without a completion receipt")
+        time.sleep(0.5)
+    if not done.exists():
+        raise RuntimeError("deploy supervisor timed out")
+    report = _read(done)
+    print(MARKER + json.dumps(report, sort_keys=True), flush=True)
+    return 0 if report["receipt"]["outcome"] == "succeeded" else 1
+
+
+def _parse(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("run", "interrupt", "supervise"))
+    parser.add_argument("--supervise-mode", choices=("run", "interrupt"))
+    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--guard-id", required=True)
+    parser.add_argument("--deploy-id", required=True)
+    parser.add_argument("--cli", required=True)
+    parser.add_argument("--instance", required=True)
+    parser.add_argument("--expected-revision", required=True)
+    parser.add_argument("--expected-action", choices=("apply", "rollback"), required=True)
+    parser.add_argument("--expected-phase", choices=("committed", "rolled-back"), required=True)
+    parser.add_argument("--continue-file", required=True)
+    parser.add_argument("--backup-dir")
+    parser.add_argument("--wait-timeout", type=int, default=1800)
+    args, remainder = parser.parse_known_args(argv)
+    args.argv = remainder[1:] if remainder[:1] == ["--"] else remainder
+    _validate(args)
+    if args.mode == "supervise" and args.supervise_mode not in ("run", "interrupt"):
+        raise ValueError("invalid supervisor mode")
+    if args.mode != "supervise" and not args.argv:
+        raise ValueError("deploy command is missing")
+    return args
+
+
+def main(argv=None):
+    os.umask(0o077)
+    args = _parse(list(sys.argv[1:] if argv is None else argv))
+    if args.mode == "supervise":
+        directory = Path(args.state_dir) / args.guard_id
+        _supervise(args, directory)
+        return 0
+    return _wait(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print("deploy operation failed: {}".format(type(error).__name__), file=sys.stderr)
+        sys.exit(1)

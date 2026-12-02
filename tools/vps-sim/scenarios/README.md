@@ -64,6 +64,26 @@ unavailable. The emulator is not restarted over empty state; normal run teardown
 removes the run-owned Lima instances after verifying the emulator process exited.
 This tests local failure handling only, not provider qualification.
 
+## upgrade-rollback (#367)
+
+This scenario requires two clean checkouts: `--previous-source` is seeded, and
+`--source` supplies the candidate bundle. It builds and applies the candidate
+with the native `municode deploy` commands, kills the local apply CLI after the
+host systemd unit is active, then resumes the same operation. It verifies an
+off-host matched backup, creates API-backed organization markers on both sides
+of the upgrade, and rolls back with the exact `openAt` timestamp and database
+restore. The pre-upgrade marker must remain and the post-upgrade marker must be
+gone. Teardown is attempted while the host unit is active and must fail closed
+with exit 4; the harness guard is cleared only by a matching guest receipt.
+
+```sh
+tools/vps-sim/vps-sim --checkout OWNER_CHECKOUT run upgrade-rollback \
+  --previous-source CLEAN_PREVIOUS_CHECKOUT --source CLEAN_CANDIDATE_CHECKOUT
+```
+
+The run owns its Lima resources and local evidence under the selected checkout's
+ignored `.local/artifacts/`.
+
 ## Adding a scenario (#367, #368, #369)
 
 1. Add a module with these members:

@@ -9,8 +9,8 @@ Local end-to-end evidence only, not provider qualification. Steps (requirements 
 3. `build-cli` [source] - Linux ARM64 single-file CLI with `-p:EnableVpsSimulator=true` and the
    bundle's version convention (or a supplied `--runner-cli`), checked to be an aarch64 ELF.
 4. `lima-driver` - the run's Lima driver (creates the run network).
-5. `emulator` [lima-driver] - Hetzner emulator on host loopback, backed by the driver.
-6. `runner` [emulator, build-cli] - runner VM `r` with the CLI uploaded and `--version` checked.
+5. `runner` [lima-driver, build-cli] - runner VM `r` with the CLI uploaded and `--version` checked.
+6. `emulator` [runner, lima-driver] - supervised Hetzner emulator on host loopback, owning the Lima driver.
 7. `dns-acme` [runner] - DNS/Pebble seam on the runner; `r` resolves the test zone through it
    and VMs created later do so through vendor-data.
 8. `test-ca-trust` [dns-acme] - Pebble issuing root in `r`'s system trust and, through
@@ -244,13 +244,15 @@ def step_lima_driver(state: SeedDeployState) -> Dict[str, Any]:
 
 
 def step_emulator(state: SeedDeployState) -> Dict[str, Any]:
-    state.emulator = state.components.start_emulator(state.driver)
+    state.emulator = state.components.start_supervised_emulator(
+        state.context, driver="lima", lima_run=state.driver.run)
     state.closers.add("emulator", state.emulator.close)
+    state.runner.emulator_url = state.emulator.url
     return {"url": state.emulator.url}
 
 
 def step_runner(state: SeedDeployState) -> Dict[str, Any]:
-    state.runner = state.components.start_runner(state.context, state.cli_path, state.emulator.url)
+    state.runner = state.components.start_runner(state.context, state.cli_path, None)
     state.closers.add("runner-forwards", state.runner.close)
     facts = state.runner.facts()
     if facts.get("machine") != "aarch64":
@@ -609,8 +611,8 @@ STEPS = [
     Step("build-bundle", step_build_bundle, ("source",)),
     Step("build-cli", step_build_cli, ("source",)),
     Step("lima-driver", step_lima_driver),
-    Step("emulator", step_emulator, ("lima-driver",)),
-    Step("runner", step_runner, ("emulator", "build-cli")),
+    Step("runner", step_runner, ("lima-driver", "build-cli")),
+    Step("emulator", step_emulator, ("lima-driver", "runner")),
     Step("dns-acme", step_dns_acme, ("runner",)),
     Step("test-ca-trust", step_test_ca_trust, ("dns-acme",)),
     Step("upload", step_upload, ("runner", "build-bundle")),
