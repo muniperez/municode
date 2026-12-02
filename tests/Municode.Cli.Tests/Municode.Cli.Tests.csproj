@@ -17,5 +17,6 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <ProjectReference Include="..\..\src\Municode.Cli\Municode.Cli.csproj" />
+    <Compile Include="..\Municode.Worker.Tests\VpsSimHetznerEmulator.cs" Link="VpsSimHetznerEmulator.cs" />
   </ItemGroup>
 </Project>
