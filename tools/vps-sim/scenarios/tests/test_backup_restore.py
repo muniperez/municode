@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: MPL-2.0
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from scenarios import backup_restore as br, deploy_interrupt, registry, seed_deploy
+from scenarios.guest import deploy_op
+from scenarios.tests.test_scenarios import CommandResult, FakeRunner, make_state
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "harness" / "tests"))
+from support import scratch_dir  # noqa: E402
+
+
+class BackupRestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = scratch_dir()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+        self.state = make_state(self.root, caps=mock.Mock())
+        self.state.runner = FakeRunner()
+        self.state.remote_port = 40123
+        self.state.facts.update(source_revision="a" * 40)
+        self.state.deploy = {}
+        self.state.markers = {}
+
+    def test_scenario_reuses_seed_and_orders_backup_before_restore(self):
+        self.assertIs(registry()["backup-restore"], br)
+        steps = br.build().steps
+        names = [step.name for step in steps]
+        self.assertEqual(names[:len(seed_deploy.STEPS)], [step.name for step in seed_deploy.STEPS])
+        self.assertLess(names.index("owner-bootstrap"), names.index("pre-restore-marker"))
+        self.assertLess(names.index("apply-with-backup"), names.index("verify-offhost-backup"))
+        self.assertLess(names.index("verify-offhost-backup"), names.index("state-change"))
+        self.assertLess(names.index("state-change"), names.index("interrupted-restore"))
+        self.assertLess(names.index("interrupted-restore"), names.index("restore-reconcile"))
+
+    def test_deploy_plan_reuses_the_seeded_local_build(self):
+        response = {
+            "operation": {
+                "plan": {
+                    "operationId": "deploy-123",
+                    "targetRelease": {"sourceRevision": "a" * 40, "trust": "local-build"},
+                },
+                "approvalDigest": "d" * 64,
+            },
+            "blockers": [],
+        }
+        self.state.runner.responses["deploy plan"] = CommandResult(returncode=0, output=json.dumps(response))
+        evidence = br.step_deploy_plan(self.state)
+        self.assertEqual(self.state.deploy, {"operation_id": "deploy-123", "approval": "d" * 64})
+        self.assertTrue(evidence["same_release_redeploy"])
+        command = next(script for script in self.state.runner.scripts if "deploy plan" in script)
+        self.assertIn("--bundle-dir " + seed_deploy.BUNDLE_DIR, command)
+        self.assertIn("--trust local-build", command)
+
+    def test_apply_requests_offhost_backup_and_uses_shared_guard(self):
+        self.state.deploy["operation_id"] = "deploy-123"
+        self.state.deploy["approval"] = "d" * 64
+        report = {"phase": "committed", "source_revision": "a" * 40,
+                  "offhost_backup_verified": True, "receipt": {"outcome": "succeeded"}}
+        with mock.patch.object(deploy_interrupt, "run_guarded", return_value=report) as guarded:
+            evidence = br.step_apply_backup(self.state)
+        args = guarded.call_args.args[1]
+        self.assertIn("--offhost-backup", args)
+        self.assertEqual(args[args.index("--offhost-backup") + 1], br.OFFHOST_BACKUP)
+        self.assertEqual(guarded.call_args.kwargs["expected_action"], "apply")
+        self.assertEqual(guarded.call_args.kwargs.get("mode", "run"), "run")
+        self.assertEqual(evidence["phase"], "committed")
+
+    def test_backup_manifest_and_each_offhost_file_are_verified(self):
+        directory = Path(self.root, "backup", "deploy-123")
+        directory.mkdir(parents=True, mode=0o700)
+        os.chmod(directory, 0o700)
+        hashes = {}
+        for name in br.DEPLOY_BACKUP_FILES:
+            path = directory / name
+            path.write_bytes(("fixture:" + name).encode())
+            os.chmod(path, 0o600)
+            hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (directory / "backup-manifest.json").write_text(json.dumps({
+            "format": 1, "operationId": "deploy-123", "files": hashes,
+        }))
+        script = subprocess.run(
+            [sys.executable, "-B", "-c", br._verify_backup_script(), str(directory.parent), "deploy-123"],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(script.returncode, 0, script.stderr)
+        self.assertEqual(json.loads(script.stdout)["files"], hashes)
+
+        (directory / "municode.dump").write_bytes(b"corrupt")
+        failed = subprocess.run(
+            [sys.executable, "-B", "-c", br._verify_backup_script(), str(directory.parent), "deploy-123"],
+            capture_output=True, text=True, check=False)
+        self.assertNotEqual(failed.returncode, 0)
+
+    def test_rollback_uses_open_at_and_stops_unit_under_the_shared_guard(self):
+        self.state.deploy["operation_id"] = "deploy-123"
+        open_at = "2026-12-01T22:13:10Z"
+        response = {"hostOperation": {"openAt": open_at, "workerResumed": True}}
+        self.state.runner.responses["deploy status"] = CommandResult(returncode=0, output=json.dumps(response))
+        report = {"receipt": {"outcome": "succeeded", "maintenance": "clear"},
+                  "interrupted_client": True, "unit_stopped": True}
+        guarded_evidence = {"down_exit": 4, "deploy": report}
+        with mock.patch.object(deploy_interrupt, "run_guarded", return_value=guarded_evidence) as guarded:
+            evidence = br.step_interrupted_restore(self.state)
+        args = guarded.call_args.args[1]
+        self.assertEqual(args[args.index("--accept-data-loss-since") + 1], open_at)
+        self.assertIn("--accept-provider-reconciliation", args)
+        self.assertEqual(guarded.call_args.kwargs["expected_action"], "rollback")
+        self.assertEqual(guarded.call_args.kwargs["mode"], "interrupt")
+        self.assertTrue(guarded.call_args.kwargs["stop_unit"])
+        self.assertTrue(evidence["unit_stopped"])
+        self.assertEqual(evidence["teardown_exit"], 4)
+
+    def test_pinned_stop_unit_uses_instance_identity_and_host_key(self):
+        config = Path(self.root, "config")
+        instance = config / "instances" / "cloud.vps-sim.example.com"
+        instance.mkdir(parents=True)
+        identity = instance / "id_ed25519"
+        identity.write_text("synthetic private key")
+        known_hosts = instance / "known_hosts"
+        known_hosts.write_text("municode-instance ssh-ed25519 synthetic-pin\n")
+        (instance / "instance.json").write_text(json.dumps({
+            "ssh": {"destination": "root@192.168.5.10", "identityFile": str(identity)},
+        }))
+        args = SimpleNamespace(instance="cloud.vps-sim.example.com", deploy_id="deploy-123")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), \
+                mock.patch.object(deploy_op.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            deploy_op._stop_unit(args)
+        command = run.call_args.args[0]
+        self.assertIn("StrictHostKeyChecking=yes", command)
+        self.assertIn("HostKeyAlias=municode-instance", command)
+        self.assertIn("UserKnownHostsFile=" + str(known_hosts), command)
+        self.assertEqual(command[-3:], ["systemctl", "stop", "municode-deploy-deploy-123.service"])
+
+    def test_guest_interrupt_kills_rollback_client_stops_unit_then_resumes(self):
+        state_dir = Path(self.root, "deploy-operations")
+        operation_dir = state_dir / ("a" * 32)
+        operation_dir.mkdir(parents=True)
+        cli_path = Path(self.root, "fake-municode")
+        cli_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "a=sys.argv[1:]\n"
+            "if a[:2] == ['deploy', 'rollback']:\n"
+            "    time.sleep(20)\n"
+            "elif a[:3] == ['deploy', 'status', '--instance']:\n"
+            "    print(json.dumps({'hostOperation': {'operationId': 'deploy-123', 'phase': 'rollback', "
+            "'unit': {'activeState': 'active'}}}))\n"
+            "elif a[:2] == ['deploy', 'status']:\n"
+            "    print(json.dumps({'operation': {'execution': {'action': 'rollback'}}, "
+            "'hostOperation': {'operationId': 'deploy-123', 'phase': 'rolled-back', "
+            "'unit': {'activeState': 'inactive'}}, "
+            "'publicVersion': {'sourceRevision': '" + "a" * 40 + "'}}))\n"
+            "sys.exit(0)\n")
+        cli_path.chmod(0o700)
+        continue_file = operation_dir / "continue"
+        continue_file.touch()
+        deploy_op._private(operation_dir / "request.json", {
+            "mode": "interrupt", "expected_action": "rollback", "expected_phase": "rolled-back",
+            "argv": ["deploy", "rollback", "deploy-123"],
+            "continue_file": str(continue_file), "backup_dir": None, "stop_unit": True})
+        args = SimpleNamespace(mode="supervise", supervise_mode="interrupt", state_dir=str(state_dir),
+                               guard_id="a" * 32, deploy_id="deploy-123", cli=str(cli_path),
+                               instance="cloud.vps-sim.example.com", expected_revision="a" * 40,
+                               expected_action="rollback", expected_phase="rolled-back", wait_timeout=5,
+                               stop_unit=True)
+        with mock.patch.object(deploy_op, "_stop_unit") as stop_unit:
+            deploy_op._supervise(args, operation_dir)
+        report = json.loads((operation_dir / "done.json").read_text())
+        stop_unit.assert_called_once_with(args)
+        self.assertEqual(report["receipt"]["outcome"], "succeeded")
+        self.assertTrue(report["interrupted_client"])
+        self.assertTrue(report["unit_stopped"])
+        self.assertTrue(report["active_unit"]["unit_stopped"])
+        self.assertEqual(report["resume_exit"], 0)
+        self.assertFalse(report["unit_active"])
+
+
+if __name__ == "__main__":
+    unittest.main()

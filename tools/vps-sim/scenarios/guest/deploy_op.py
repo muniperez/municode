@@ -2,6 +2,7 @@
 """Supervise a native deploy CLI operation on the simulator runner."""
 
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -83,11 +84,61 @@ def _busy(host):
     return isinstance(state, str) and state not in BUSY_STATES
 
 
+def _stopped(host):
+    unit = host.get("unit") if isinstance(host, dict) else None
+    state = unit.get("activeState") if isinstance(unit, dict) else None
+    return isinstance(state, str) and state in BUSY_STATES
+
+
 def _write_log(path, argv, *, timeout):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as output:
         return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                               timeout=timeout, check=False).returncode
+
+
+def _stop_unit(args):
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    if not config_home or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", args.instance or ""):
+        raise RuntimeError("cannot identify the pinned instance connection")
+    instance_dir = Path(config_home) / "instances" / args.instance
+    entry = _read(instance_dir / "instance.json")
+    ssh = entry.get("ssh")
+    if not isinstance(ssh, dict):
+        raise RuntimeError("instance has no pinned SSH connection")
+    destination = ssh.get("destination")
+    identity = ssh.get("identityFile")
+    if not isinstance(destination, str) or not destination.startswith("root@"):
+        raise RuntimeError("instance is not registered for root SSH")
+    try:
+        address = ipaddress.IPv4Address(destination.removeprefix("root@"))
+    except ipaddress.AddressValueError:
+        raise RuntimeError("instance has an invalid SSH address")
+    if not isinstance(identity, str) or not os.path.isabs(identity) or not os.path.isfile(identity):
+        raise RuntimeError("instance has no usable SSH identity")
+    known_hosts = instance_dir / "known_hosts"
+    if not known_hosts.is_file():
+        raise RuntimeError("instance has no pinned SSH host key")
+    unit = "municode-deploy-{}.service".format(args.deploy_id)
+    if not re.fullmatch(r"municode-deploy-[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.service", unit):
+        raise RuntimeError("invalid deploy unit name")
+    command = [
+        "ssh", "-F", "none", "-T",
+        "-o", "StdinNull=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+        "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=municode-instance",
+        "-o", "UserKnownHostsFile=" + str(known_hosts), "-o", "GlobalKnownHostsFile=none",
+        "-o", "KnownHostsCommand=none", "-o", "VerifyHostKeyDNS=no", "-o", "CheckHostIP=no",
+        "-o", "HashKnownHosts=no", "-o", "UpdateHostKeys=no", "-o", "ControlPath=none",
+        "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes",
+        "-o", "GSSAPIDelegateCredentials=no", "-o", "ForkAfterAuthentication=no",
+        "-o", "Tunnel=no", "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none",
+        "-o", "SessionType=default", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+        "-i", identity, "root@" + str(address), "systemctl", "stop", unit,
+    ]
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=180, check=False)
+    if result.returncode != 0:
+        raise RuntimeError("could not stop the pinned deploy unit")
 
 
 def _supervise(args, directory):
@@ -111,16 +162,30 @@ def _supervise(args, directory):
                 if process.poll() is None:
                     os.kill(process.pid, signal.SIGKILL)
                     process.wait(timeout=30)
-                _private(directory / "active.json", active)
                 break
             if process.poll() is not None:
-                raise RuntimeError("deploy apply exited before the host unit became active")
+                raise RuntimeError("deploy command exited before the host unit became active")
             time.sleep(1)
         if active is None:
             if process.poll() is None:
                 os.kill(process.pid, signal.SIGKILL)
                 process.wait(timeout=30)
-            raise RuntimeError("deploy apply did not start a verifiable host unit")
+            raise RuntimeError("deploy command did not start a verifiable host unit")
+        unit_stopped = False
+        if request.get("stop_unit"):
+            _stop_unit(args)
+            stop_deadline = time.monotonic() + args.wait_timeout
+            while time.monotonic() < stop_deadline:
+                status = _status(args, args.deploy_id)
+                host = _host_operation(status)
+                if host and host.get("operationId") == args.deploy_id and _stopped(host):
+                    unit_stopped = True
+                    active["unit_stopped"] = True
+                    break
+                time.sleep(1)
+            if not unit_stopped:
+                raise RuntimeError("deploy unit did not stop after the interruption")
+        _private(directory / "active.json", active)
         release = Path(request["continue_file"])
         release_deadline = time.monotonic() + args.wait_timeout
         while not release.exists() and time.monotonic() < release_deadline:
@@ -135,6 +200,7 @@ def _supervise(args, directory):
         apply_code = _write_log(directory / "operation.log", command, timeout=3600)
         resume_code = None
         active_seen = None
+        unit_stopped = False
 
     status = _status(args, args.deploy_id)
     host = _host_operation(status)
@@ -161,6 +227,7 @@ def _supervise(args, directory):
         "receipt": receipt, "operation_id": args.deploy_id, "phase": host.get("phase") if host else None,
         "source_revision": version.get("sourceRevision") if isinstance(version, dict) else None,
         "unit_active": unit_active, "interrupted_client": mode == "interrupt",
+        "unit_stopped": unit_stopped,
         "apply_client_exit": apply_code, "resume_exit": resume_code, "active_unit": active_seen,
         "offhost_backup_verified": backup_verified})
 
@@ -171,7 +238,7 @@ def _wait(args):
     os.chmod(directory, 0o700)
     request = {"argv": args.argv, "mode": args.mode, "expected_action": args.expected_action,
                "expected_phase": args.expected_phase, "continue_file": args.continue_file,
-               "backup_dir": args.backup_dir}
+               "backup_dir": args.backup_dir, "stop_unit": getattr(args, "stop_unit", False)}
     _private(directory / "request.json", request)
     child = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "supervise",
                               "--state-dir", args.state_dir, "--guard-id", args.guard_id,
@@ -181,7 +248,8 @@ def _wait(args):
                               "--continue-file", args.continue_file,
                               "--supervise-mode", args.mode,
                               "--wait-timeout", str(args.wait_timeout)] +
-                             (["--backup-dir", args.backup_dir] if args.backup_dir else []),
+                              (["--backup-dir", args.backup_dir] if args.backup_dir else []) +
+                              (["--stop-unit"] if getattr(args, "stop_unit", False) else []),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              close_fds=True, start_new_session=True)
     deadline = time.monotonic() + args.wait_timeout + 3700
@@ -211,12 +279,18 @@ def _parse(argv):
     parser.add_argument("--expected-phase", choices=("committed", "rolled-back"), required=True)
     parser.add_argument("--continue-file", required=True)
     parser.add_argument("--backup-dir")
+    parser.add_argument("--stop-unit", action="store_true")
     parser.add_argument("--wait-timeout", type=int, default=1800)
     args, remainder = parser.parse_known_args(argv)
     args.argv = remainder[1:] if remainder[:1] == ["--"] else remainder
     _validate(args)
     if args.mode == "supervise" and args.supervise_mode not in ("run", "interrupt"):
         raise ValueError("invalid supervisor mode")
+    if args.stop_unit and not (args.mode == "interrupt"
+                               or args.mode == "supervise" and args.supervise_mode == "interrupt"):
+        raise ValueError("--stop-unit is only valid for an interrupted deploy")
+    if args.stop_unit and args.expected_action != "rollback":
+        raise ValueError("--stop-unit is only valid for an interrupted rollback")
     if args.mode != "supervise" and not args.argv:
         raise ValueError("deploy command is missing")
     return args
