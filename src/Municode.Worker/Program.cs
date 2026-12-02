@@ -28,9 +28,7 @@ services.PostConfigure<DevelopmentWorkspaceOptions>(WorkspaceRecipe.Apply);
 services.Configure<DevelopmentWorkspaceManagementOptions>(configuration.GetSection(DevelopmentWorkspaceManagementOptions.SectionName));
 services.Configure<DevelopmentWorkspaceGatewayOptions>(configuration.GetSection(DevelopmentWorkspaceGatewayOptions.SectionName));
 services.Configure<WorkspaceSshOptions>(configuration.GetSection(WorkspaceSshOptions.SectionName));
-services.Configure<HetznerOptions>(configuration.GetSection("Providers:Hetzner"));
-services.Configure<DigitalOceanOptions>(configuration.GetSection("Providers:DigitalOcean"));
-services.Configure<VultrOptions>(configuration.GetSection("Providers:Vultr"));
+services.AddProviderEndpointOptions(configuration);
 services.AddHttpClient(ProviderAccountClientFactory.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(30))
     .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
