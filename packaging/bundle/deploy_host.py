@@ -33,8 +33,10 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from install_host import (assignments, atomic_write, deploy_lock, directory, freeze_release,
-                          present, regular, remove_release_stage, render, write_json)
+from install_host import (SIMULATOR_CA, SIMULATOR_OPTIONS, SIMULATOR_RECORD, assignments, atomic_write,
+                          deploy_lock, directory, freeze_release, present, regular, release_simulator,
+                          remove_release_stage, render, render_simulator, simulator_settings, state_simulator,
+                          write_json)
 from verify_bundle import digest, main as verify_bundle
 
 
@@ -366,7 +368,8 @@ def extract(archive, stage, local):
                 root = parts[0]
             relative = "/".join(parts[1:])
             require(parts[0] == root and relative not in names and len(names) < 100_000
-                    and (relative or member.isdir()) and relative not in {".env", STAGED_IDENTITY},
+                    and (relative or member.isdir())
+                    and relative not in {".env", STAGED_IDENTITY, SIMULATOR_RECORD, SIMULATOR_CA},
                     "Bundle contains a duplicate, reserved or unexpected archive path.")
             names.add(relative)
             path = stage / relative
@@ -447,15 +450,37 @@ def prime_images(run, release, manifest):
         run("pull pinned image", "docker", "image", "pull", ref, timeout=1800)
 
 
-def stage(host, op, archive, sha, trust, verified_tag, run):
+def simulator_carry_forward(host, current, trust, simulator):
+    """Return the installation's simulator settings to render into the next release, or None."""
+    record = state_simulator(host.state / SIMULATOR_RECORD)
+    require(release_simulator(current) == record,
+            "The active release's simulator overlay does not match the host simulator record.")
+    require(simulator is None or trust == "local-build",
+            "Simulator settings require local-build trust; signed deploys refuse them.")
+    require(record is None or trust == "local-build",
+            "This is a simulator installation; a signed (github-sigstore) release cannot be deployed to it.")
+    require(simulator is None or simulator[0] == record,
+            "Simulator settings carry forward from the installation; deploy cannot introduce or change them.")
+    if record is None:
+        return None
+    return record, (current / SIMULATOR_CA).read_bytes() if "testAcmeDirectory" in record else None
+
+
+def stage(host, op, archive, sha, trust, verified_tag, run, simulator=None):
     host.operation(op)
     require(re.fullmatch(SHA256, sha), "Invalid bundle SHA-256.")
     require(bool(verified_tag) == (trust == "github-sigstore"),
             "Signed bundles require the externally verified release tag.")
-    active, *_ = active_installation(host, run)
+    require(simulator is None or trust == "local-build",
+            "Simulator settings require local-build trust; signed deploys refuse them.")
+    active, current, *_ = active_installation(host, run)
+    carried = simulator_carry_forward(host, current, trust, simulator)
+    record = carried[0] if carried else None
     work = host.operation(op)
     staging = host.releases / f".staging-{op}"
     request = {"bundleSha256": sha, "trust": trust, "verifiedTag": verified_tag}
+    if simulator:
+        request["simulator"] = simulator[0]
     previous = read_state(host, op)
     require(previous is None or (previous.get("request") == request
                                  and previous.get("phase") in ("staging", "staged")),
@@ -468,6 +493,8 @@ def stage(host, op, archive, sha, trust, verified_tag, run):
         recorded = active if target["releaseId"] == active["releaseId"] else object_file(release / STAGED_IDENTITY)
         require(all(recorded[key] == target[key] for key in IDENTITY),
                 "Staged release no longer matches this operation.")
+        require(release_simulator(release) == record,
+                "Staged release simulator overlay does not match the host simulator record.")
         return {"targetRelease": target, "deployProtocol": PROTOCOL}
     write_state(host, op, {"phase": "staging", "request": request})
     remove_release_stage(staging)
@@ -504,8 +531,12 @@ def stage(host, op, archive, sha, trust, verified_tag, run):
                             object_file(destination / STAGED_IDENTITY))
                 require(all(recorded[key] == value for key, value in target.items()),
                         "Release ID already exists with a different bundle identity.")
+                require(release_simulator(destination) == record,
+                        "Existing release simulator overlay does not match the host simulator record.")
             prime_images(run, staging, manifest)
             if not present(destination):
+                if carried:
+                    render_simulator(staging, carried)
                 write_json(staging / STAGED_IDENTITY, target)
                 freeze_release(staging)
                 staging.rename(destination)
@@ -646,6 +677,15 @@ def preflight(host, plan, run, prepared=None):
         blockers.append("Missing required operator environment keys.")
     if diff["unknownOperatorKeys"]:
         blockers.append("Unknown or non-operator keys in operator.env.")
+    simulator = state_simulator(host.state / SIMULATOR_RECORD)
+    staged = read_state(host, op) or {}
+    if target["trust"] != "local-build" and (simulator is not None or "simulator" in staged.get("request", {})):
+        blockers.append("Simulator settings and installations accept only local-build releases; "
+                        "signed (github-sigstore) deploy refused.")
+        return result
+    if release_simulator(current) != simulator or release_simulator(release) != simulator:
+        blockers.append("Active or target release simulator overlay does not match the host simulator record.")
+        return result
     health = {}
     for service in sorted(SERVICES):
         state = containers.get(service, {}).get("State", {})
@@ -728,7 +768,10 @@ def preflight(host, plan, run, prepared=None):
             blockers.append(str(error))
     require(config_hashes == host_config_hashes(host),
             "Host configuration changed during preflight; retry the plan.")
-    effective = hashlib.sha256(canonical(config_hashes | {"compose": config})).hexdigest()
+    effective_inputs = config_hashes | {"compose": config}
+    if simulator is not None:
+        effective_inputs["simulator"] = simulator
+    effective = hashlib.sha256(canonical(effective_inputs)).hexdigest()
     result["effectiveConfigHash"] = effective
     result["digestInputs"] = {
         **{key: plan[key] for key in ("instanceName", "installationId", "hostFingerprint")},
@@ -1172,6 +1215,15 @@ def activate(journal, record):
     def write_active():
         durable_json(active, record)
 
+    def write_simulator():
+        # The activated release carries the settings; rollback restores the previous release's record.
+        value = release_simulator(target)
+        if value is None:
+            simulator.unlink(missing_ok=True)
+            sync_path(simulator.parent)
+        else:
+            durable_write(simulator, (json.dumps(value, indent=2) + "\n").encode())
+
     def flip_current():
         link = current.parent / f".current-{journal.op}-{phase}"
         if present(link):
@@ -1182,6 +1234,9 @@ def activate(journal, record):
         sync_path(current.parent)
 
     phase = journal.state["phase"]
+    simulator = host.state / SIMULATOR_RECORD
+    if present(simulator) or present(target / SIMULATOR_RECORD):
+        journal.effect(phase, phase + "-simulator-record", write_simulator)
     journal.effect(phase, phase + "-active-release", write_active)
     journal.effect(phase, phase + "-current-link", flip_current)
 
@@ -1419,6 +1474,9 @@ def main(argv=None, run=None):
     staging.add_argument("--bundle-sha256", required=True)
     staging.add_argument("--trust", choices=("github-sigstore", "local-build"), required=True)
     staging.add_argument("--verified-release-tag")
+    for option in SIMULATOR_OPTIONS:
+        staging.add_argument("--" + option.replace("_", "-"),
+                             help="Local VPS simulator only; must match the installation's settings")
     inspection = commands.add_parser("preflight")
     inspection.add_argument("--plan", type=Path, required=True)
     apply = commands.add_parser("run")
@@ -1454,8 +1512,11 @@ def main(argv=None, run=None):
                 require(streamed.endswith(b"\n") and len(streamed) <= 1024, "Invalid streamed OpenBao unseal key.")
             with deploy_lock(host.state / "deploy.lock"):
                 if args.command == "stage":
+                    require(args.trust == "local-build" or all(
+                        getattr(args, option) is None for option in SIMULATOR_OPTIONS),
+                            "Simulator settings require local-build trust; signed deploys refuse them.")
                     result = stage(host, args.operation, args.bundle, args.bundle_sha256,
-                                   args.trust, args.verified_release_tag, run)
+                                   args.trust, args.verified_release_tag, run, simulator_settings(args))
                 elif args.command == "preflight":
                     result = preflight(host, object_file(args.plan), run)
                 else:

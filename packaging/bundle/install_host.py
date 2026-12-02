@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -14,15 +15,30 @@ import re
 import secrets
 import shlex
 import shutil
+import ssl
+import stat
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 from verify_bundle import main as verify_bundle
 
 
 SOURCE = Path(__file__).resolve().parent
 HOSTNAME = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
+# Simulator-only settings (docs/specs/local-vps-simulator.md); never present on a signed installation.
+SIMULATOR_RECORD = "simulator.json"
+SIMULATOR_CA = "simulator-acme-ca.pem"
+SIMULATOR_KEYS = {"testHetznerApi", "testAcmeDirectory", "testAcmeCaSha256"}
+SIMULATOR_OPTIONS = ("test_acme_directory", "test_acme_directory_ca", "test_acme_directory_ca_sha256",
+                     "test_hetzner_api")
+TEST_HETZNER_API = re.compile(r"http://(?P<host>[0-9.]{7,15}):(?P<port>[1-9][0-9]{0,4})/v1/")
+TEST_HETZNER_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+TEST_ACME_DIRECTORY = re.compile(r"https://[A-Za-z0-9.-]+(?::[1-9][0-9]{0,4})?(?:/[A-Za-z0-9._~%-]+)+/?")
+CADDY_GLOBAL = "{\n"
+CADDY_MOUNT = "      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n"
+SHARED_ENVIRONMENT = "x-shared-environment: &shared-environment\n"
 
 
 def present(path):
@@ -109,6 +125,166 @@ def seed_settings(args):
         "API_URL": "https://" + api,
         "MUNICODE_GATEWAY_DOMAIN": gateway,
     }
+
+
+def test_hetzner_api(value):
+    match = TEST_HETZNER_API.fullmatch(value) if isinstance(value, str) else None
+    try:
+        address = ipaddress.IPv4Address(match["host"]) if match else None
+    except ValueError:
+        address = None
+    if (address is None or str(address) != match["host"] or int(match["port"]) > 65535
+            or not any(address in network for network in TEST_HETZNER_NETWORKS)):
+        raise ValueError("--test-hetzner-api must be http://RFC1918-IPV4:PORT/v1/ with canonical octets.")
+    return value
+
+
+def test_acme_directory(value):
+    message = "--test-acme-directory must be an absolute https:// URL without userinfo, query or fragment."
+    if not isinstance(value, str) or not TEST_ACME_DIRECTORY.fullmatch(value):
+        raise ValueError(message)
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError as error:
+        raise ValueError(message) from error
+    labels = (parts.hostname or "").split(".")
+    if (port is not None and port > 65535) or not all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in labels):
+        raise ValueError(message)
+    return value
+
+
+def pem_ca_certificate(data):
+    message = "The test ACME directory CA must be exactly one PEM CA certificate."
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        context.load_verify_locations(cadata=data.decode("ascii"))
+    except (ssl.SSLError, UnicodeDecodeError, ValueError) as error:
+        raise ValueError(message) from error
+    if (data.count(b"-----BEGIN ") != 1 or data.count(b"-----BEGIN CERTIFICATE-----") != 1
+            or len(context.get_ca_certs()) != 1):
+        raise ValueError(message)
+
+
+def test_acme_ca(path, expected):
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("--test-acme-directory-ca-sha256 must be 64 lowercase hexadecimal characters.")
+    if not path.is_absolute():
+        raise ValueError("--test-acme-directory-ca must be an absolute path.")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise ValueError("--test-acme-directory-ca must be a readable regular file, not a symlink.") from error
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                or not 0 < info.st_size <= 64 * 1024):
+            raise ValueError("--test-acme-directory-ca must be a regular, non-group/world-writable file "
+                             "of at most 64 KiB.")
+        data = stream.read(64 * 1024 + 1)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("The test ACME directory CA differs from --test-acme-directory-ca-sha256.")
+    pem_ca_certificate(data)
+    return data
+
+
+def simulator_settings(args):
+    """Validate the simulator-only options; None keeps the public Hetzner API and Caddy's default issuers."""
+    values = [getattr(args, name, None) for name in SIMULATOR_OPTIONS]
+    if all(value is None for value in values):
+        return None
+    directory_url, ca_path, ca_sha256, hetzner = values
+    acme = (directory_url, ca_path, ca_sha256)
+    if any(value is None for value in acme) and any(value is not None for value in acme):
+        raise ValueError("Supply --test-acme-directory, --test-acme-directory-ca and "
+                         "--test-acme-directory-ca-sha256 together.")
+    record, ca = {}, None
+    if hetzner is not None:
+        record["testHetznerApi"] = test_hetzner_api(hetzner)
+    if directory_url is not None:
+        record["testAcmeDirectory"] = test_acme_directory(directory_url)
+        ca = test_acme_ca(Path(ca_path), ca_sha256)
+        record["testAcmeCaSha256"] = ca_sha256
+    return record, ca
+
+
+def simulator_record(value):
+    if (not isinstance(value, dict) or not value or value.keys() - SIMULATOR_KEYS
+            or ("testAcmeDirectory" in value) != ("testAcmeCaSha256" in value)):
+        raise ValueError("Invalid simulator settings record.")
+    if "testHetznerApi" in value:
+        test_hetzner_api(value["testHetznerApi"])
+    if "testAcmeDirectory" in value:
+        test_acme_directory(value["testAcmeDirectory"])
+        if not isinstance(value["testAcmeCaSha256"], str) or not re.fullmatch(r"[0-9a-f]{64}",
+                                                                             value["testAcmeCaSha256"]):
+            raise ValueError("Invalid simulator settings record.")
+    return value
+
+
+def simulator_overlay(record):
+    """Exact lines added to the release's Caddyfile global block and compose.yml."""
+    caddy = mount = environment = ""
+    if "testAcmeDirectory" in record:
+        caddy = f"\tacme_ca {record['testAcmeDirectory']}\n\tacme_ca_root /etc/caddy/{SIMULATOR_CA}\n"
+        mount = f"      - ./{SIMULATOR_CA}:/etc/caddy/{SIMULATOR_CA}:ro\n"
+    if "testHetznerApi" in record:
+        environment = (f"  Providers__Hetzner__BaseUrl: {record['testHetznerApi']}\n"
+                       "  Providers__Hetzner__SimulatorOnly: \"true\"\n")
+    return caddy, mount, environment
+
+
+def render_simulator(release, settings):
+    """Render the settings into a writable, unfrozen release copy and keep the record with it."""
+    record, ca = settings
+    caddyfile, compose = release / "Caddyfile", release / "compose.yml"
+    caddy, services = caddyfile.read_text(), compose.read_text()
+    if (not caddy.startswith(CADDY_GLOBAL) or "acme_ca" in caddy or services.count(CADDY_MOUNT) != 1
+            or services.count(SHARED_ENVIRONMENT) != 1 or "Providers__" in services
+            or any(present(release / name) for name in (SIMULATOR_RECORD, SIMULATOR_CA))):
+        raise ValueError("Packaged Caddy or Compose configuration changed; review the simulator overlay.")
+    caddy_lines, mount, environment = simulator_overlay(record)
+    caddy = CADDY_GLOBAL + caddy_lines + caddy[len(CADDY_GLOBAL):]
+    services = services.replace(CADDY_MOUNT, CADDY_MOUNT + mount).replace(
+        SHARED_ENVIRONMENT, SHARED_ENVIRONMENT + environment)
+    if "testAcmeDirectory" in record:
+        atomic_write(release / SIMULATOR_CA, ca, 0o644)
+    for path, content in ((caddyfile, caddy), (compose, services)):
+        atomic_write(path, content.encode(), stat.S_IMODE(path.stat().st_mode))
+    atomic_write(release / SIMULATOR_RECORD, (json.dumps(record, indent=2) + "\n").encode(), 0o644)
+
+
+def release_simulator(release):
+    """Return a release's simulator record after checking its rendered overlay, or None for a normal release."""
+    path, ca = release / SIMULATOR_RECORD, release / SIMULATOR_CA
+    caddy, services = (release / "Caddyfile").read_text(), (release / "compose.yml").read_text()
+    if not present(path):
+        if present(ca) or "acme_ca" in caddy or "Providers__" in services:
+            raise ValueError(f"Release has a simulator overlay without its record: {release}")
+        return None
+    if not regular(path):
+        raise ValueError(f"Invalid simulator record in {release}")
+    record = simulator_record(json.loads(path.read_text()))
+    caddy_lines, mount, environment = simulator_overlay(record)
+    acme = "testAcmeDirectory" in record
+    if ((acme and (not regular(ca) or hashlib.sha256(ca.read_bytes()).hexdigest() != record["testAcmeCaSha256"]))
+            or (not acme and present(ca))
+            or not caddy.startswith(CADDY_GLOBAL + caddy_lines) or caddy.count("acme_ca") != (2 if acme else 0)
+            or (mount and services.count(mount) != 1) or services.count(SIMULATOR_CA) != (2 if acme else 0)
+            or (environment and services.count(environment) != 1)
+            or services.count("Providers__") != (2 if environment else 0)):
+        raise ValueError(f"Release simulator overlay does not match its record: {release}")
+    return record
+
+
+def state_simulator(path):
+    """Read the host's root-owned simulator record; None when the installation is not a simulator."""
+    if not present(path):
+        return None
+    if not regular(path):
+        raise ValueError(f"Simulator record must be a regular file: {path}")
+    return simulator_record(json.loads(path.read_text()))
 
 
 def configure_operator(path, defaults, required):
@@ -239,7 +415,7 @@ def validate_secrets(root):
             raise ValueError(f"Missing or incomplete installation secret: {path}")
 
 
-def install(args, identity, manifest, required):
+def install(args, identity, manifest, required, simulator=None):
     root = args.host_root
     base = root / "opt/municode"
     releases = base / "releases"
@@ -254,6 +430,8 @@ def install(args, identity, manifest, required):
     state = root / "var/lib/municode"
     active = state / "active-release.json"
     journal = state / "install-pending.json"
+    simulator_path = state / SIMULATOR_RECORD
+    simulator_value = simulator[0] if simulator else None
     wrapper = root / "usr/local/sbin/municode-compose"
     expected_link = Path("releases") / release.name
     template = assignments(SOURCE / ".env.example")
@@ -288,6 +466,10 @@ def install(args, identity, manifest, required):
                 if any(configured.get(k) != v or snapshot.get(k) != v for k, v in required.items()):
                     raise ValueError("Active operator environment does not match the seed configuration.")
             verify_bundle(release)
+            if (state_simulator(simulator_path) != simulator_value
+                    or release_simulator(release) != simulator_value):
+                raise ValueError("Active simulator settings differ from the requested settings; "
+                                 "install.sh cannot change them.")
             validate_secrets(secret_dir)
             if regular(journal):
                 journal.unlink()
@@ -296,6 +478,8 @@ def install(args, identity, manifest, required):
         for path in (state / "deploys", state / "backups"):
             directory(path, 0o700)
         installation = {"identity": identity, "seed": required}
+        if simulator_value:
+            installation["simulator"] = simulator_value
         if present(journal):
             if not regular(journal):
                 raise ValueError("Invalid pending installation record.")
@@ -304,7 +488,7 @@ def install(args, identity, manifest, required):
             if phase not in ("staging", "promotion") or pending != installation | {"phase": phase}:
                 raise ValueError("Pending installation belongs to a different release or seed configuration.")
         else:
-            if any(map(present, (current, wrapper, release, secret_dir, stage, secret_stage))):
+            if any(map(present, (current, wrapper, release, secret_dir, stage, secret_stage, simulator_path))):
                 raise ValueError("Unowned installation paths exist; refusing to adopt or delete them.")
             phase = "staging"
             write_json(journal, installation | {"phase": phase})
@@ -337,6 +521,8 @@ def install(args, identity, manifest, required):
                 raise ValueError("Release contract does not match the installer-owned keys.")
             values = release_values | installer_values | operator_values
             stage.chmod(0o700)
+            if simulator:
+                render_simulator(stage, simulator)
             atomic_write(stage / ".env", render({key: values[key] for key in template}), 0o400)
             freeze_release(stage)
             write_json(journal, installation | {"phase": "promotion"})
@@ -354,6 +540,8 @@ def install(args, identity, manifest, required):
                 promotions.append((staged, final))
         for staged, final in promotions:
             staged.rename(final)
+        if release_simulator(release) != simulator_value:
+            raise ValueError("Pending installation's simulator overlay differs from the requested settings.")
         if present(wrapper):
             if not regular(wrapper) or wrapper.read_bytes() != wrapper_content:
                 raise ValueError(f"Unexpected Compose wrapper: {wrapper}")
@@ -364,6 +552,10 @@ def install(args, identity, manifest, required):
                 raise ValueError(f"Unexpected active release link: {current}")
         else:
             current.symlink_to(expected_link)
+        if simulator_value:
+            write_json(simulator_path, simulator_value)
+        elif present(simulator_path):
+            raise ValueError(f"Unexpected simulator record: {simulator_path}")
         activated = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
         write_json(active, identity | {"activatedAt": activated, "previous": None})
         journal.unlink()
@@ -384,13 +576,27 @@ def main():
                         help="Seed's default Ubuntu workspace image, profile and pricing for a newly created bundled policy")
     for option in ("installation-id", "dashboard-hostname", "api-hostname", "gateway-domain"):
         parser.add_argument("--" + option, help=argparse.SUPPRESS)
+    simulator_help = "Local VPS simulator only; refused unless --local-build"
+    parser.add_argument("--test-acme-directory", metavar="URL", help=f"{simulator_help}: Caddy ACME directory")
+    parser.add_argument("--test-acme-directory-ca", metavar="PATH",
+                        help=f"{simulator_help}: the ACME directory's PEM CA certificate")
+    parser.add_argument("--test-acme-directory-ca-sha256", metavar="HEX",
+                        help=f"{simulator_help}: SHA-256 of --test-acme-directory-ca")
+    parser.add_argument("--test-hetzner-api", metavar="URL",
+                        help=f"{simulator_help}: http://RFC1918-IPV4:PORT/v1/ Hetzner emulator")
     args = parser.parse_args()
+    if (any(getattr(args, name) is not None for name in SIMULATOR_OPTIONS)
+            and (not args.local_build or args.verified_release_tag is not None)):
+        parser.error("Simulator settings require --local-build trust; signed installations refuse them.")
     if not args.host_root.is_absolute() or any(c in str(args.host_root) for c in "\r\n#$"):
         parser.error("--host-root must be an absolute Compose-safe path.")
     args.host_root = args.host_root.resolve()
     if not re.fullmatch(r"[0-9a-f]{64}", args.bundle_sha256):
         parser.error("--bundle-sha256 must be 64 lowercase hexadecimal characters.")
     verify_bundle()
+    if any(present(SOURCE / name) for name in (SIMULATOR_RECORD, SIMULATOR_CA)):
+        raise ValueError("The bundle must not contain simulator overlay files.")
+    simulator = simulator_settings(args)
     manifest = json.loads((SOURCE / "release-manifest.json").read_text())
     revision = manifest["sourceRevision"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -409,7 +615,7 @@ def main():
         "bundleSha256": args.bundle_sha256,
         "trust": "github-sigstore" if signed else "local-build",
     }
-    release = install(args, identity, manifest, seed_settings(args))
+    release = install(args, identity, manifest, seed_settings(args), simulator)
     print(f"Installed release at {release}.")
 
 

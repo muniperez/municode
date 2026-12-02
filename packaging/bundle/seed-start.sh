@@ -8,6 +8,8 @@ usage() {
     echo "  --dashboard-hostname HOST --api-hostname HOST --gateway-domain DOMAIN" >&2
     echo "  --bundle-sha256 SHA --setup-token-output PATH [--host-root PATH] [--policy-file PATH]" >&2
     echo "  [--management-address CIDR] [--workspace-defaults PATH] [--trust github-sigstore|local-build]" >&2
+    echo "  [--test-hetzner-api URL] [--test-acme-directory URL --test-acme-directory-ca PATH" >&2
+    echo "   --test-acme-directory-ca-sha256 HEX]  (local VPS simulator only; requires --trust local-build)" >&2
     exit 2
 }
 
@@ -24,6 +26,10 @@ management_address=
 workspace_defaults=
 setup_token_output=
 trust=github-sigstore
+test_hetzner_api=
+test_acme_directory=
+test_acme_directory_ca=
+test_acme_directory_ca_sha256=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --release-tag) [ "$#" -ge 2 ] || usage; release_tag=$2; shift 2 ;;
@@ -39,6 +45,11 @@ while [ "$#" -gt 0 ]; do
         --workspace-defaults) [ "$#" -ge 2 ] || usage; workspace_defaults=$2; shift 2 ;;
         --setup-token-output) [ "$#" -ge 2 ] || usage; setup_token_output=$2; shift 2 ;;
         --trust) [ "$#" -ge 2 ] || usage; trust=$2; shift 2 ;;
+        --test-hetzner-api) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; test_hetzner_api=$2; shift 2 ;;
+        --test-acme-directory) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; test_acme_directory=$2; shift 2 ;;
+        --test-acme-directory-ca) [ "$#" -ge 2 ] && [ -n "$2" ] || usage; test_acme_directory_ca=$2; shift 2 ;;
+        --test-acme-directory-ca-sha256) [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+            test_acme_directory_ca_sha256=$2; shift 2 ;;
         *) usage ;;
     esac
 done
@@ -48,6 +59,15 @@ done
 case "$trust" in
     github-sigstore|local-build) ;;
     *) usage ;;
+esac
+simulator="$test_hetzner_api$test_acme_directory$test_acme_directory_ca$test_acme_directory_ca_sha256"
+if [ -n "$simulator" ] && [ "$trust" != local-build ]; then
+    echo "Simulator settings require --trust local-build; signed installations refuse them." >&2
+    exit 1
+fi
+case "$test_acme_directory_ca" in
+    ''|/*) ;;
+    *) echo "--test-acme-directory-ca must be an absolute path." >&2; exit 1 ;;
 esac
 
 case "$release_root:$host_root:$setup_token_output" in
@@ -78,6 +98,11 @@ set -- "$@" --installation-id "$installation_id" --dashboard-hostname "$dashboar
 [ -z "$policy_file" ] || set -- "$@" --policy-file "$policy_file"
 [ -z "$management_address" ] || set -- "$@" --management-address "$management_address"
 [ -z "$workspace_defaults" ] || set -- "$@" --workspace-defaults "$workspace_defaults"
+[ -z "$test_hetzner_api" ] || set -- "$@" --test-hetzner-api "$test_hetzner_api"
+[ -z "$test_acme_directory" ] || set -- "$@" --test-acme-directory "$test_acme_directory"
+[ -z "$test_acme_directory_ca" ] || set -- "$@" --test-acme-directory-ca "$test_acme_directory_ca"
+[ -z "$test_acme_directory_ca_sha256" ] ||
+    set -- "$@" --test-acme-directory-ca-sha256 "$test_acme_directory_ca_sha256"
 "$release_root/install.sh" "$@"
 
 if [ "$trust" = local-build ]; then

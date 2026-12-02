@@ -438,6 +438,35 @@ class SeedStartTests(unittest.TestCase):
         self.assertNotIn("compose up", log)
         self.assertNotIn("image load", log)
 
+    def test_signed_seed_refuses_simulator_settings_before_installing(self):
+        completed = subprocess.run(self.command() + ["--test-hetzner-api", "http://10.20.0.2:8080/v1/"],
+                                   env=self.env, capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertIn("require --trust local-build", completed.stderr)
+        self.assertFalse(self.host.exists())
+        self.assertFalse((self.state / "docker.log").exists())
+
+    def test_local_build_seed_forwards_simulator_settings_to_the_installer(self):
+        command, _ = self.make_local_build()
+        ca = self.root / "test-acme-ca.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-nodes", "-days", "1", "-subj", "/CN=test-acme-ca", "-addext",
+                        "basicConstraints=critical,CA:TRUE", "-keyout", self.root / "test-acme-ca.key",
+                        "-out", ca], check=True, capture_output=True)
+        ca.chmod(0o644)
+        record = {"testHetznerApi": "http://10.20.0.2:8080/v1/", "testAcmeDirectory": "https://pebble:14000/dir",
+                  "testAcmeCaSha256": hashlib.sha256(ca.read_bytes()).hexdigest()}
+        completed = subprocess.run(command + [
+            "--test-hetzner-api", record["testHetznerApi"], "--test-acme-directory", record["testAcmeDirectory"],
+            "--test-acme-directory-ca", str(ca), "--test-acme-directory-ca-sha256", record["testAcmeCaSha256"],
+        ], env=self.env, capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(json.loads((self.deploy_state / "simulator.json").read_text()), record)
+        self.assertEqual((self.install / "simulator-acme-ca.pem").read_bytes(), ca.read_bytes())
+        self.assertIn("acme_ca https://pebble:14000/dir", (self.install / "Caddyfile").read_text())
+        self.assertIn("Providers__Hetzner__BaseUrl: http://10.20.0.2:8080/v1/",
+                      (self.install / "compose.yml").read_text())
+
     def test_unknown_trust_is_rejected(self):
         completed = subprocess.run(self.command() + ["--trust", "unsigned"], env=self.env,
                                    capture_output=True, text=True)
