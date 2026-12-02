@@ -158,6 +158,15 @@ credential are in use.
 - The arm64 toolchain lock is a separate file marked simulator-only and
   unqualified. Tools without a pinned arm64 artifact are omitted and reported
   as unavailable rather than emulated.
+  - The lock is `templates/development-workspaces/image/manifest.lock.arm64-sim.json`,
+    with its npm tools in `image/tools/arm64-sim/`.
+  - Antigravity and Muse Code are omitted: neither has a published linux/arm64
+    artifact digest.
+  - A simulator workspace's policy image must be a stock Ubuntu image
+    (`Source=ubuntu`, `Architecture=linux/arm64`) on a Hetzner account. Its plan
+    must have `BuildPlatform=linux/arm64` and an arm server type.
+  - The worker provisions the VM from the arm64 lock. `build.py` selects the
+    shipped lock by its exact digest and requires an `aarch64` guest.
 - `runtime.py` and `bootstrap.py` accept `linux/arm64` only with the
   simulator-only lock. A qualified prepared image remains amd64-only.
 
