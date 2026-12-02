@@ -23,28 +23,35 @@ import lima_seed
 
 SCRIPT = b"""#!/bin/sh
 set -eu
-mkdir -p /var/lib/selfrun-sim-smoke
-printf 'once\\n' >> /var/lib/selfrun-sim-smoke/script-once
+mkdir -p /var/lib/municode-sim-smoke
+printf 'once\\n' >> /var/lib/municode-sim-smoke/script-once
 """
 
 CONFIG = b"""#cloud-config
 bootcmd:
-  - [ sh, -c, 'mkdir -p /var/lib/selfrun-sim-smoke; echo boot >> /var/lib/selfrun-sim-smoke/config-boots' ]
+  - [ sh, -c, 'mkdir -p /var/lib/municode-sim-smoke; echo boot >> /var/lib/municode-sim-smoke/config-boots' ]
 write_files:
-  - path: /var/lib/selfrun-sim-smoke/config-written
+  - path: /var/lib/municode-sim-smoke/config-written
     permissions: '0600'
     content: configured
 runcmd:
-  - [ sh, -c, 'echo once >> /var/lib/selfrun-sim-smoke/config-once' ]
+  - [ sh, -c, 'echo once >> /var/lib/municode-sim-smoke/config-once' ]
 """
 
 ROOT_DISABLED = b"""#cloud-config
 disable_root: true
 write_files:
-  - path: /var/lib/selfrun-sim-smoke/root-disabled
+  - path: /var/lib/municode-sim-smoke/root-disabled
     permissions: '0644'
     content: disabled
 """
+
+
+def municode_seed_user_data(public_key):
+    """Exact bytes of `SeedProvider.CloudInit(publicKey, clearExpiredRootPassword: true)` in src/Municode.Cli."""
+    return ("#cloud-config\nusers:\n  - name: root\n    shell: /bin/bash\n    ssh_authorized_keys:\n      - "
+            + public_key + "\ndisable_root: false\nssh_pwauth: false\nruncmd:\n  - 'chage -d \"$(date +%F)\" root'"
+            ).encode("ascii")
 
 
 class SmokeFailure(RuntimeError):
@@ -75,14 +82,14 @@ def check_guest(run, instance, identity, payload, kind, expected_boots):
     if reported_digest != hashlib.sha256(payload).hexdigest():
         raise SmokeFailure("The guest did not receive the exact raw user-data")
     if kind == "script":
-        counts = root(run, instance, identity, "wc -l < /var/lib/selfrun-sim-smoke/script-once")
+        counts = root(run, instance, identity, "wc -l < /var/lib/municode-sim-smoke/script-once")
         if counts != "1":
             raise SmokeFailure("The user script did not run exactly once")
     else:
         counts = root(run, instance, identity,
-                      "test -f /var/lib/selfrun-sim-smoke/config-written && "
-                      "wc -l < /var/lib/selfrun-sim-smoke/config-once && "
-                      "wc -l < /var/lib/selfrun-sim-smoke/config-boots").split()
+                      "test -f /var/lib/municode-sim-smoke/config-written && "
+                      "wc -l < /var/lib/municode-sim-smoke/config-once && "
+                      "wc -l < /var/lib/municode-sim-smoke/config-boots").split()
         if counts != ["1", str(expected_boots)]:
             if all(count.isdecimal() for count in counts):
                 raise SmokeFailure("Cloud-config marker counts differ: " + ",".join(counts))
@@ -124,10 +131,22 @@ def wrong_host_key_is_rejected(run, instance, identity, wrong_public):
         raise SmokeFailure("Authenticated host-key state disappeared")
 
 
+def check_municode_seed(run, instance, identity, payload):
+    reported_digest = root(run, instance, identity, "sha256sum /var/lib/cloud/instance/user-data.txt").split()[0]
+    if reported_digest != hashlib.sha256(payload).hexdigest():
+        raise SmokeFailure("The guest did not receive the exact raw Municode seed user-data")
+    root(run, instance, identity, "cloud-init status --wait", allowed=(0, 2), timeout=180)
+    aging = root(run, instance, identity, "LC_ALL=C chage -l root")
+    if "password must be changed" in aging or "Last password change" not in aging:
+        raise SmokeFailure("Root password aging still forces a change after the seed runcmd")
+    if root(run, instance, identity, "printf vps-sim-root-command") != "vps-sim-root-command":
+        raise SmokeFailure("Non-interactive root SSH with the seed key failed")
+
+
 def check_root_disabled(run, instance, identity):
     run._ssh(instance, ["true"], user="ubuntu", identity=identity)
     run._ssh(instance, ["sudo", "-n", "true"], allowed=(1,), timeout=15)
-    if run._ssh(instance, ["cat", "/var/lib/selfrun-sim-smoke/root-disabled"]).strip() != b"disabled":
+    if run._ssh(instance, ["cat", "/var/lib/municode-sim-smoke/root-disabled"]).strip() != b"disabled":
         raise SmokeFailure("The root-disabled cloud-config marker is missing")
     output = run._ssh(instance, ["printf", "vps-sim-root-access"], user="root", identity=identity,
                       allowed=(0, 1, 142, 255), timeout=30)
@@ -217,9 +236,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--owner", required=True, help="Absolute path of the main owning product checkout")
     parser.add_argument("--run", action="store_true", help="Explicitly authorize synthetic disposable VMs")
-    parser.add_argument("--harness", action="store_true", help="Use the manifest-owned #472 driver seam")
+    parser.add_argument("--harness", action="store_true", help="Use the manifest-owned harness driver seam")
     parser.add_argument("--emulator", action="store_true", help="Use the loopback API and 40-GiB cax11 fixture")
-    parser.add_argument("--scenario", choices=("both", "script", "cloud-config", "root-disabled", "peer", "isolation"),
+    parser.add_argument("--scenario", choices=("both", "script", "cloud-config", "root-disabled", "municode-seed", "peer",
+                                                  "isolation"),
                         default="both")
     args = parser.parse_args()
     if not args.run:
@@ -325,8 +345,9 @@ def main():
             if emulator is not None:
                 key_id = emulator.call("POST", "ssh_keys", {"name": "synthetic", "public_key": pub})["ssh_key"]["id"]
             scenarios = [(kind, payload) for kind, payload in
-                         (("script", SCRIPT), ("cloud-config", CONFIG), ("root-disabled", ROOT_DISABLED))
-                         if args.scenario == kind or (args.scenario == "both" and kind != "root-disabled")]
+                         (("script", SCRIPT), ("cloud-config", CONFIG), ("root-disabled", ROOT_DISABLED),
+                          ("municode-seed", municode_seed_user_data(pub)))
+                         if args.scenario == kind or (args.scenario == "both" and kind in ("script", "cloud-config"))]
             for server_id, (kind, payload) in enumerate(scenarios, 1):
                 scenario = {"kind": kind}
                 report["scenarios"].append(scenario)
@@ -343,6 +364,17 @@ def main():
                     scenario["root_login_restricted"] = True
                     scenario["provider_key_authenticated_default_user"] = True
                     scenario["service_user_lacks_passwordless_sudo"] = True
+                    report["stage"] = kind + ":delete"
+                    delete_vm(run, adapter, server_id, name, emulator)
+                    if emulator is not None:
+                        scenario["emulator_delete"] = True
+                    continue
+                if kind == "municode-seed":
+                    report["stage"] = kind + ":root-ssh"
+                    check_municode_seed(run, name, identity, payload)
+                    root(run, name, wrong_identity, "true", allowed=(255,), timeout=30)
+                    scenario.update({"raw_userdata_sha256_matches": True, "root_ssh_with_seed_key": True,
+                                     "root_password_not_expired": True, "wrong_client_rejected": True})
                     report["stage"] = kind + ":delete"
                     delete_vm(run, adapter, server_id, name, emulator)
                     if emulator is not None:

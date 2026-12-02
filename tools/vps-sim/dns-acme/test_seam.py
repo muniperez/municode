@@ -86,7 +86,7 @@ class FakeRun:
 
 
 class FakeRunnerVM:
-    """The #487 runner interface: ipv4 and root(command, input_bytes, timeout, allowed)."""
+    """The runner interface: ipv4 and root(command, input_bytes, timeout, allowed)."""
     ROOT = b"-----BEGIN CERTIFICATE-----\nissuer\n-----END CERTIFICATE-----\n"
     CA = b"-----BEGIN CERTIFICATE-----\ndirectory\n-----END CERTIFICATE-----\n"
 
@@ -159,14 +159,14 @@ class SeamTests(unittest.TestCase):
         self.assertEqual([], self.run.created)
         self.assertEqual({"address": "192.168.167.4", "domain": "vps-sim.example.com"}, self.run.test_resolver)
         script = next(data for command, data in self.runner.commands if command == "sh -s").decode()
-        config = json.loads(script.split("pebble.json\" <<'SELFRUN_EOF'\n")[1].split("\nSELFRUN_EOF")[0])["pebble"]
+        config = json.loads(script.split("pebble.json\" <<'MUNICODE_EOF'\n")[1].split("\nMUNICODE_EOF")[0])["pebble"]
         self.assertEqual("127.0.0.1:15000", config["managementListenAddress"])
         self.assertEqual("192.168.167.4:14000", config["listenAddress"])
         self.assertNotIn("ALWAYS_VALID", script)
         self.assertIn("DNS_BIND_ADDRESS=192.168.167.4 DNS_ZONE=vps-sim.example.com", script)
         self.assertIn("-dnsserver 192.168.167.4:53", script)
         fetch = next(command for command, _ in self.runner.commands if "/roots/0" in command)
-        self.assertIn("--cacert /opt/selfrun-vps-dnsacme/ca/directory.pem", fetch)
+        self.assertIn("--cacert /opt/municode-vps-dnsacme/ca/directory.pem", fetch)
         self.assertIn("--resolve acme.vps-sim.example.com:15000:127.0.0.1", fetch)
         self.assertNotIn("-k ", fetch)
         records = [data for command, data in self.runner.commands if "records.json.part" in command]
@@ -191,7 +191,7 @@ class SeamTests(unittest.TestCase):
 
         handle.close()
         self.assertIsNone(self.run.test_resolver)
-        self.assertIn("systemctl stop selfrun-vps-pebble.service selfrun-vps-dns.service", self.runner.commands[-1][0])
+        self.assertIn("systemctl stop municode-vps-pebble.service municode-vps-dns.service", self.runner.commands[-1][0])
         with self.assertRaises(seam.SeamError):
             handle.root_shell("true")
         handle.close()

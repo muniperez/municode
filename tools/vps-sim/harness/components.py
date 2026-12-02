@@ -6,13 +6,13 @@ Each seam is a small, explicit entry point. A missing component fails with
 
 | Seam | Owner | Entry point |
 | --- | --- | --- |
-| Hetzner emulator | #482 | `hetzner.LoopbackServer(host, port, driver)` (present) |
-| Supervised emulator | #547 | `start_supervised_emulator(context)`, `attach_supervised_emulator(context)`, `supervised_emulator_status(context)` (opt-in) |
-| Lima VM driver | #487 | `lima_driver.create_run_driver(context) -> driver.VmDriver` |
-| Runner VM | #487 | `lima_driver.start_runner(context, runner_cli, emulator_url) -> Runner` |
-| DNS/ACME | #471 | `dns-acme/seam.py: start_for_run(context) -> handle with close()` |
-| Runner CLI | #468 | `--runner-cli PATH`: Linux ARM64 Seed CLI built with EnableVpsSimulator=true |
-| API/worker routing | #485 | packaged emulator routing for the control plane |
+| Hetzner emulator | #359 | `hetzner.LoopbackServer(host, port, driver)` (present) |
+| Supervised emulator | #359 | `start_supervised_emulator(context)`, `attach_supervised_emulator(context)`, `supervised_emulator_status(context)` (opt-in) |
+| Lima VM driver | #359 | `lima_driver.create_run_driver(context) -> driver.VmDriver` |
+| Runner VM | #359 | `lima_driver.start_runner(context, runner_cli, emulator_url) -> Runner` |
+| DNS/ACME | #359 | `dns-acme/seam.py: start_for_run(context) -> handle with close()` |
+| Runner CLI | #360 | `--runner-cli PATH`: Linux ARM64 Seed CLI built with EnableVpsSimulator=true |
+| API/worker routing | #362 | packaged emulator routing for the control plane |
 """
 
 import importlib.util
@@ -47,7 +47,7 @@ class RunContext:
     log: Callable[[str], None]
     record: Callable[[Dict], None]
     extras: Dict[str, str] = field(default_factory=dict)
-    # Set by `create_driver` and the #487 runner; the DNS/ACME seam runs on the runner.
+    # Set by `create_driver` and the runner; the DNS/ACME seam runs on the runner.
     driver: Optional[object] = None
     runner: Optional[object] = None
 
@@ -60,11 +60,11 @@ class Seam:
     issue: str
 
 
-LIMA_DRIVER = Seam("Lima/VZ VM driver", "lima_driver.py", "create_run_driver", "#487")
-RUNNER_VM = Seam("runner VM", "lima_driver.py", "start_runner", "#487")
-DNS_ACME = Seam("test DNS/ACME", os.path.join("dns-acme", "seam.py"), "start_for_run", "#471")
-RUNNER_CLI = "#468"
-CONTROL_PLANE_ROUTING = "#485"
+LIMA_DRIVER = Seam("Lima/VZ VM driver", "lima_driver.py", "create_run_driver", "#359")
+RUNNER_VM = Seam("runner VM", "lima_driver.py", "start_runner", "#359")
+DNS_ACME = Seam("test DNS/ACME", os.path.join("dns-acme", "seam.py"), "start_for_run", "#359")
+RUNNER_CLI = "#360"
+CONTROL_PLANE_ROUTING = "#362"
 
 
 def _load(seam: Seam, tools_dir: Optional[str]):
@@ -142,7 +142,7 @@ class EmulatorHandle:
 
 
 def start_emulator(driver, host: str = "127.0.0.1", port: int = 0, tools_dir: Optional[str] = None) -> EmulatorHandle:
-    """Serve the #482 Hetzner emulator on loopback, delegating VMs to `driver`."""
+    """Serve the Hetzner emulator on loopback, delegating VMs to `driver`."""
     tools_dir = tools_dir or TOOLS_DIR
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
@@ -155,7 +155,7 @@ def start_emulator(driver, host: str = "127.0.0.1", port: int = 0, tools_dir: Op
 
 
 def start_supervised_emulator(context: RunContext, driver: str = "fake", lima_run=None):
-    """Opt-in #547 seam: a run-owned emulator process that survives scenario interruption.
+    """Opt-in seam: a run-owned emulator process that survives scenario interruption.
 
     Returns a handle with `url`, `close()` (detach only) and `stop()` (explicit teardown).
     Requires the run manifest and records the process through `context.record`. With

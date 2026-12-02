@@ -1,6 +1,6 @@
 # vps-sim harness (CLI, run isolation, preflight)
 
-First slice of [#472](https://github.com/muniperez/selfrun/issues/472). It runs
+Ported from the Selfrun harness (provenance in [../README.md](../README.md)). It runs
 with Python 3.9+ and the standard library only, and targets Apple Silicon
 macOS with stock Lima 2.3.0 (`vmType: vz`). `up --isolation-only` creates no
 VM; full `up` creates a run-owned runner VM and starts test DNS/ACME on it.
@@ -12,7 +12,7 @@ tools/vps-sim/vps-sim list
 tools/vps-sim/vps-sim down --run-id ID [--purge]
 tools/vps-sim/vps-sim guest-status | guest-reconcile --run-id ID   # guest maintenance guard, see below
 tools/vps-sim/vps-sim up | run smoke | shell | proxy --run-id ID   # seams, see below
-tools/vps-sim/vps-sim run seed-deploy [--until STEP] [--keep]     # see ../scenarios/README.md
+tools/vps-sim/vps-sim run SCENARIO [--until STEP] [--keep]        # scenarios/ (#366), when present
 ```
 
 `--checkout PATH` (or `VPS_SIM_CHECKOUT`) selects the owning git checkout.
@@ -25,12 +25,14 @@ Its `.local/artifacts/` must be git-ignored; the harness checks this with
 | --- | --- |
 | virtualization | macOS 13+ on arm64 with `kern.hv_support=1` (Lima vz) |
 | lima | `limactl` (or `VPS_SIM_LIMACTL`) 2.x; anything except the verified 2.3.0 warns |
-| python | an interpreter >= 3.10 with `hashlib.file_digest` for the local-source packager (`VPS_SIM_PYTHON`, `python3`, `python3.14`…`3.10`, Homebrew paths). macOS `/usr/bin/python3` 3.9 does not qualify |
+| python | an interpreter >= 3.11 with `hashlib.file_digest` for the local release build and spawned processes (`VPS_SIM_PYTHON`, `python3`, `python3.14`…`3.11`, Homebrew paths). macOS `/usr/bin/python3` 3.9 does not qualify |
 | openssl | OpenSSL 3+. macOS `/usr/bin/openssl` is LibreSSL and breaks installer tests. If an OpenSSL 3 exists elsewhere (for example `/opt/homebrew/opt/openssl@3/bin`) doctor warns and the harness prepends that directory to `PATH` for the processes it spawns. It never changes shell or global configuration |
-| docker | daemon reachable; `linux/arm64` expected |
+| docker | daemon reachable with a `linux/arm64` server and `docker buildx` (`scripts/delivery/build-release.sh --platform linux/arm64`) |
+| dotnet | .NET SDK 10 or newer on `PATH` (release and simulator CLI builds) |
+| node | Node.js 22 or newer on `PATH` (dashboard build) |
 | checkout | owning checkout found and `.local/artifacts/` ignored |
 | socket paths | every planned Unix socket path is < 104 **bytes** (see below) |
-| disk | free space on the checkout's data volume (`/System/Volumes/Data`, not the sealed system snapshot). Fails below 20 GiB. It warns below the VM plus registry needs, or below the API registry rule free >= max(10 GiB, 15%) |
+| disk | free space on the checkout's data volume (`/System/Volumes/Data`, not the sealed system snapshot). Fails below 20 GiB (`--min-disk-gib`). A live scenario needs about 45 GiB per catalog VM |
 | ram | fails below 16 GiB total; warns below 6 GiB free+inactive |
 
 `doctor --json` emits the same result as JSON. Threshold flags are listed in
@@ -105,8 +107,8 @@ The default network name `user-v2` would need 107 bytes at the same home.
   Lima while holding the guest lock. Never take the guest lock while holding
   only the manifest lock.
 - `up --registry-disk-gib N` mounts a run-scoped sparse APFS image at
-  `<run>/registry` (`hdiutil`, `-nobrowse`). Use it when the data volume is
-  below the registry free-space rule. `down` detaches only the device backed by
+  `<run>/registry` (`hdiutil`, `-nobrowse`) for run-scoped storage off the
+  data volume. `down` detaches only the device backed by
   that image file and then deletes it.
 - `harness.log` and console messages are redacted. The redaction covers
   private-key blocks, `Authorization`/Bearer values, `*token*`, `*secret*`,
@@ -116,7 +118,7 @@ The default network name `user-v2` would need 107 bytes at the same home.
 ### Guest maintenance guard
 
 Wrap every guest backup, backup verification, restore, restore confirmation,
-upgrade or fence transfer (#540) in the harness guard. The guard is a private,
+upgrade or fence transfer in the harness guard. The guard is a private,
 run-bound journal (`guest-operation.json`), written and fsynced **before** the remote command
 starts:
 
@@ -131,7 +133,7 @@ with guest_operation(state.context, "restore") as op:  # backup | verify-backup 
 
 - `state.context` must be the harness `RunContext`. Its `record` is a
   `RunRecorder`, so a mock or foreign context is refused.
-- The guest-side wrapper (owned by #540) writes a durable completion receipt
+- The guest-side wrapper (supplied by the scenario) writes a durable completion receipt
   for this operation after the maintenance process has exited. The receipt is
   exactly `{"schema": 1, "operation_id", "operation", "state": "completed",
   "outcome": "succeeded"|"failed", "maintenance": "clear"|"fenced"}` and
@@ -185,10 +187,10 @@ retain the run.
 
 A restore interrupted before the harness held its fenced receipt (for example a
 killed scenario process) is reconciled the same way as a held restore. On the
-target, `maintenance_op.py show` must report the restore `succeeded`/`fenced`.
+target, the guest wrapper must report the restore `succeeded`/`fenced`.
 Then run `restore-confirm` through the wrapper with `--operation-id` set to the
 restore's guard ID, and pass that `restore-confirm` receipt to
-`guest-reconcile`. Live run `5d4176` exercised this after a SIGKILL during restore.
+`guest-reconcile`.
 An interrupted `transfer --keep-fenced` is reconciled the same way with a
 wrapper `release` receipt under the transfer's guard ID.
 
@@ -202,9 +204,8 @@ other receipt, the guard is retained.
 
 **Limitation:** `vps-sim shell` is not implemented, so reaching the target
 needs the run's pinned SSH (runner `known_hosts` and seed key) by hand. The
-default in-process emulator dies with the scenario process; only
-`backup-restore` and `upgrade-rollback` use the supervised emulator (#547),
-which survives it.
+default in-process emulator dies with the scenario process; a scenario that
+must survive interruption opts in to the supervised emulator.
 
 ## Component seams
 
@@ -214,13 +215,13 @@ creates any run state.
 
 | Seam | Owner | Contract |
 | --- | --- | --- |
-| Hetzner emulator | #482 | `components.start_emulator(driver)` serves `hetzner.LoopbackServer("127.0.0.1", 0, driver)` and returns `.url` (`http://127.0.0.1:PORT/v1/`) and `.close()` |
-| Supervised emulator (opt-in) | #547 | `components.start_supervised_emulator(context)`, `attach_supervised_emulator(context)` and `supervised_emulator_status(context)`; see [Supervised emulator](../README.md#supervised-emulator-opt-in) |
-| VM driver | #487 | `tools/vps-sim/lima_driver.py: create_run_driver(context) -> driver.VmDriver`, as specified in `driver.py` |
-| Runner VM | #487 | `lima_driver.start_runner(context, runner_cli, emulator_url)` creates `r`, verifies and uploads the ARM64 CLI, and provides pinned SSH, guest command/upload and scoped loopback forwarding |
-| DNS/ACME | #471 | `tools/vps-sim/dns-acme/seam.py: start_for_run(context)` returns a handle with `close()`, `directory_url`, `directory_ca`, `issuer_root`, `set_records()` and `verify_root()`; it needs `context.driver` and `context.runner` (start the runner first); `proxy` and `up` require it |
-| Runner CLI | #468 | `--runner-cli PATH`: Linux ARM64 Seed CLI built with `-p:EnableVpsSimulator=true` |
-| API/worker routing | #485 | required by `run smoke` |
+| Hetzner emulator | #359 | `components.start_emulator(driver)` serves `hetzner.LoopbackServer("127.0.0.1", 0, driver)` and returns `.url` (`http://127.0.0.1:PORT/v1/`) and `.close()` |
+| Supervised emulator (opt-in) | #359 | `components.start_supervised_emulator(context)`, `attach_supervised_emulator(context)` and `supervised_emulator_status(context)`; see [Supervised emulator](../README.md#supervised-emulator-opt-in) |
+| VM driver | #359 | `tools/vps-sim/lima_driver.py: create_run_driver(context) -> driver.VmDriver`, as specified in `driver.py` |
+| Runner VM | #359 | `lima_driver.start_runner(context, runner_cli, emulator_url)` creates `r`, verifies and uploads the ARM64 CLI, and provides pinned SSH, guest command/upload and scoped loopback forwarding |
+| DNS/ACME | #359 | `tools/vps-sim/dns-acme/seam.py: start_for_run(context)` returns a handle with `close()`, `directory_url`, `directory_ca`, `issuer_root`, `set_records()` and `verify_root()`; it needs `context.driver` and `context.runner` (start the runner first); `proxy` and `up` require it |
+| Runner CLI | #360 | `--runner-cli PATH`: Linux ARM64 Seed CLI built with `-p:EnableVpsSimulator=true` |
+| API/worker routing | #362 | required by `run smoke` |
 
 `context` is `components.RunContext`. It provides `run_id`, `checkout`,
 `run_dir`, `lima_home`, `network` (`n`), `env`, `python` (the compatible

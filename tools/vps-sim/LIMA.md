@@ -1,7 +1,7 @@
 # Experimental Mac Lima driver
 
-This synthetic-only foundation for [#487](https://github.com/muniperez/selfrun/issues/487)
-is not a provider qualification or a Selfrun seed/deploy test. It implements
+This synthetic-only foundation (ported from Selfrun; see [README](README.md))
+is not a provider qualification or a Municode seed/deploy test. It implements
 the `driver.py` create/inspect/delete contract for fresh Ubuntu 24.04 ARM64
 VMs. The standalone Hetzner CLI still uses the fake driver.
 
@@ -15,7 +15,7 @@ VMs. The standalone Hetzner CLI still uses the fake driver.
 - A pinned `ubuntu-24.04-server-cloudimg-arm64.img` from Ubuntu, SHA-256
   `50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e`.
   Lima verifies the digest. An isolated run can download it again into its
-  run-private cache; see [#549](https://github.com/muniperez/selfrun/issues/549).
+  run-private cache.
 - The **main owning checkout**, with an existing git-ignored
   `.local/artifacts/`. A unique one-character `LIMA_HOME` is created directly
   beneath it. The network name is one character and instances are five bytes;
@@ -50,7 +50,7 @@ supports empty data, raw `#!` scripts, and `#cloud-config`, up to 32 KiB;
 other formats fail explicitly. A private vendor-data boothook creates the
 reserved `simops` service user, supplies Lima's run-local SSH key, and runs
 Lima's boot script. Payloads must not depend on controlling that reserved
-user or the `/var/lib/selfrun-vps-sim` path. Cloud-init errors fail creation.
+user or the `/var/lib/municode-vps-sim` path. Cloud-init errors fail creation.
 
 Each VM receives a random secret via its private seed. An early guest helper
 uses it to HMAC the actual Ed25519 host public key and the run/instance IDs
@@ -59,8 +59,8 @@ tentative pin before any driver SSH. Lima's host-agent SSH is also routed
 through a private wrapper that forces the authenticated pin and strict host
 verification. This does not rely on an unauthenticated key scan alone.
 
-User-data runs after that early enrollment and may replace the host key, as
-Selfrun's wake cloud-init does when it restores a snapshot (#544). On every
+User-data runs after that early enrollment and may replace the host key, for
+example when cloud-init restores a snapshot with a new identity. On every
 boot the guest therefore reports its key again after `cloud-final`, with an
 HMAC that also binds this start's listener port. Only that proof, after this
 create's authenticated enrollment, can move both pins. Each start keeps the
@@ -74,7 +74,7 @@ failure may remove such a VM.
 
 Only trusted synthetic guest data and keys are allowed. A guest with root
 access can read its seed secret; same-user host access and malicious guest
-root are not defended against. This proves neither Selfrun's separate SSH
+root are not defended against. This proves neither Municode's separate SSH
 enrollment nor trust for real provider data. Lima and cloud-init can record
 guest output in serial/cloud-init logs: synthetic payloads must not print keys,
 user-data, tokens, or other sensitive material. Private seed material and
@@ -85,13 +85,15 @@ disks stay under the private ignored run home until scoped teardown.
 From this checkout, supply the absolute path of the **main** checkout:
 
 ```sh
-python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness
-python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness --scenario isolation
-python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness --scenario peer
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/municode --run --harness
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/municode --run --harness --scenario isolation
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/municode --run --harness --scenario peer
 # Optional 40-GiB catalog VM through the real loopback emulator API:
-python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness --emulator --scenario cloud-config
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/municode --run --harness --emulator --scenario cloud-config
 # Optional cloud-config root-login override check:
-python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/minicloud --run --harness --scenario root-disabled
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/municode --run --harness --scenario root-disabled
+# Municode seed user-data: raw root SSH with the seed key, root password expiry cleared:
+python3 -B tools/vps-sim/lima_smoke.py --owner /absolute/path/to/municode --run --harness --scenario municode-seed
 ```
 
 The first command sequentially checks synthetic script and cloud-config
@@ -106,10 +108,14 @@ HTTP API and its actual `cax11` catalog resources instead of the smaller
 direct-contract smoke VM; it requires `--harness`. The `root-disabled` case
 checks that user cloud-config can restrict root login while the provider key
 still authenticates the default Ubuntu user.
+The `municode-seed` case sends the exact `#cloud-config` that `municode seed`
+sends to Hetzner (`SeedProvider.CloudInit` with `clearExpiredRootPassword`)
+and checks that non-interactive root SSH with that key works and that root's
+password is not marked as expired.
 The `peer` case checks bidirectional TCP/SSH banners between two guests on
 the same run network; this is reachability, not peer authentication.
 
-`create_run_driver(context)` adopts a fresh #472 manifest-owned Lima home and
+`create_run_driver(context)` adopts a fresh manifest-owned Lima home and
 records the network and each instance **before** creating them. Each instance
 record carries a random `generation` that the driver also keeps in its private
 `instance.json`. After a delete, the driver verifies that both the instance
@@ -144,7 +150,7 @@ timeout. There is no automatic reconciliation: retain the exact home and
 manifest until the operation and its descendants have been verified and the
 outcome is known. A pending journal also blocks `LimaRun.resume` operations.
 
-The #472 `start_runner` seam creates the reserved `r` guest (2 CPUs, 4 GiB RAM,
+The harness `start_runner` seam creates the reserved `r` guest (2 CPUs, 4 GiB RAM,
 12 GiB disk) before DNS/ACME. It generates a run-local root key, uses the same
 authenticated host-key pin as provider guests, and checks and uploads the
 specified Linux ARM64 simulator CLI. Runner commands and upload bytes travel
@@ -165,25 +171,21 @@ fixture's internal networks are not used by Lima guests.
 run's Pebble issuing root) to the system trust of VMs created afterwards
 through the same vendor-data, so provider-created app guests (the runtime
 agent) can verify the test-CA control API. Host trust, provider user-data and
-TLS verification are unchanged. Live runs `13314d` at `e582e66` and `d19b4e`
-at `954c5f5` passed the combined product scenario, including app health over
-normal TLS with the experimental worker trust fixture; see
-[local-e2e status](../../docs/local-e2e.md#local-e2e-scenarios).
+TLS verification are unchanged. Municode product scenarios that rely on this
+are tracked in #366–#369.
 
-Provider lifecycle (#475): `shutdown` runs `limactl stop`, `poweroff` runs
+Provider lifecycle: `shutdown` runs `limactl stop`, `poweroff` runs
 `limactl stop --force`, and `poweron`/`reboot` start the instance through the
 same pinned enrollment path. `create_image` APFS-clones (`cp -c`, atomic)
 the raw root `disk` to `_snapshots/<id>.raw` in the run home. As on Hetzner, a
-running VM's snapshot is only crash-consistent; Selfrun sleep powers off and
-confirms `off` before it snapshots; creating from that image uses it as the Lima image location. Each
-create gets a new cloud-init instance-id and enrollment marker. Following an
-earlier SSH identity mismatch ([#544](https://github.com/muniperez/selfrun/issues/544)),
-runs `13314d` and `d19b4e` passed restore and wake with strict SSH.
-Snapshots and retained addresses live only in the run home and are removed with it.
+running VM's snapshot is only crash-consistent; a caller that needs a
+consistent image powers off and confirms `off` first. Creating from that image
+uses it as the Lima image location. Each create gets a new cloud-init
+instance-id and enrollment marker. Municode has no provider power or snapshot
+path; these actions exist for emulator API completeness. Snapshots and retained addresses live only in the run home and are removed with it.
 The emulator runs these actions in the background and reports
 `stopping`/`starting` meanwhile.
 
 Provider volumes and networks are not implemented, and Windows is not
-validated. The driver alone does not establish a full Selfrun deployment;
-two combined Mac runs passed, without establishing broad reliability.
+validated. The driver alone does not establish a full Municode deployment.
 `restart_for_validation` is only a smoke helper.

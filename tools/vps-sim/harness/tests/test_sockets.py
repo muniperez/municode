@@ -4,8 +4,8 @@ import unittest
 import support  # noqa: F401
 from harness import sockets
 
-# Verified on the Mac with stock Lima 2.3.0 (#472 evidence).
-VERIFIED_HOME = "/Users/muniperez/Code/workspaces/municloud/minicloud/.local/artifacts/d"
+# Same byte length (71) as a Lima home verified on the Mac with stock Lima 2.3.0.
+VERIFIED_HOME = "/Users/example/Code/workspaces/municode-xxxxxxxxxxxx/.local/artifacts/d"
 
 
 class SocketPathTests(unittest.TestCase):

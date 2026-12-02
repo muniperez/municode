@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
-"""#472 harness seam for #471: test DNS + pinned Pebble on the run's Lima network.
+"""Harness seam: test DNS + pinned Pebble on the run's Lima network.
 
-Both services run as systemd units inside the run's runner VM `r` (#487), which
+Both services run as systemd units inside the run's runner VM `r`, which
 the harness records in the manifest and starts before this seam; no extra VM is
 created and `vps-sim down` removes everything with `r`. DNS and the ACME
 directory bind to the runner's private user-v2 IPv4; Pebble's management API
@@ -39,8 +39,8 @@ MAX_BLOB = 64 * 1024 * 1024
 ZONE = "vps-sim.example.com"
 ACME_HOSTNAME = "acme." + ZONE
 ACME_PORT, MANAGEMENT_PORT = 14000, 15000
-GUEST_DIR = "/opt/selfrun-vps-dnsacme"
-DNS_UNIT, PEBBLE_UNIT = "selfrun-vps-dns.service", "selfrun-vps-pebble.service"
+GUEST_DIR = "/opt/municode-vps-dnsacme"
+DNS_UNIT, PEBBLE_UNIT = "municode-vps-dns.service", "municode-vps-pebble.service"
 HOSTNAME = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 
@@ -128,7 +128,7 @@ umask 022
 D={d}
 id -u vpsacme >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin vpsacme
 install -d -m 750 -o root -g vpsacme "$D/ca"
-cat > "$D/ca/req.cnf" <<'SELFRUN_EOF'
+cat > "$D/ca/req.cnf" <<'MUNICODE_EOF'
 [req]
 prompt=no
 distinguished_name=dn
@@ -140,16 +140,16 @@ subjectAltName=DNS:{host}
 basicConstraints=critical,CA:TRUE
 keyUsage=critical,keyCertSign,digitalSignature
 extendedKeyUsage=serverAuth
-SELFRUN_EOF
+MUNICODE_EOF
 ( umask 027; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve \\
     -nodes -days 2 -config "$D/ca/req.cnf" -keyout "$D/ca/directory.key" -out "$D/ca/directory.pem" 2>/dev/null )
 chgrp vpsacme "$D/ca/directory.key" && chmod 640 "$D/ca/directory.key" && chmod 644 "$D/ca/directory.pem"
-cat > "$D/pebble.json" <<'SELFRUN_EOF'
+cat > "$D/pebble.json" <<'MUNICODE_EOF'
 {config}
-SELFRUN_EOF
-cat > /etc/systemd/system/{dns_unit} <<'SELFRUN_EOF'
+MUNICODE_EOF
+cat > /etc/systemd/system/{dns_unit} <<'MUNICODE_EOF'
 [Unit]
-Description=Selfrun vps-sim test DNS (authoritative, exact A records)
+Description=Municode vps-sim test DNS (authoritative, exact A records)
 [Service]
 User=vpsacme
 Environment=DNS_RECORDS_FILE={d}/records.json DNS_BIND_ADDRESS={address} DNS_ZONE={zone}
@@ -158,10 +158,10 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 Restart=no
-SELFRUN_EOF
-cat > /etc/systemd/system/{pebble_unit} <<'SELFRUN_EOF'
+MUNICODE_EOF
+cat > /etc/systemd/system/{pebble_unit} <<'MUNICODE_EOF'
 [Unit]
-Description=Selfrun vps-sim Pebble (real challenge validation)
+Description=Municode vps-sim Pebble (real challenge validation)
 After={dns_unit}
 [Service]
 User=vpsacme
@@ -170,7 +170,7 @@ ExecStart={d}/pebble -config {d}/pebble.json -dnsserver {address}:53
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 Restart=no
-SELFRUN_EOF
+MUNICODE_EOF
 systemctl daemon-reload
 """.format(d=GUEST_DIR, zone=ZONE, host=ACME_HOSTNAME, config=pebble_config, address=address,
            dns_unit=DNS_UNIT, pebble_unit=PEBBLE_UNIT)

@@ -18,7 +18,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 
-PROTOCOL = "selfrun-lima-enroll-v1"
+PROTOCOL = "municode-lima-enroll-v1"
 USER = "simops"
 UID = 52161
 # Guest-local address on a dummy link where systemd-resolved also serves its
@@ -27,7 +27,7 @@ UID = 52161
 CONTAINER_RESOLVER = "169.254.53.53"
 RESOLVER_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 # Same path the scenario's test-ca-trust step uses on `r` and the seed target.
-TEST_CA_PATH = "/usr/local/share/ca-certificates/selfrun-vps-sim-test-root.crt"
+TEST_CA_PATH = "/usr/local/share/ca-certificates/municode-vps-sim-test-root.crt"
 _TEST_CA_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]{64,12000}-----END CERTIFICATE-----\n?")
 
 
@@ -182,7 +182,7 @@ def wait_for_final_enrollment(home, instance, state, timeout):
 
 def create_tag(secret):
     """Non-secret identifier of one create's enrollment secret."""
-    return hashlib.sha256(b"selfrun-vps-sim-create\n" + secret).hexdigest()[:16]
+    return hashlib.sha256(b"municode-vps-sim-create\n" + secret).hexdigest()[:16]
 
 
 def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None, test_ca=None):
@@ -194,7 +194,7 @@ import hashlib, hmac, json, pathlib, socket, sys, time
 
 final = sys.argv[1:] == ["final"]
 # Scoped to this create so a disk restored from a snapshot enrolls its new host key.
-done = pathlib.Path("/var/lib/selfrun-vps-sim/enrolled-" + {tag!r})
+done = pathlib.Path("/var/lib/municode-vps-sim/enrolled-" + {tag!r})
 if final or not done.exists():
     key = " ".join(pathlib.Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2])
     if final:
@@ -224,10 +224,10 @@ if final or not done.exists():
     boot_script = """\
 #!/bin/sh
 set -eu
-/usr/bin/python3 /var/lib/selfrun-vps-sim/enroll.py
+/usr/bin/python3 /var/lib/municode-vps-sim/enroll.py
 # Queued behind cloud-final, which runs user-data after this per-boot script.
-systemd-run --quiet --no-block --collect --unit=selfrun-vps-sim-final-enroll \\
-    --property=After=cloud-final.service /usr/bin/python3 /var/lib/selfrun-vps-sim/enroll.py final
+systemd-run --quiet --no-block --collect --unit=municode-vps-sim-final-enroll \\
+    --property=After=cloud-final.service /usr/bin/python3 /var/lib/municode-vps-sim/enroll.py final
 mkdir -p -m 700 /mnt/lima-cidata
 mount -o ro,mode=0700,dmode=0700,overriderockperm,exec,uid=0 /dev/disk/by-label/cidata /mnt/lima-cidata
 export LIMA_CIDATA_MNT=/mnt/lima-cidata
@@ -245,14 +245,14 @@ install -d -m 700 -o {user} -g {user} /home/{user}/.ssh
 printf %s '{public_key}' | base64 -d > /home/{user}/.ssh/authorized_keys
 chown {user}:{user} /home/{user}/.ssh/authorized_keys
 chmod 600 /home/{user}/.ssh/authorized_keys
-install -d -m 700 /var/lib/selfrun-vps-sim
-cat > /var/lib/selfrun-vps-sim/enroll.py <<'SELFRUN_ENROLL_EOF'
-{enrollment}SELFRUN_ENROLL_EOF
-chmod 600 /var/lib/selfrun-vps-sim/enroll.py
+install -d -m 700 /var/lib/municode-vps-sim
+cat > /var/lib/municode-vps-sim/enroll.py <<'MUNICODE_ENROLL_EOF'
+{enrollment}MUNICODE_ENROLL_EOF
+chmod 600 /var/lib/municode-vps-sim/enroll.py
 install -d -m 755 /var/lib/cloud/scripts/per-boot
-cat > /var/lib/cloud/scripts/per-boot/00-selfrun-lima <<'SELFRUN_BOOT_EOF'
-{boot_script}SELFRUN_BOOT_EOF
-chmod 700 /var/lib/cloud/scripts/per-boot/00-selfrun-lima
+cat > /var/lib/cloud/scripts/per-boot/00-municode-lima <<'MUNICODE_BOOT_EOF'
+{boot_script}MUNICODE_BOOT_EOF
+chmod 700 /var/lib/cloud/scripts/per-boot/00-municode-lima
 """.format(user=USER, uid=UID, public_key=public_key, enrollment=enrollment, boot_script=boot_script)
     if resolver is not None:
         address = str(ipaddress.IPv4Address(resolver["address"]))
@@ -266,35 +266,35 @@ chmod 700 /var/lib/cloud/scripts/per-boot/00-selfrun-lima
         hook += """\
 install -d -m 755 /etc/systemd/resolved.conf.d /etc/docker
 printf '[Resolve]\\nDNS={address}\\nDomains=~{domain}\\nDNSStubListenerExtra={stub}\\n' \\
-    > /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf
-cat > /etc/systemd/system/selfrun-vps-dns0.service <<'SELFRUN_DNS0_EOF'
+    > /etc/systemd/resolved.conf.d/50-municode-vps-sim.conf
+cat > /etc/systemd/system/municode-vps-dns0.service <<'MUNICODE_DNS0_EOF'
 [Unit]
-Description=Selfrun VPS simulator container resolver address
+Description=Municode VPS simulator container resolver address
 DefaultDependencies=no
 Before=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'ip link show selfrun-dns0 >/dev/null 2>&1 || ip link add selfrun-dns0 type dummy; ip address replace {stub}/32 dev selfrun-dns0; ip link set selfrun-dns0 up'
+ExecStart=/bin/sh -c 'ip link show municode-dns0 >/dev/null 2>&1 || ip link add municode-dns0 type dummy; ip address replace {stub}/32 dev municode-dns0; ip link set municode-dns0 up'
 [Install]
 WantedBy=multi-user.target
-SELFRUN_DNS0_EOF
-chmod 644 /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf /etc/systemd/system/selfrun-vps-dns0.service
+MUNICODE_DNS0_EOF
+chmod 644 /etc/systemd/resolved.conf.d/50-municode-vps-sim.conf /etc/systemd/system/municode-vps-dns0.service
 systemctl daemon-reload
-systemctl enable selfrun-vps-dns0.service >/dev/null 2>&1
-ip link show selfrun-dns0 >/dev/null 2>&1 || ip link add selfrun-dns0 type dummy
-ip address replace {stub}/32 dev selfrun-dns0
-ip link set selfrun-dns0 up
-/usr/bin/python3 - <<'SELFRUN_DOCKER_EOF'
+systemctl enable municode-vps-dns0.service >/dev/null 2>&1
+ip link show municode-dns0 >/dev/null 2>&1 || ip link add municode-dns0 type dummy
+ip address replace {stub}/32 dev municode-dns0
+ip link set municode-dns0 up
+/usr/bin/python3 - <<'MUNICODE_DOCKER_EOF'
 import json, os, pathlib
 path = pathlib.Path("/etc/docker/daemon.json")
 config = json.loads(path.read_text()) if path.exists() and path.read_text().strip() else {{}}
 config["dns"] = ["{stub}"]
-temporary = path.with_name("daemon.json.selfrun-vps-sim")
+temporary = path.with_name("daemon.json.municode-vps-sim")
 temporary.write_text(json.dumps(config, indent=2, sort_keys=True) + "\\n")
 os.chmod(temporary, 0o644)
 os.replace(temporary, path)
-SELFRUN_DOCKER_EOF
+MUNICODE_DOCKER_EOF
 systemctl --no-block try-reload-or-restart systemd-resolved.service || true
 systemctl --no-block try-restart docker.service || true
 """.format(address=address, domain=domain, stub=CONTAINER_RESOLVER)
@@ -367,7 +367,7 @@ def prepare_iso(home, instance, state, port, env):
         nocloud = {
             # A per-create suffix: a server restored under a reused instance name is a new
             # cloud-init instance, like a new Hetzner server created from a snapshot.
-            "instance-id": "selfrun-" + metadata["run_id"] + "-" + instance + "-" + create_tag(secret),
+            "instance-id": "municode-" + metadata["run_id"] + "-" + instance + "-" + create_tag(secret),
             "local-hostname": "lima-" + instance,
             "public-keys": public_keys,
         }

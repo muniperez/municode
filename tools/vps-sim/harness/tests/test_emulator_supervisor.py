@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""No-VM tests for the opt-in supervised emulator (#547). They start real
+"""No-VM tests for the opt-in supervised emulator. They start real
 detached service processes with the fake driver and always stop them."""
 
 import base64
@@ -47,7 +47,7 @@ def make_run(root, run_id=None):
 
 
 def save(store, manifest):
-    """Rewrite a manifest under its lock (#546 manifest transactions)."""
+    """Rewrite a manifest under its lock."""
     with store._manifest_lock(manifest["run_id"]):
         store._save_locked(manifest)
 

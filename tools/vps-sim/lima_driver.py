@@ -340,7 +340,7 @@ class LimaRun:
         self._closed = False
         self.test_resolver = None
         self.test_ca = None
-        # Set once VM lifecycle ownership moved to the supervised emulator process (#540/#547).
+        # Set once VM lifecycle ownership moved to the supervised emulator process.
         self._delegate_sink = None
 
     @property
@@ -630,8 +630,8 @@ class LimaRun:
             wrapper = self.home / "_bin" / "ssh"
             env["PATH"] = str(wrapper.parent) + os.pathsep + env["PATH"]
             env["SSH"] = shlex.quote(str(wrapper))
-            env["SELFRUN_LIMA_INSTANCE"] = wrapper_instance
-            env["SELFRUN_LIMA_PORT"] = str(port)
+            env["MUNICODE_LIMA_INSTANCE"] = wrapper_instance
+            env["MUNICODE_LIMA_PORT"] = str(port)
         else:
             env["SSH"] = "/usr/bin/ssh"
         return env
@@ -832,7 +832,7 @@ class LimaRun:
                     "ssh": {"localPort": 0, "loadDotSSHPubKeys": False, "forwardAgent": False,
                             "forwardX11": False, "forwardX11Trusted": False},
                     "propagateProxyEnv": False,
-                    "user": {"name": lima_seed.USER, "comment": "Selfrun simulator",
+                    "user": {"name": lima_seed.USER, "comment": "Municode simulator",
                              "uid": lima_seed.UID, "home": "/home/" + lima_seed.USER,
                              "shell": "/bin/bash", "passwordlessSudo": False},
                     "networks": [{"lima": self.network}],
@@ -1514,7 +1514,7 @@ class RunnerVm:
         self.instance = instance
         self.ipv4 = ipv4
         self.root_key = Path(root_key)
-        self.cli_path = RUNNER_DIR + "/bin/selfrun"
+        self.cli_path = RUNNER_DIR + "/bin/municode"
         self.cli_sha256 = None
         self.emulator_url = None
         self._forwards = []
@@ -1616,7 +1616,7 @@ class RunnerVm:
         argv = self.run.ssh_argv(self.instance, options=(
             "-T", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=3", "-R", spec,
-        )) + ["printf 'SELFRUN_FORWARD_READY\\n'; cat >/dev/null"]
+        )) + ["printf 'MUNICODE_FORWARD_READY\\n'; cat >/dev/null"]
         process = None
         with self.run._locked():
             marker = self.run.home / ".operation.json"
@@ -1659,7 +1659,7 @@ class RunnerVm:
                     ready.extend(data)
                     if len(ready) > 64:
                         break
-            if bytes(ready) != b"SELFRUN_FORWARD_READY\n" or process.poll() is not None:
+            if bytes(ready) != b"MUNICODE_FORWARD_READY\n" or process.poll() is not None:
                 raise DriverError("SSH reverse forward did not become ready")
         except BaseException:
             if process.poll() is None:
@@ -1733,7 +1733,7 @@ def start_runner(context, runner_cli, emulator_url=None):
 
 
 def create_run_driver(context, *, runner=None, limactl=None, enroller_factory=_EnrollmentServer):
-    """Create the #472 harness driver; the harness owns run teardown."""
+    """Create the harness driver; the harness owns run teardown."""
     from harness.runs import RunError
     try:
         run = LimaRun.from_context(context, runner=runner, limactl=limactl, enroller_factory=enroller_factory)

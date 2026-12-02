@@ -19,7 +19,12 @@ SCENARIOS = ("smoke",)
 
 
 def _scenarios():
-    from scenarios import registry  # beside the harness package (#474)
+    try:
+        from scenarios import registry  # beside the harness package, when present
+    except ModuleNotFoundError as error:
+        if error.name != "scenarios":
+            raise
+        return {}
     return registry()
 
 
@@ -136,7 +141,7 @@ def cmd_run(host: Host, args) -> int:
     components.require("scenario {}".format(args.scenario),
                        [components.LIMA_DRIVER, components.RUNNER_VM, components.DNS_ACME],
                        runner_cli=args.runner_cli, needs_cli=True, needs_routing=True)
-    raise components.ComponentUnavailable("scenario runner", ["#472 (later slice)"])
+    raise components.ComponentUnavailable("scenario runner", ["#366"])
 
 
 def _run_scenario(host: Host, args, module) -> int:
@@ -204,13 +209,13 @@ def _run_scenario(host: Host, args, module) -> int:
 def cmd_shell(host: Host, args) -> int:
     _require_run(host, args)
     components.require("shell", [components.RUNNER_VM])
-    raise components.ComponentUnavailable("runner shell", ["#472 (later slice)"])
+    raise components.ComponentUnavailable("runner shell", ["a later issue"])
 
 
 def cmd_proxy(host: Host, args) -> int:
     _require_run(host, args)
     components.require("browser proxy", [components.RUNNER_VM, components.DNS_ACME])
-    raise components.ComponentUnavailable("browser proxy", ["#472 (later slice)"])
+    raise components.ComponentUnavailable("browser proxy", ["a later issue"])
 
 
 def cmd_down(host: Host, args) -> int:
@@ -289,7 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("up", help="create an isolated run and start the simulator")
     p.add_argument("--isolation-only", action="store_true",
                    help="only create the run directory, LIMA_HOME and manifest (no VMs)")
-    p.add_argument("--runner-cli", help="Linux ARM64 Seed CLI built with EnableVpsSimulator=true (#468)")
+    p.add_argument("--runner-cli", help="Linux ARM64 Seed CLI built with EnableVpsSimulator=true (#360)")
     p.add_argument("--registry-disk-gib", type=int, default=0,
                    help="mount a run-scoped sparse APFS image of this size for registry storage")
     p.add_argument("--keep-on-failure", action="store_true")

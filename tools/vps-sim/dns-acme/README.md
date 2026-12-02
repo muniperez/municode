@@ -1,13 +1,13 @@
 # Test DNS and Pebble ACME fixture
 
-Test-only tooling for [#471](https://github.com/muniperez/selfrun/issues/471)
-and the [local VPS simulator](../../../docs/specs/local-vps-simulator.md). It
+Test-only tooling (ported from Selfrun; provenance in [../README.md](../README.md))
+for the [local VPS simulator](../../../docs/specs/local-vps-simulator.md). It
 needs Docker and an `openssl` CLI. Each run uses Python 3.9+ standard library
 code and these pinned images:
 
 - Pebble: `ghcr.io/letsencrypt/pebble@sha256:0c81f05d…` (image version label `2`)
 - Python: `docker.io/library/python@sha256:1e1f6334…` (3.13-alpine)
-- Control-plane Caddy: the `caddy` digest in `packaging/server/release.json`
+- Control-plane Caddy: the `caddy` digest in `packaging/release.json`
 
 ```sh
 # Start authoritative DNS + Pebble, then fetch the issuing root.
@@ -17,14 +17,14 @@ python3 -B tools/vps-sim/dns-acme/fixture.py up \
 python3 -B tools/vps-sim/dns-acme/fixture.py root --state .local/artifacts/vps-sim/dns-acme/RUN
 # Remove only this run's labelled containers and networks.
 python3 -B tools/vps-sim/dns-acme/fixture.py down --state .local/artifacts/vps-sim/dns-acme/RUN
-# Run the end-to-end check with the product Caddy overlay and pinned Caddy.
+# Run the end-to-end check with the packaged Caddyfile, test ACME options and pinned Caddy.
 python3 -B tools/vps-sim/dns-acme/fixture.py selftest
 ```
 
 ## Isolation and trust
 
 - Every run has a random `vpsdnsacme-…` ID. Its containers and networks carry
-  the `com.selfrun.vps-sim.dns-acme.run=<id>` label. Teardown removes only the
+  the `com.municode.vps-sim.dns-acme.run=<id>` label. Teardown removes only the
   recorded names that have that label. It never prunes and never matches
   resources by name pattern.
 - Both networks are Docker `--internal`. No ports are published. Host DNS,
@@ -33,7 +33,7 @@ python3 -B tools/vps-sim/dns-acme/fixture.py selftest
   `NXDOMAIN` for other names. It sends no AAAA records and does no recursion.
   Point application records at the application host, not the control plane.
 - Pebble validates real challenges (`PEBBLE_VA_ALWAYS_VALID` is never set).
-  `retryAfter` is 0 because the pinned Caddy v2.6.2 rejects Pebble's HTTP-date
+  `retryAfter` is 0 because some Caddy releases reject Pebble's HTTP-date
   `Retry-After`.
 - Pebble's management API exposes CA private keys. It listens only on the
   run's separate management network. A run-generated directory CA verifies its
@@ -52,29 +52,19 @@ python3 -B tools/vps-sim/dns-acme/fixture.py selftest
 
 ## Control-plane Caddy
 
-`local_source.py install --test-acme-directory … --test-acme-directory-ca …
---test-acme-directory-ca-sha256 …` adds the CA and overlay to the
-operator-pinned local-source bundle before its inventory is hashed. See
-[stateless seed](../../../docs/stateless-seed.md#simulator-only-test-acme-authority).
-`selftest` applies that product function to the real
-`packaging/server/bundle`. It checks with `caddy adapt` that the only issuer is
-the test ACME directory. Pinned Caddy then obtains certificates for the API and
-console through real HTTP-01 validation.
-
-## Application proxies: experimental
-
-The simulator-only worker path configures the test ACME directory and its
-directory CA in app-server cloud-init; the deployment script preserves the
-test Caddy global options. This is separate from the control-plane bundle.
-Live Mac runs `13314d` at `e582e66` and `d19b4e` at `954c5f5` passed the
-combined sleep/wake lifecycle, including app health and data checks over
-normal TLS. See
-[local-e2e status](../../../docs/local-e2e.md#local-e2e-scenarios).
+The simulator host install (#362) adds Caddy global `acme_ca` and
+`acme_ca_root` options for a test ACME directory and mounts its directory CA
+read-only. `selftest` applies the same global options to the packaged
+`packaging/bundle/Caddyfile` (`fixture.test_acme_caddyfile`). It checks with
+`caddy adapt` that the only issuer, including the gateway's on-demand policy,
+is the test ACME directory. Pinned Caddy then obtains certificates for the API
+and console through real HTTP-01 validation. It does not exercise the
+installer's rendering; that is covered by #362.
 
 ## Harness seam on the Lima network
 
 `seam.py: start_for_run(context)` runs the same `dns_server.py` and the pinned
-Pebble on the run's Lima user-v2 network, inside the runner VM `r` (#487). It
+Pebble on the run's Lima user-v2 network, inside the runner VM `r`. It
 creates no VM, so the manifest needs no new kind; `vps-sim down` removes the
 services with `r`. It requires `context.driver.run` and `context.runner`
 (`ipv4` plus `root(command, input_bytes=None, timeout=180, allowed=(0,))`), so
@@ -84,9 +74,9 @@ the harness must start the runner before this seam.
   Docker fixture), then the pinned `linux/arm64` manifest, then the binary,
   which is checked against a pinned SHA-256. It runs natively on arm64 with no
   Docker in the guest.
-- Both run as systemd units (`selfrun-vps-dns.service`,
-  `selfrun-vps-pebble.service`, user `vpsacme`, `Restart=no`) under
-  `/opt/selfrun-vps-dnsacme`. DNS listens on `RUNNER_IPV4:53` over UDP and
+- Both run as systemd units (`municode-vps-dns.service`,
+  `municode-vps-pebble.service`, user `vpsacme`, `Restart=no`) under
+  `/opt/municode-vps-dnsacme`. DNS listens on `RUNNER_IPV4:53` over UDP and
   TCP. The ACME directory listens on `RUNNER_IPV4:14000`. The management API
   listens only on the runner's `127.0.0.1:15000`. Do not reuse these ports on
   `r`.
@@ -101,15 +91,15 @@ the harness must start the runner before this seam.
   the ACME name cannot be overridden.
 - After start, the seam calls `LimaRun.set_test_resolver`. VMs created later
   get a private vendor-data boothook that writes the systemd-resolved
-  drop-in `/etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf`. The drop-in
+  drop-in `/etc/systemd/resolved.conf.d/50-municode-vps-sim.conf`. The drop-in
   sets `DNS=RUNNER_IPV4` and `Domains=~vps-sim.example.com`, so only the test
   zone is routed there. Host DNS and provider user-data are not changed. VMs
   created earlier are not affected.
 - `close()` clears the resolver for later VMs and stops both units.
 
 `lima_check.py --checkout MAIN_CHECKOUT --run` is the opt-in live check. It
-uses two VMs: `r` and one participant. Until #487's runner lands, it uses a
-stand-in `r` with the same interface. It checks guest-to-guest DNS over
+uses two VMs: a stand-in runner `r` with the seam's interface and one
+participant. It checks guest-to-guest DNS over
 53/udp+tcp, ACME on 14000, that management port 15000 is refused, a real
 HTTP-01 issuance through the participant's port 80, and HTTPS on the
 participant's port 443, verified with the issuing root and rejected with
@@ -118,8 +108,8 @@ invalidates the root. Evidence is written to the run directory as
 `dns-acme-live.json`.
 
 Docker containers in participant guests: Docker does not use the loopback
-stub, so the boothook also creates the dummy link `selfrun-dns0` with the
-address `169.254.53.53/32`, using a `selfrun-vps-dns0.service` unit for
+stub, so the boothook also creates the dummy link `municode-dns0` with the
+address `169.254.53.53/32`, using a `municode-vps-dns0.service` unit for
 reboots. It adds `DNSStubListenerExtra=169.254.53.53` and sets `"dns"` in
 `/etc/docker/daemon.json`, merging with any existing keys. The default bridge
 and compose networks (through `127.0.0.11`) then use the same zone-scoped
@@ -131,12 +121,9 @@ server instead of stopping at NXDOMAIN. The live Docker check of the dummy
 link is pending. An earlier attempt using a networkd `.netdev` did not create
 the link.
 
-Guest system trust for the issuing root is not handled by this seam. The
-scenario's `test-ca-trust` step installs it on `r` and the seed target and,
-through `LimaRun.set_test_ca`, configures provider VMs created afterwards.
-Live runs `13314d` at `e582e66` and `d19b4e` at `954c5f5` passed worker
-health verification with the experimental worker-container issuing-root trust
-fixture.
+Guest system trust for the issuing root is not handled by this seam. A
+scenario installs it on `r` and the seed target and, through
+`LimaRun.set_test_ca`, configures provider VMs created afterwards.
 
 ## Not verified here
 
@@ -144,6 +131,6 @@ The fixture runs on one Docker host. It does not prove the following:
 
 - guest-container resolver namespaces (Lima guest routing and guest
   `systemd-resolved` are covered by `lima_check.py`, not by this fixture)
-- an actual seeded Selfrun stack or browser flow
+- an actual seeded Municode stack or browser flow
 - application certificates
 - custom-domain DoH

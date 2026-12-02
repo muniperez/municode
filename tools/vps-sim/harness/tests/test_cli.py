@@ -44,7 +44,7 @@ class SeamTests(unittest.TestCase):
         with scratch_dir() as tmp:
             gaps = components.missing([components.LIMA_DRIVER, components.DNS_ACME], tools_dir=tmp,
                                       needs_cli=True, needs_routing=True)
-        self.assertEqual([issue for _, issue in gaps], ["#487", "#471", "#468", "#485"])
+        self.assertEqual([issue for _, issue in gaps], ["#359", "#359", "#360", "#362"])
 
     def test_present_module_without_seam_is_explicit(self):
         with scratch_dir() as tmp:
@@ -53,7 +53,7 @@ class SeamTests(unittest.TestCase):
             with self.assertRaises(components.ComponentUnavailable) as raised:
                 components.require("up", [components.LIMA_DRIVER], tools_dir=tmp)
         self.assertIn("lacks harness seam `create_run_driver`", str(raised.exception))
-        self.assertIn("depends on #487", str(raised.exception))
+        self.assertIn("depends on #359", str(raised.exception))
 
     def test_emulator_is_wired_to_the_supplied_driver(self):
         driver = FakeVmDriver()
@@ -92,8 +92,8 @@ class CliTests(unittest.TestCase):
     def test_skeleton_subcommands_report_dependencies(self):
         with mock.patch.object(cli, "_require_run", return_value={}), \
                 mock.patch.object(components, "TOOLS_DIR", self.root):
-            expectations = {("shell",): ["#487"], ("proxy",): ["#471", "#487"],
-                            ("run", "smoke"): ["#468", "#471", "#485", "#487"]}
+            expectations = {("shell",): ["#359"], ("proxy",): ["#359", "#359"],
+                            ("run", "smoke"): ["#360", "#359", "#362", "#359"]}
             for args, issues in expectations.items():
                 code, err = self.run_cli(*args, "--run-id", "abcdef")
                 self.assertEqual(code, cli.EXIT_NOT_IMPLEMENTED, err)
@@ -107,7 +107,7 @@ class CliTests(unittest.TestCase):
                 mock.patch.object(components, "TOOLS_DIR", self.root):
             code, err = self.run_cli("up")
         self.assertEqual(code, cli.EXIT_NOT_IMPLEMENTED)
-        self.assertIn("#487", err)
+        self.assertIn("#359", err)
         self.assertFalse(os.path.exists(os.path.join(self.root, ".local")))
 
     def test_up_stops_when_doctor_fails(self):

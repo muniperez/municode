@@ -14,7 +14,14 @@ from support import FakeHost, scratch_dir
 from harness import cli, runs
 from harness.checkout import Checkout
 from harness.system import Result
-from scenarios.framework import Closers, Scenario, Step
+
+try:
+    from scenarios.framework import Closers, Scenario, Step
+except ModuleNotFoundError as error:
+    if error.name not in ("scenarios", "scenarios.framework"):
+        raise
+    Closers = Scenario = Step = None
+NEEDS_SCENARIOS = unittest.skipIf(Scenario is None, "scenario framework (tools/vps-sim/scenarios) is not present")
 
 
 def receipt(operation_id, operation="restore", **changes):
@@ -260,6 +267,7 @@ for i in range(20):
         self.assertTrue(result.ok, result.failures)
         self.assertFalse(os.path.exists(self.run["run_dir"]["path"]))
 
+    @NEEDS_SCENARIOS
     def test_scenario_interrupt_keeps_all_closers_and_blocks_automatic_teardown(self):
         store, events = self.store, []
 
@@ -611,6 +619,7 @@ class GuardedGuestOperationTests(unittest.TestCase):
                          self.run_cli("guest-status", "--run-id", self.id))
         self.assertEqual(cli.EXIT_OK, self.run_cli("down", "--run-id", self.id)[0])
 
+    @NEEDS_SCENARIOS
     def test_scenario_timeout_keeps_collaborators_and_skips_automatic_teardown(self):
         store, events = self.store, []
 

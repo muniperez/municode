@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Opt-in supervised Hetzner emulator: start, attach, inspect and stop (#547).
+"""Opt-in supervised Hetzner emulator: start, attach, inspect and stop.
 
 `start` launches `emulator_service.py` as an independent, detached process that
 survives interruption of the scenario process. The process is bound to the run:

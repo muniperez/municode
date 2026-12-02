@@ -1,7 +1,12 @@
 # Hetzner API simulator: fake-driver foundation
 
-For the test-tier policy and the Mac quickstart, see
-[Test tiers and local end-to-end tests](../../docs/local-e2e.md).
+For the design, decisions and test tiers, see the
+[local VPS simulator spec](../../docs/specs/local-vps-simulator.md).
+
+Provenance: ported from the Selfrun local VPS simulator
+([muniperez/selfrun#559](https://github.com/muniperez/selfrun/pull/559),
+`tools/vps-sim` at `e49addba82a1861f62111790702860c1438a3560`) with Municode
+identifiers. Scenarios (`scenarios/`) are added separately (#366).
 
 This is a local, synthetic test double, not Hetzner or a provider qualification.
 It uses Python 3.9+ and the standard library only. The standalone entry point's
@@ -33,9 +38,9 @@ public key because seed needs to compare it.
 Use synthetic test material only; do not send real credentials or keys.
 Do not capture request headers or bodies in external proxies or test reports.
 
-Seed's endpoint override from #468 is compiled out by default. To use it,
+Seed's endpoint override (#360) is compiled out by default. To use it,
 build with `-p:EnableVpsSimulator=true` and set
-`SELFRUN_VPS_SIM_HETZNER_API` to the runner's literal-loopback `/v1/` URL. A
+`MUNICODE_VPS_SIM_HETZNER_API` to the runner's literal-loopback `/v1/` URL. A
 runner on another machine needs its own local port forward; a direct remote
 HTTP URL is refused. Signed/default CLI builds do not accept that override.
 
@@ -81,16 +86,15 @@ moving a Primary IP, creating a stopped VM, volumes, networks (including
 are **unsupported** (501),
 not simulated successes. The standalone fake CLI has no DNS, TLS, or real
 guest boot and SSH. An opt-in [experimental Mac Lima driver](LIMA.md) provides
-fresh guests and a runner; an experimental [combined product scenario](scenarios/README.md)
-passed twice on a Mac, not as provider qualification or broad reliability proof.
+fresh guests and a runner. Municode product scenarios are tracked in #366–#369
+and are not provider qualification.
 
 ## Supervised emulator (opt-in)
 
 By default a harness scenario serves the emulator from a thread of its own
 process (`components.start_emulator`), so interrupting the scenario loses the
 emulator and its in-memory state. For a guest operation that must outlive the
-scenario process (#540, #546), a scenario can opt in to a run-owned emulator
-process (#547):
+scenario process, a scenario can opt in to a run-owned emulator process:
 
 ```python
 from harness import components
@@ -139,7 +143,7 @@ identity or `ps` result raises `SupervisorError` without marking loss. `close()`
 on the handle only detaches. `vps-sim down` stops it through the existing
 `process` record (`SIGTERM`; the service finishes in-flight driver work first).
 
-Integration seam for #540 and #546: require
+Integration seam for guarded guest operations and manifest transactions: require
 `supervised_emulator_status(context)["status"] == "ready"` with empty
 `unsettled` before starting or tearing down a guarded guest operation, and
 treat `lost`, `unverifiable` and `stopped-unsettled` as unresolved. The status
@@ -168,7 +172,7 @@ run's harness-owned `LimaRun` (from `components.create_driver`) to the service:
   same home, `.owner.json` (`manager: "harness"`, this harness run and driver
   run ID) and the run's recorded `lima-network`. It records through the
   harness `RunStore` in its own process, so instance generations, deletion
-  receipts and the Lima `flock` are shared with `vps-sim down` (#546).
+  receipts and the Lima `flock` are shared with `vps-sim down`.
 - `set_test_ca` and `set_test_resolver` on the delegated run validate locally
   and forward the change to `POST /__vps-sim/supervisor/lima-config`, signed
   with the instance secret and a strictly increasing sequence.
@@ -273,7 +277,7 @@ from another run. Derive host-resource names and paths from safe, run-scoped
 identifiers, not from untrusted API names or shell interpolation. This
 in-memory API does not provide that persistence; do not attach a real VM
 driver without a separate lifecycle/recovery harness. The experimental Lima
-driver uses the manifest-owned #472 context, as described in [LIMA.md](LIMA.md).
+driver uses the manifest-owned harness context, as described in [LIMA.md](LIMA.md).
 Stopping the standalone
 fake process closes its listener and discards its state; closing an embedded
 listener does not delete VMs or clear a retained driver instance. After starting
@@ -285,27 +289,10 @@ driver calls must not be abandoned while mutating a VM.
 
 ```sh
 python3 -B -m unittest discover -s tools/vps-sim/tests -p 'test_*.py'
-mkdir -p .local/artifacts/vps-sim/tmp
-export TMPDIR="$PWD/.local/artifacts/vps-sim/tmp"
-export DOTNET_CLI_HOME="$PWD/.local/artifacts/vps-sim/dotnet-home"
-dotnet build modules/tests/Selfrun.Worker.Tests/Selfrun.Worker.Tests.csproj \
-  --configuration Release --artifacts-path "$PWD/.local/artifacts/vps-sim/dotnet" --no-restore -m:1 &&
-dotnet test modules/tests/Selfrun.Worker.Tests/Selfrun.Worker.Tests.csproj \
-  --configuration Release --artifacts-path "$PWD/.local/artifacts/vps-sim/dotnet" \
-  --no-build --filter FullyQualifiedName~VpsSimHetznerContractTests \
-  --results-directory "$PWD/.local/artifacts/vps-sim/test-results"
+python3 -B -m unittest discover -s tools/vps-sim/harness/tests -t tools/vps-sim/harness/tests
+python3 -B -m unittest discover -s tools/vps-sim/dns-acme -p 'test_*.py'
 ```
 
-If the build reports missing `project.assets.json`, run the restore below and
-then rerun the build and tests above:
-
-```sh
-dotnet restore modules/tests/Selfrun.Worker.Tests/Selfrun.Worker.Tests.csproj \
-  --artifacts-path "$PWD/.local/artifacts/vps-sim/dotnet"
-```
-
-The .NET tests invoke the real worker client and the real seed provider against
-the loopback server. A test-only message handler forwards seed requests to
-loopback after checking their original HTTPS origin; it never performs an
-external provider request. Both seed catalog availability branches and owned
-resource cleanup are exercised.
+The suites need no VM, network or provider account and write scratch files only
+under `.local/artifacts/vps-sim/`. The .NET contract tests that run the real
+worker client and seed provider against this emulator are tracked in #364.

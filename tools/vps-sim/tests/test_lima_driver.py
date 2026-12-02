@@ -29,7 +29,7 @@ from hetzner import ApiError, HetznerSimulator
 from harness.components import RunContext
 from harness.runs import RunError
 
-# Synthetic self-signed public certificate (CN "Selfrun VPS simulator synthetic test root");
+# Synthetic self-signed public certificate (CN "Municode VPS simulator synthetic test root");
 # its private key was discarded at generation and is not needed.
 TEST_CA_PEM = b"""\
 -----BEGIN CERTIFICATE-----
@@ -1206,16 +1206,16 @@ class LimaDriverTests(unittest.TestCase):
     def make_runner(self):
         context, records = self.harness_context()
         context.driver = driver.create_run_driver(context, runner=self.runner, enroller_factory=FakeEnrollment)
-        cli = self.root / ".local" / "artifacts" / "selfrun-linux-arm64"
+        cli = self.root / ".local" / "artifacts" / "municode-linux-arm64"
         image = bytearray(64)
         image[:7] = b"\x7fELF\x02\x01\x01"
         image[16:18] = (2).to_bytes(2, "little")
         image[18:20] = (183).to_bytes(2, "little")
         cli.write_bytes(image)
         with mock.patch.object(driver.RunnerVm, "upload", return_value="reviewed-sha256") as upload, \
-             mock.patch.object(driver.RunnerVm, "check", return_value="selfrun test"):
+             mock.patch.object(driver.RunnerVm, "check", return_value="municode test"):
             runner = driver.start_runner(context, cli, "http://127.0.0.1:2345/v1/")
-        upload.assert_called_once_with(bytes(image), driver.RUNNER_DIR + "/bin/selfrun", mode="0700")
+        upload.assert_called_once_with(bytes(image), driver.RUNNER_DIR + "/bin/municode", mode="0700")
         return context, records, runner
 
     def test_reserved_runner_is_pinned_and_not_a_provider_vm(self):
@@ -1281,7 +1281,7 @@ class LimaDriverTests(unittest.TestCase):
         data = b"synthetic upload payload"
         digest = hashlib.sha256(data).hexdigest()
         with mock.patch.object(runner, "sh", return_value=driver.CommandResult(0, digest + "  file\n")) as command:
-            self.assertEqual(digest, runner.upload(data, driver.RUNNER_DIR + "/bin/selfrun", mode="0700"))
+            self.assertEqual(digest, runner.upload(data, driver.RUNNER_DIR + "/bin/municode", mode="0700"))
         self.assertEqual(data, command.call_args.kwargs["input_bytes"])
         self.assertNotIn(data.decode(), command.call_args.args[0])
         for remote, mode in (("/etc/passwd", "0600"), (driver.RUNNER_DIR + "/../escape", "0600"),
@@ -1290,7 +1290,7 @@ class LimaDriverTests(unittest.TestCase):
                 runner.upload(data, remote, mode=mode)
         with mock.patch.object(runner, "sh", return_value=driver.CommandResult(0, "wrong")):
             with self.assertRaises(driver.DriverError):
-                runner.upload(data, driver.RUNNER_DIR + "/bin/selfrun")
+                runner.upload(data, driver.RUNNER_DIR + "/bin/municode")
 
     def test_reverse_forward_is_recorded_before_return_and_loopback_only(self):
         _, records, runner = self.make_runner()
@@ -1298,7 +1298,7 @@ class LimaDriverTests(unittest.TestCase):
 
         def fake_ssh(argv, **kwargs):
             return real_popen([sys.executable, "-c",
-                               "import sys; print('SELFRUN_FORWARD_READY', flush=True); sys.stdin.buffer.read()"],
+                               "import sys; print('MUNICODE_FORWARD_READY', flush=True); sys.stdin.buffer.read()"],
                               **kwargs)
 
         with mock.patch.object(driver.subprocess, "Popen", side_effect=fake_ssh):
@@ -1359,7 +1359,7 @@ class _StoreHost:
 
 
 class DelegatedLimaTests(unittest.TestCase):
-    """Lima ownership handed to the supervised emulator process (#547 with the Lima driver)."""
+    """Lima ownership handed to the supervised emulator process."""
 
     setUpClass = classmethod(LimaDriverTests.setUpClass.__func__)
     tearDownClass = classmethod(LimaDriverTests.tearDownClass.__func__)
@@ -1828,10 +1828,10 @@ class LimaSeedTests(unittest.TestCase):
         hook = base64.b64decode(routed.split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
         self.assertNotIn("resolved.conf.d", plain)
         self.assertIn("DNS=192.168.167.5\\nDomains=~vps-sim.example.com\\nDNSStubListenerExtra=169.254.53.53\\n", hook)
-        self.assertIn("ip link add selfrun-dns0 type dummy", hook)
-        self.assertIn("ip address replace 169.254.53.53/32 dev selfrun-dns0", hook)
-        self.assertIn("systemctl enable selfrun-vps-dns0.service", hook)
-        merge = hook.split("<<'SELFRUN_DOCKER_EOF'\n")[1].split("SELFRUN_DOCKER_EOF")[0]
+        self.assertIn("ip link add municode-dns0 type dummy", hook)
+        self.assertIn("ip address replace 169.254.53.53/32 dev municode-dns0", hook)
+        self.assertIn("systemctl enable municode-vps-dns0.service", hook)
+        merge = hook.split("<<'MUNICODE_DOCKER_EOF'\n")[1].split("MUNICODE_DOCKER_EOF")[0]
         daemon = self.base / "etc-docker"
         daemon.mkdir()
         (daemon / "daemon.json").write_text('{"log-driver": "local", "dns": ["8.8.8.8"]}')
@@ -1902,12 +1902,12 @@ class LimaSeedTests(unittest.TestCase):
         try:
             vendor = lima_seed.vendor_data(self.run_id, self.instance_id, server.port, self.secret, public_key(1)).decode()
             hook = base64.b64decode(vendor.split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
-            boot = hook.split("<<'SELFRUN_BOOT_EOF'\n")[1].split("SELFRUN_BOOT_EOF")[0]
+            boot = hook.split("<<'MUNICODE_BOOT_EOF'\n")[1].split("MUNICODE_BOOT_EOF")[0]
             self.assertLess(boot.index("enroll.py\n"), boot.index("--property=After=cloud-final.service"))
             self.assertLess(boot.index("enroll.py final"), boot.index("exec /mnt/lima-cidata/boot.sh"))
-            script = hook.split("<<'SELFRUN_ENROLL_EOF'\n")[1].split("SELFRUN_ENROLL_EOF")[0]
+            script = hook.split("<<'MUNICODE_ENROLL_EOF'\n")[1].split("MUNICODE_ENROLL_EOF")[0]
             script = (script.replace("/etc/ssh/ssh_host_ed25519_key.pub", str(guest / "key.pub"))
-                      .replace("/var/lib/selfrun-vps-sim/", str(guest) + "/")
+                      .replace("/var/lib/municode-vps-sim/", str(guest) + "/")
                       .replace("host.lima.internal", "127.0.0.1"))
             (guest / "enroll.py").write_text(script)
             for key, argv in ((public_key(1), []), (public_key(3), ["final"])):
@@ -1925,8 +1925,8 @@ class LimaSeedTests(unittest.TestCase):
         self.assertFalse((self.state / "verified").exists())
 
     def test_wrapper_pins_authenticated_key_before_lima_options(self):
-        env = {"LIMA_HOME": str(self.base), "SELFRUN_LIMA_INSTANCE": self.instance_id,
-               "SELFRUN_LIMA_PORT": "1234"}
+        env = {"LIMA_HOME": str(self.base), "MUNICODE_LIMA_INSTANCE": self.instance_id,
+               "MUNICODE_LIMA_PORT": "1234"}
         argv = ["wrapper", "-o", "StrictHostKeyChecking=no", "127.0.0.1"]
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(sys, "argv", argv), \

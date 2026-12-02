@@ -291,8 +291,8 @@ class HetznerHttpTests(HttpTestCase):
         self.assertEqual(["nbg1"], [item["name"] for item in body["locations"]])
 
     def test_key_inventory_pagination_filters_and_duplicates(self):
-        one = self.key(1, labels={"selfrun-seed": "op-one", "managed-by": "selfrun"})
-        self.key(2, labels={"selfrun-seed": "op-two"})
+        one = self.key(1, labels={"municode-seed": "op-one", "managed-by": "municode"})
+        self.key(2, labels={"municode-seed": "op-two"})
         self.key(3, labels={"other": "value"})
         listed = self.list_all("/v1/ssh_keys", "ssh_keys")
         self.assertEqual([1, 2, 3], [key["id"] for key in listed])
@@ -301,7 +301,7 @@ class HetznerHttpTests(HttpTestCase):
         self.assertEqual((200, [], 3, None), (status, beyond["ssh_keys"],
                          beyond["meta"]["pagination"]["previous_page"],
                          beyond["meta"]["pagination"]["next_page"]))
-        query = urlencode({"name": "key-1", "label_selector": "selfrun-seed=op-one,managed-by"})
+        query = urlencode({"name": "key-1", "label_selector": "municode-seed=op-one,managed-by"})
         status, body = self.request("GET", "/v1/ssh_keys?" + query)
         self.assertEqual(200, status)
         self.assertEqual([one["id"]], [item["id"] for item in body["ssh_keys"]])
@@ -319,17 +319,17 @@ class HetznerHttpTests(HttpTestCase):
         self.assert_error("GET", "/v1/ssh_keys/1", 404, "not_found")
 
     def test_seed_create_get_delete_preserves_ownership_and_driver_inputs(self):
-        key = self.key(5, name="mc-seed-op-1", labels={"selfrun-seed": "op-1"})
+        key = self.key(5, name="mc-seed-op-1", labels={"municode-seed": "op-1"})
         data = "#cloud-config\nsynthetic:\n  utf8: 雪\n  nul: \u0000"
         created = self.server_create("mc-seed-op-1", ssh_keys=[key["id"]],
-                                     labels={"selfrun-seed": "op-1"}, user_data=data)
+                                     labels={"municode-seed": "op-1"}, user_data=data)
         self.assertEqual((1, "initializing", {"id": 1, "ip": "198.18.0.1", "blocked": False}),
                          (created["server"]["id"], created["server"]["status"], created["server"]["public_net"]["ipv4"]))
         self.assertEqual(("create_server", "running", 0), (created["action"]["command"],
                          created["action"]["status"], created["action"]["progress"]))
         server = self.request("GET", "/v1/servers/1")[1]["server"]
         self.assertEqual((1, "running"), (server["id"], server["status"]))
-        self.assertEqual({"selfrun-seed": "op-1"}, server["labels"])
+        self.assertEqual({"municode-seed": "op-1"}, server["labels"])
         self.assertEqual("fsn1", server["location"]["name"])
         self.assertEqual("cx23", server["server_type"]["name"])
         self.assertEqual(1001, server["image"]["id"])
@@ -356,7 +356,7 @@ class HetznerHttpTests(HttpTestCase):
         for path in ("/v1/actions/1", "/v1/servers/actions/1"):
             self.assertEqual((200, {"action": action}), self.request("GET", path))
 
-        other = self.server_create("foreign", labels={"selfrun-seed": "op-2"})["server"]
+        other = self.server_create("foreign", labels={"municode-seed": "op-2"})["server"]
         status, deleted = self.request("DELETE", "/v1/servers/1")
         self.assertEqual(200, status)
         self.assertEqual(("delete_server", "success"), (deleted["action"]["command"], deleted["action"]["status"]))
@@ -368,10 +368,10 @@ class HetznerHttpTests(HttpTestCase):
         self.assertEqual((204, None), self.request("DELETE", "/v1/ssh_keys/1"))
 
     def test_server_name_label_selectors_and_filtered_pagination(self):
-        self.server_create("owned-one", labels={"managed-by": "selfrun", "env": "prod", "owner": "one"})
-        self.server_create("owned-two", labels={"managed-by": "selfrun", "env": "stage", "owner": "two"})
+        self.server_create("owned-one", labels={"managed-by": "municode", "env": "prod", "owner": "one"})
+        self.server_create("owned-two", labels={"managed-by": "municode", "env": "stage", "owner": "two"})
         self.server_create("foreign", labels={"managed-by": "external", "retired": "yes"})
-        selector = "managed-by=selfrun,env in (prod,stage),!retired"
+        selector = "managed-by=municode,env in (prod,stage),!retired"
         query = urlencode({"label_selector": selector, "per_page": 1, "page": 1})
         status, first = self.request("GET", "/v1/servers?" + query)
         self.assertEqual(200, status)
@@ -386,7 +386,7 @@ class HetznerHttpTests(HttpTestCase):
         for selector, names in (
             ("owner!=one", ["owned-two", "foreign"]),
             ("env notin (prod,stage)", ["foreign"]),
-            ("managed-by==selfrun,owner=two", ["owned-two"]),
+            ("managed-by==municode,owner=two", ["owned-two"]),
         ):
             status, body = self.request("GET", "/v1/servers?" + urlencode({"label_selector": selector}))
             self.assertEqual(200, status)
@@ -552,12 +552,12 @@ class HetznerHttpTests(HttpTestCase):
 
         driver = AmbiguousDriver()
         self.server.simulator.driver = driver
-        payload = create_payload("uncertain", labels={"selfrun-seed": "op"})
-        _, action = self.create_action("uncertain", labels={"selfrun-seed": "op"})
+        payload = create_payload("uncertain", labels={"municode-seed": "op"})
+        _, action = self.create_action("uncertain", labels={"municode-seed": "op"})
         self.assertEqual(("error", "action_failed"), (action["status"], action["error"]["code"]))
         status, found = self.request("GET", "/v1/servers?name=uncertain")
         self.assertEqual(200, status)
-        self.assertEqual((1, {"selfrun-seed": "op"}),
+        self.assertEqual((1, {"municode-seed": "op"}),
                          (found["servers"][0]["id"], found["servers"][0]["labels"]))
         self.assert_error("POST", "/v1/servers", 409, "uniqueness_error", body=payload)
         self.assertEqual(200, self.request("DELETE", "/v1/servers/1")[0])
@@ -733,7 +733,7 @@ class HetznerHttpTests(HttpTestCase):
 
 
 class HetznerLifecycleAndFaultTests(HttpTestCase):
-    """Sleep/wake API surface (#475) and the test-only fault control surface (#469)."""
+    """Sleep/wake API surface and the test-only fault control surface."""
 
     def test_observing_a_create_that_fails_concurrently_does_not_crash(self):
         jobs = []
@@ -847,21 +847,21 @@ class HetznerLifecycleAndFaultTests(HttpTestCase):
         self.assert_error("POST", "/v1/servers/2/actions/poweroff", 501, "unsupported_operation")
 
     def test_sleep_and_wake_retain_the_address_and_restore_from_snapshot(self):
-        self.server_create("sleeper", labels={"selfrun-env": "e1"})
+        self.server_create("sleeper", labels={"municode-env": "e1"})
         ip_id = self.request("GET", "/v1/servers/1")[1]["server"]["public_net"]["ipv4"]["id"]
         self.action("/v1/servers/1/actions/shutdown")
         snapshot = self.action("/v1/servers/1/actions/create_image",
-                               {"type": "snapshot", "description": "sleep", "labels": {"selfrun-env": "e1"}})
+                               {"type": "snapshot", "description": "sleep", "labels": {"municode-env": "e1"}})
         image_id = snapshot["image"]["id"]
         self.assertEqual(("snapshot", "success"), (snapshot["image"]["type"], snapshot["action"]["status"]))
         image = self.request("GET", "/v1/images/{}".format(image_id))[1]["image"]
-        self.assertEqual(("available", {"selfrun-env": "e1"}, 10.0, 40, {"id": 1, "name": "sleeper"}),
+        self.assertEqual(("available", {"municode-env": "e1"}, 10.0, 40, {"id": 1, "name": "sleeper"}),
                          (image["status"], image["labels"], image["image_size"], image["disk_size"],
                           image["created_from"]))
         listed = self.list_all("/v1/images?type=snapshot", "images")
         self.assertEqual([image_id], [item["id"] for item in listed])
         self.assertEqual([image_id], [item["id"] for item in self.request(
-            "GET", "/v1/images?type=snapshot&label_selector=selfrun-env%3De1")[1]["images"]])
+            "GET", "/v1/images?type=snapshot&label_selector=municode-env%3De1")[1]["images"]])
         self.assertTrue(all(item["type"] == "system" for item in self.list_all("/v1/images?type=system", "images")))
         self.assert_error("DELETE", "/v1/images/1001", 403, "forbidden")
 
@@ -877,10 +877,10 @@ class HetznerLifecycleAndFaultTests(HttpTestCase):
             "bad-ip", public_net={"enable_ipv4": True, "enable_ipv6": False, "ipv4": 99}))
         self.assert_error("POST", "/v1/servers", 400, "invalid_input", body=create_payload(
             "wrong-arch", server_type="cax11", image=str(image_id)))
-        woke = self.server_create("sleeper-restored", image=str(image_id), labels={"selfrun-restore-operation": "w1"},
+        woke = self.server_create("sleeper-restored", image=str(image_id), labels={"municode-restore-operation": "w1"},
                                   public_net={"enable_ipv4": True, "enable_ipv6": False, "ipv4": ip_id})
         self.assertEqual((image_id, "snapshot"), (woke["server"]["image"]["id"], woke["server"]["image"]["type"]))
-        server = self.request("GET", "/v1/servers?label_selector=selfrun-restore-operation%3Dw1")[1]["servers"][0]
+        server = self.request("GET", "/v1/servers?label_selector=municode-restore-operation%3Dw1")[1]["servers"][0]
         self.assertEqual(("running", ip_id, "198.18.0.1"), (server["status"], server["public_net"]["ipv4"]["id"],
                                                              server["public_net"]["ipv4"]["ip"]))
         request = self.driver.inspect_request(server["id"])

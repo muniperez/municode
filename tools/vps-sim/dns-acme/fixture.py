@@ -10,7 +10,6 @@ against this run's directory CA and is bound to the exact Pebble container start
 
 import argparse
 import hashlib
-import importlib.util
 import ipaddress
 import json
 import os
@@ -27,11 +26,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 PEBBLE_IMAGE = "ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef"
 PYTHON_IMAGE = "docker.io/library/python@sha256:1e1f6334529d1fb26a2ef619d7cffb30a7c7d7cc1cc7338ebee283a58d1aeaca"
-LABEL = "com.selfrun.vps-sim.dns-acme.run"
+LABEL = "com.municode.vps-sim.dns-acme.run"
 RUN_ID = re.compile(r"vpsdnsacme-[0-9a-f]{12}")
 HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 ACME_PORT, MANAGEMENT_PORT = 14000, 15000
 DEFAULT_STATE_ROOT = ROOT / ".local/artifacts/vps-sim/dns-acme"
+TEST_ACME_FILE = "municode-test-acme-directory-ca.pem"
+CADDY_TEST_ACME_PATH = "/etc/caddy/" + TEST_ACME_FILE
 
 
 class FixtureError(RuntimeError):
@@ -271,18 +272,16 @@ def down(state):
     return {"removed": True, "runId": run.run_id}
 
 
-def module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    value = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(value)
-    return value
+def test_acme_caddyfile(caddyfile, directory, ca_path):
+    """Add the test ACME issuer to the packaged Caddyfile's global options, as the simulator install overlay does."""
+    require(caddyfile.startswith(b"{\n") and b"acme_ca" not in caddyfile,
+            "Packaged Caddy global options changed; review the test ACME overlay.")
+    return b"{\n\tacme_ca " + directory.encode() + b"\n\tacme_ca_root " + ca_path.encode() + b"\n" + caddyfile[2:]
 
 
 def selftest(state_root):
     """Product control-plane Caddy overlay + pinned Caddy + real ACME validation inside this fixture."""
-    local = module("fixture_local_source", ROOT / "scripts/self-hosting/local_source.py")
-    release = module("fixture_release", ROOT / "scripts/server-release/release.py")
-    caddy_image = json.loads((ROOT / "packaging/server/release.json").read_text())["dependencies"]["caddy"]
+    caddy_image = json.loads((ROOT / "packaging/release.json").read_text())["images"]["caddy"]
     console, app = "console.vps-sim.example.com", "web.apps.vps-sim.example.com"
     api = "api." + console
     results = []
@@ -305,19 +304,23 @@ def selftest(state_root):
         options = argparse.Namespace(test_acme_directory=run.meta["pebble"]["directory"],
                                      test_acme_directory_ca=run.state / "directory-ca.pem",
                                      test_acme_directory_ca_sha256=run.meta["directoryCa"]["sha256"])
-        files, value = release.payload_files(ROOT / "packaging/server/bundle"), {}
-        local.apply_test_acme(files, value, local.test_acme_input(options), release)
-        mount = f"/etc/caddy/{release.TEST_ACME_FILE}"
-        check("product overlay mounts directory CA read-only",
-              f"./{release.TEST_ACME_FILE}:{mount}:ro".encode() in files["compose.yml"])
+        caddyfile = test_acme_caddyfile((ROOT / "packaging/bundle/Caddyfile").read_bytes(),
+                                        options.test_acme_directory, CADDY_TEST_ACME_PATH)
         caddy_dir = run.state / "caddy"
-        for directory in (caddy_dir, caddy_dir / "data", caddy_dir / "config"):
+        for directory in (caddy_dir, caddy_dir / "data", caddy_dir / "config", caddy_dir / "dashboard"):
             directory.mkdir(mode=0o700, exist_ok=True)
-        (caddy_dir / "Caddyfile").write_bytes(files["Caddyfile"])
-        (caddy_dir / release.TEST_ACME_FILE).write_bytes(files[release.TEST_ACME_FILE])
+        (caddy_dir / "Caddyfile").write_bytes(caddyfile)
+        (caddy_dir / "dashboard" / "index.html").write_bytes(b"<!doctype html><title>vps-sim fixture</title>\n")
+        shutil.copyfile(options.test_acme_directory_ca, caddy_dir / TEST_ACME_FILE)
+        for path in (caddy_dir, caddy_dir / "dashboard"):
+            path.chmod(0o755)
+        for path in (caddy_dir / "Caddyfile", caddy_dir / "dashboard" / "index.html", caddy_dir / TEST_ACME_FILE):
+            path.chmod(0o644)
         caddy_mounts = ["-e", f"API_HOSTNAME={api}", "-e", f"CONSOLE_HOSTNAME={console}",
+                        "-e", f"API_URL=https://{api}", "-e", "MUNICODE_GATEWAY_DOMAIN=apps.vps-sim.example.com",
                         "-v", f"{caddy_dir / 'Caddyfile'}:/etc/caddy/Caddyfile:ro",
-                        "-v", f"{caddy_dir / release.TEST_ACME_FILE}:{mount}:ro"]
+                        "-v", f"{caddy_dir / 'dashboard'}:/srv/municode-dashboard:ro",
+                        "-v", f"{caddy_dir / TEST_ACME_FILE}:{CADDY_TEST_ACME_PATH}:ro"]
         adapted = run.container("caddy-adapt", "--network", "none", *caddy_mounts, caddy_image,
                                 "caddy", "adapt", "--config", "/etc/caddy/Caddyfile", detach=False)
         run.meta["containers"].remove(run.name("caddy-adapt"))
@@ -325,8 +328,8 @@ def selftest(state_root):
         issuers = [issuer for policy in policies for issuer in policy["issuers"]]
         check("adapted Caddy uses only the test ACME issuer (no public CA fallback)",
               issuers and all(issuer == {"module": "acme", "ca": options.test_acme_directory,
-                                         "trusted_roots_pem_files": [mount]} for issuer in issuers)
-              and sorted(subject for policy in policies for subject in policy["subjects"]) == [api, console],
+                                         "trusted_roots_pem_files": [CADDY_TEST_ACME_PATH]} for issuer in issuers)
+              and sorted(subject for policy in policies for subject in policy.get("subjects", [])) == [api, console],
               issuers)
 
         run.container("backend", "--network", acme_network, "--network-alias", "api", "--network-alias", "dashboard",

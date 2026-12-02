@@ -1132,7 +1132,7 @@ class RunStore:
     SUPERVISED_STOP_TIMEOUT = 600.0
 
     def _stop_supervised_emulator(self, manifest: Mapping, resource: Mapping) -> None:
-        """Stop the run's supervised emulator (#547) with a verified SIGTERM only.
+        """Stop the run's supervised emulator with a verified SIGTERM only.
 
         It may be finishing provider or Lima work, so it is never SIGKILLed: an unresolved
         guest operation, an unverifiable identity or a stop timeout leaves it running and

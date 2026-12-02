@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""Run-owned Hetzner emulator in an independent process (#547).
+"""Run-owned Hetzner emulator in an independent process.
 
 Launched only by `harness/emulator_supervisor.py`. The process detaches into its
 own session so interrupting the scenario process does not stop it. It holds an
@@ -54,7 +54,7 @@ def _fake_driver(directory: str, run_id: str):
 
 def _lima_driver(directory: str, run_id: str):
     """Attach to the run's delegated harness Lima home; manifest writes go through the
-    harness `RunStore` (flock transactions, generations and deletion receipts, #546)."""
+    harness `RunStore` (flock transactions, generations and deletion receipts)."""
     from harness.checkout import Checkout
     from harness.components import RunContext
     from harness.runs import RunStore

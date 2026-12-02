@@ -23,6 +23,9 @@ def healthy(**overrides):
         ("/usr/bin/openssl", "version"): Result(0, "LibreSSL 3.3.6\n"),
         ("/opt/homebrew/opt/openssl@3/bin/openssl", "version"): Result(0, "OpenSSL 3.6.4 25 Aug 2026\n"),
         ("/usr/local/bin/docker", "version"): Result(0, "linux/arm64 29.8.2\n"),
+        ("/usr/local/bin/docker", "buildx", "version"): Result(0, "github.com/docker/buildx v0.30.1 abc\n"),
+        ("/usr/local/share/dotnet/dotnet", "--version"): Result(0, "10.0.100\n"),
+        ("/opt/homebrew/bin/node", "--version"): Result(0, "v22.21.0\n"),
         ("git", "-C", SHORT_ROOT, "rev-parse"): Result(0, SHORT_ROOT + "\n"),
         ("git", "-C", SHORT_ROOT, "check-ignore"): Result(0),
         ("df", "-P"): Result(0, "Filesystem 512-blocks Used Available Capacity Mounted on\n"
@@ -31,7 +34,8 @@ def healthy(**overrides):
     handlers.update(overrides.pop("handlers", {}))
     which = {"python3": "/usr/bin/python3", "python3.13": "/opt/homebrew/bin/python3.13",
              "limactl": "/opt/homebrew/bin/limactl", "openssl": "/usr/bin/openssl",
-             "docker": "/usr/local/bin/docker"}
+             "docker": "/usr/local/bin/docker", "dotnet": "/usr/local/share/dotnet/dotnet",
+             "node": "/opt/homebrew/bin/node"}
     which.update(overrides.pop("which", {}))
     executables = {"/usr/bin/python3", "/opt/homebrew/bin/python3.13", "/opt/homebrew/opt/openssl@3/bin/openssl"}
     executables = overrides.pop("executables", executables)
@@ -54,7 +58,7 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(check(report, "openssl").status, doctor.WARN)
         self.assertIn("103 bytes", check(report, "socket paths").detail)
 
-    def test_only_python39_fails(self):
+    def test_only_python_below_311_fails(self):
         host = healthy(which={"python3.13": None}, executables={"/usr/bin/python3"})
         report = doctor.run_doctor(host, SHORT_ROOT)
         self.assertEqual(check(report, "python").status, doctor.FAIL)
@@ -78,6 +82,22 @@ class DoctorTests(unittest.TestCase):
         for name in ("lima", "docker", "virtualization"):
             self.assertEqual(check(report, name).status, doctor.FAIL, name)
 
+    def test_build_host_requires_dotnet10_node22_and_arm64_buildx(self):
+        cases = {
+            "dotnet": healthy(handlers={("/usr/local/share/dotnet/dotnet", "--version"): Result(0, "9.0.300\n")}),
+            "node": healthy(handlers={("/opt/homebrew/bin/node", "--version"): Result(0, "v20.19.0\n")}),
+            "docker": healthy(handlers={("/usr/local/bin/docker", "buildx", "version"): Result(1, "", "unknown")}),
+        }
+        for name, host in cases.items():
+            with self.subTest(name=name):
+                report = doctor.run_doctor(host, SHORT_ROOT)
+                self.assertTrue(report.failed)
+                self.assertEqual(check(report, name).status, doctor.FAIL, check(report, name).detail)
+        amd64 = healthy(handlers={("/usr/local/bin/docker", "version"): Result(0, "linux/amd64 29.8.2\n")})
+        self.assertEqual(check(doctor.run_doctor(amd64, SHORT_ROOT), "docker").status, doctor.FAIL)
+        missing = doctor.run_doctor(healthy(which={"dotnet": None, "node": None}), SHORT_ROOT)
+        self.assertEqual([doctor.FAIL, doctor.FAIL], [check(missing, n).status for n in ("dotnet", "node")])
+
     def test_unverified_lima_version_warns(self):
         host = healthy(handlers={("/opt/homebrew/bin/limactl", "--version"): Result(0, "limactl version 2.4.1")})
         self.assertEqual(check(doctor.run_doctor(host, SHORT_ROOT), "lima").status, doctor.WARN)
@@ -97,15 +117,14 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(check(report, "socket paths").status, doctor.FAIL)
 
     def test_disk_thresholds_use_data_volume_free_space(self):
-        cases = [((926 * GIB, 41 * GIB), doctor.WARN), ((926 * GIB, 15 * GIB), doctor.FAIL),
+        cases = [((926 * GIB, 41 * GIB), doctor.OK), ((926 * GIB, 15 * GIB), doctor.FAIL),
                  ((200 * GIB, 150 * GIB), doctor.OK)]
         for disk, expected in cases:
             result = check(doctor.run_doctor(healthy(disk=disk), SHORT_ROOT), "disk")
             self.assertEqual(result.status, expected, result.detail)
-        warn = check(doctor.run_doctor(healthy(disk=(926 * GIB, 41 * GIB)), SHORT_ROOT), "disk")
-        self.assertIn("/System/Volumes/Data", warn.detail)
-        self.assertIn("138.9 GiB", warn.detail)
-        self.assertIn("--registry-disk-gib", warn.hint)
+        failed = check(doctor.run_doctor(healthy(disk=(926 * GIB, 15 * GIB)), SHORT_ROOT), "disk")
+        self.assertIn("/System/Volumes/Data", failed.detail)
+        self.assertIn("VMs need 20 GiB", failed.detail)
 
     def test_low_total_ram_fails(self):
         host = healthy(handlers={("sysctl", "-n", "hw.memsize"): Result(0, str(8 * GIB))})

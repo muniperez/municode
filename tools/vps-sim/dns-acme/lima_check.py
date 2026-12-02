@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: MPL-2.0
 """Opt-in live check of the Lima DNS/ACME seam (creates two disposable VMs).
 
-Runs through the #472 harness: a manifest-owned run, the #487 driver, then
-`start_for_run` on the runner VM `r`. Until #487's runner lands on this branch,
-a stand-in `r` with the same narrow interface (`ipv4`, `root(...)`) is created
-through the driver. A participant VM created afterwards must resolve test names
+Runs through the harness: a manifest-owned run, the Lima driver, then
+`start_for_run` on a stand-in runner VM `r` with the seam's narrow interface
+(`ipv4`, `root(...)`), created through the driver without the runner CLI. A participant VM created afterwards must resolve test names
 through its own systemd-resolved, reach DNS (53/udp+tcp) and the ACME
 directory (14000), not reach Pebble's management API, and obtain a certificate
 through real HTTP-01 validation of its port 80; the service guest (Pebble's
@@ -36,7 +35,7 @@ fixture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fixture)
 
 PROBE = Path(__file__).resolve().parent / "guest_check.py"
-GUEST_PROBE = "/opt/selfrun-vps-dnsacme-check/guest_check.py"
+GUEST_PROBE = "/opt/municode-vps-dnsacme-check/guest_check.py"
 
 
 class CheckFailure(RuntimeError):
@@ -44,7 +43,7 @@ class CheckFailure(RuntimeError):
 
 
 class StandInRunner:
-    """The #487 Runner interface used by the seam, over the driver's pinned root SSH."""
+    """The Runner interface used by the seam, over the driver's pinned root SSH."""
 
     def __init__(self, run, instance, ipv4, key):
         self.run, self.instance, self.ipv4, self.key = run, instance, ipv4, key
@@ -123,7 +122,7 @@ def main():
         service.root_shell(install, input_bytes=probe)
         for path in ("directory-ca.pem", "issuer-root.pem"):
             data = (Path(context.run_dir) / "dns-acme" / path).read_bytes()
-            on_peer("cat > /opt/selfrun-vps-dnsacme-check/" + path, input_bytes=data)
+            on_peer("cat > /opt/municode-vps-dnsacme-check/" + path, input_bytes=data)
 
         def peer_probe(*argv, timeout=120):
             return json.loads(on_peer(" ".join(["python3", "-B", GUEST_PROBE] + [shlex.quote(a) for a in argv]),
@@ -134,7 +133,7 @@ def main():
                                                           [shlex.quote(a) for a in argv])))
 
         report["stage"] = "checks"
-        resolved = on_peer("cat /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf; resolvectl dns; "
+        resolved = on_peer("cat /etc/systemd/resolved.conf.d/50-municode-vps-sim.conf; resolvectl dns; "
                            "resolvectl domain").decode(errors="replace")
         check("participant systemd-resolved routes the test zone to the test DNS",
               resolved.splitlines()[:3], "DNS={}".format(service.address) in resolved
@@ -152,18 +151,18 @@ def main():
             value = peer_probe("dns", service.address, name, transport)
             check("guest->guest DNS 53/" + transport, value,
                   value == {"rcode": 0, "authoritative": True, "addresses": [peer_ip]})
-        value = peer_probe("directory", service.directory_url, "/opt/selfrun-vps-dnsacme-check/directory-ca.pem")
+        value = peer_probe("directory", service.directory_url, "/opt/municode-vps-dnsacme-check/directory-ca.pem")
         check("guest->guest ACME 14000 with directory CA", value,
               value.get("status") == 200 and "newOrder" in value.get("keys", []))
-        value = peer_probe("directory", service.directory_url, "/opt/selfrun-vps-dnsacme-check/issuer-root.pem")
+        value = peer_probe("directory", service.directory_url, "/opt/municode-vps-dnsacme-check/issuer-root.pem")
         check("directory transport CA is not the issuing root", value, value.get("verify") is True)
         value = peer_probe("connect", service.address, "15000")
         check("Pebble management API unreachable from participant", value, value["connected"] is False)
         report["stage"] = "containers"
 
         def step(command, timeout):
-            text = on_peer("{{ {} ; }} 2>/opt/selfrun-vps-dnsacme-check/stderr; rc=$?; echo; echo __RC=$rc; "
-                           "tail -c 1500 /opt/selfrun-vps-dnsacme-check/stderr".format(command),
+            text = on_peer("{{ {} ; }} 2>/opt/municode-vps-dnsacme-check/stderr; rc=$?; echo; echo __RC=$rc; "
+                           "tail -c 1500 /opt/municode-vps-dnsacme-check/stderr".format(command),
                            timeout=timeout).decode(errors="replace")
             out, _, tail = text.rpartition("\n__RC=")
             rc, _, err = tail.partition("\n")
@@ -176,9 +175,9 @@ def main():
         daemon = json.loads(on_peer("cat /etc/docker/daemon.json"))
         check("guest Docker uses the zone-scoped resolved stub", daemon, daemon.get("dns") == ["169.254.53.53"])
         report["container_dns_diagnostics"] = on_peer(
-            "ip -br addr show selfrun-dns0; networkctl list --no-pager; ss -lnup 'sport = :53'; "
+            "ip -br addr show municode-dns0; networkctl list --no-pager; ss -lnup 'sport = :53'; "
             "ss -lntp 'sport = :53'; ip route get 169.254.53.53 from 172.17.0.2 iif docker0 2>&1; "
-            "cat /etc/systemd/resolved.conf.d/50-selfrun-vps-sim.conf; "
+            "cat /etc/systemd/resolved.conf.d/50-municode-vps-sim.conf; "
             "journalctl -b -u systemd-resolved -u systemd-networkd --no-pager -n 25 -o cat; "
             "iptables -S INPUT 2>&1 | head -5; nft list ruleset 2>/dev/null | grep -c drop",
             allowed=(0, 1)).decode(errors="replace")[-4000:].splitlines()
@@ -189,7 +188,7 @@ def main():
         report["checks"]["guest -> container stub 169.254.53.53 (informational)"] = {
             "passed": value.get("addresses") == [peer_ip], "result": value}
         image = fixture.PYTHON_IMAGE
-        step("docker pull -q {} >/dev/null && docker network create selfrun-vps-dns-check >/dev/null".format(
+        step("docker pull -q {} >/dev/null && docker network create municode-vps-dns-check >/dev/null".format(
             shlex.quote(image)), timeout=600)
         container_probe = ("import json,socket,ssl,sys,urllib.request\n"
                            "def r(n):\n"
@@ -202,9 +201,9 @@ def main():
                            "print(json.dumps({'app':r(sys.argv[1]),'acme':r(sys.argv[2]),'public':bool(r(sys.argv[3])),"
                            "'missing':r('missing.'+sys.argv[2].split('.',1)[1]),'newOrder':d,"
                            "'resolv':open('/etc/resolv.conf').read()[-300:]}))\n")
-        for network in ("bridge", "selfrun-vps-dns-check"):
+        for network in ("bridge", "municode-vps-dns-check"):
             value = json.loads(step(
-                "docker run --rm --network {net} -v /opt/selfrun-vps-dnsacme-check:/ca:ro {img} python -c {code} "
+                "docker run --rm --network {net} -v /opt/municode-vps-dnsacme-check:/ca:ro {img} python -c {code} "
                 "{app} {acme} cloud-images.ubuntu.com {url}".format(
                     net=network, img=shlex.quote(image), code=shlex.quote(container_probe), app=name,
                     acme=service.acme_hostname, url=shlex.quote(service.directory_url)), timeout=180))
@@ -214,24 +213,24 @@ def main():
             report["checks"]["container ({}) public name still resolves (informational)".format(network)] = {
                 "passed": value["public"], "result": value["public"]}
         report["stage"] = "checks"
-        value = peer_probe("issue", service.directory_url, "/opt/selfrun-vps-dnsacme-check/directory-ca.pem", name,
-                           "/opt/selfrun-vps-dnsacme-check/work", timeout=180)
+        value = peer_probe("issue", service.directory_url, "/opt/municode-vps-dnsacme-check/directory-ca.pem", name,
+                           "/opt/municode-vps-dnsacme-check/work", timeout=180)
         check("real HTTP-01 issuance: Pebble -> participant:80", value,
               value.get("issued") and value.get("challenge_sources") == [service.address])
-        on_peer("systemd-run --unit=selfrun-vps-tls-check --collect python3 -B {} serve-tls "
-                "/opt/selfrun-vps-dnsacme-check/work 60".format(GUEST_PROBE))
+        on_peer("systemd-run --unit=municode-vps-tls-check --collect python3 -B {} serve-tls "
+                "/opt/municode-vps-dnsacme-check/work 60".format(GUEST_PROBE))
         time.sleep(1)
         value = service_probe("https", peer_ip, name)
         check("public roots alone reject the test certificate (service->participant:443)", value,
               value.get("verify") is True)
-        issuer = service.root_shell("cat > /opt/selfrun-vps-dnsacme-check/issuer-root.pem",
+        issuer = service.root_shell("cat > /opt/municode-vps-dnsacme-check/issuer-root.pem",
                                     input_bytes=(Path(context.run_dir) / "dns-acme" / "issuer-root.pem").read_bytes())
         del issuer
-        value = service_probe("https", peer_ip, name, "/opt/selfrun-vps-dnsacme-check/issuer-root.pem")
+        value = service_probe("https", peer_ip, name, "/opt/municode-vps-dnsacme-check/issuer-root.pem")
         check("guest->guest HTTPS 443 verified with issuing root", value,
-              value.get("status") == 200 and value.get("body") == "selfrun-vps-sim-tls-ok")
+              value.get("status") == 200 and value.get("body") == "municode-vps-sim-tls-ok")
         check("issuing root still bound to the original Pebble start", service.verify_root()["sha256"], True)
-        service.root_shell("systemctl restart selfrun-vps-pebble.service")
+        service.root_shell("systemctl restart municode-vps-pebble.service")
         try:
             service.verify_root()
             rotated = False

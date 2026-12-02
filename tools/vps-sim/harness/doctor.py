@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""`vps-sim doctor`: host preflight for the macOS Lima/VZ simulator."""
+"""`vps-sim doctor`: host preflight for the macOS Lima/VZ simulator and the local Municode build."""
 
 import json
 import os
@@ -14,11 +14,13 @@ from .system import Host
 OK, WARN, FAIL = "ok", "warn", "fail"
 GIB = 1024 ** 3
 VERIFIED_LIMA = (2, 3, 0)
+MIN_DOTNET = (10,)
+MIN_NODE = (22,)
 MIN_MACOS_FOR_VZ = (13, 0)
 OPENSSL_HINT_DIRS = ("/opt/homebrew/opt/openssl@3/bin", "/usr/local/opt/openssl@3/bin")
 PYTHON_HINT_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 PYTHON_PROBE = ("import hashlib,sys;print('%d.%d.%d'%sys.version_info[:3]);"
-                "print(int(sys.version_info>=(3,10) and hasattr(hashlib,'file_digest')))")
+                "print(int(sys.version_info>=(3,11) and hasattr(hashlib,'file_digest')))")
 
 
 @dataclass
@@ -32,9 +34,6 @@ class Check:
 @dataclass
 class Thresholds:
     min_disk_gib: float = 20.0
-    # The API refuses registry writes unless free >= max(10 GiB, 15%).
-    registry_min_free_gib: float = 10.0
-    registry_min_free_ratio: float = 0.15
     min_total_ram_gib: float = 16.0
     min_available_ram_gib: float = 6.0
 
@@ -91,8 +90,8 @@ def _unique(items):
 def check_python(host: Host, report: Report) -> None:
     env = host.environ()
     candidates = [env.get("VPS_SIM_PYTHON", "")]
-    candidates += [host.which(n) or "" for n in ["python3"] + ["python3.{}".format(m) for m in range(14, 9, -1)]]
-    candidates += ["{}/python3.{}".format(d, m) for d in PYTHON_HINT_DIRS for m in range(14, 9, -1)]
+    candidates += [host.which(n) or "" for n in ["python3"] + ["python3.{}".format(m) for m in range(14, 10, -1)]]
+    candidates += ["{}/python3.{}".format(d, m) for d in PYTHON_HINT_DIRS for m in range(14, 10, -1)]
     default = host.which("python3")
     default_note = ""
     for candidate in _unique(candidates):
@@ -109,7 +108,7 @@ def check_python(host: Host, report: Report) -> None:
             report.facts["python"] = candidate
             report.add("python", OK, "{} ({}){}".format(candidate, version, default_note))
             return
-    report.add("python", FAIL, "no Python >= 3.10 with hashlib.file_digest found" + default_note,
+    report.add("python", FAIL, "no Python >= 3.11 with hashlib.file_digest found" + default_note,
                "install one (for example `brew install python@3.13`) or set VPS_SIM_PYTHON")
 
 
@@ -193,10 +192,45 @@ def check_docker(host: Host, report: Report) -> None:
         report.add("docker", FAIL, "docker daemon unreachable", "start Docker Desktop or the configured daemon")
         return
     platform_text = result.stdout.strip()
-    if platform_text.startswith("linux/arm64"):
-        report.add("docker", OK, "reachable, server {}".format(platform_text))
-    else:
-        report.add("docker", WARN, "reachable, server {} (expected linux/arm64)".format(platform_text))
+    if not platform_text.startswith("linux/arm64"):
+        report.add("docker", FAIL, "reachable, server {} (expected linux/arm64)".format(platform_text),
+                   "local releases are built with `--platform linux/arm64` for the ARM64 guests")
+        return
+    buildx = host.run([docker, "buildx", "version"], timeout=20)
+    if not buildx.ok or not buildx.stdout.strip():
+        report.add("docker", FAIL, "server {}, but `docker buildx` is unavailable".format(platform_text),
+                   "install the Docker buildx plugin; the release build uses `docker buildx build`")
+        return
+    report.add("docker", OK, "reachable, server {}, {}".format(platform_text, buildx.stdout.strip().splitlines()[0]))
+
+
+def _tool_version(host: Host, report: Report, name: str, argv_tail: List[str], minimum: Tuple[int, ...],
+                  hint: str) -> None:
+    binary = host.which(name)
+    if not binary:
+        report.add(name, FAIL, "{} not found".format(name), hint)
+        return
+    result = host.run([binary] + argv_tail, timeout=30)
+    version = _version_tuple(result.stdout) if result.ok else None
+    if version is None:
+        report.add(name, FAIL, "{} {} failed".format(binary, " ".join(argv_tail)), hint)
+        return
+    text = ".".join(map(str, version))
+    if version[:len(minimum)] < minimum:
+        report.add(name, FAIL, "{} {} is older than {}".format(binary, text, ".".join(map(str, minimum))), hint)
+        return
+    report.facts[name] = binary
+    report.add(name, OK, "{} {}".format(binary, text))
+
+
+def check_dotnet(host: Host, report: Report) -> None:
+    _tool_version(host, report, "dotnet", ["--version"], MIN_DOTNET,
+                  "install the .NET 10 SDK; the release build publishes the API, worker, gateway and CLI")
+
+
+def check_node(host: Host, report: Report) -> None:
+    _tool_version(host, report, "node", ["--version"], MIN_NODE,
+                  "install Node.js 22 or newer; the release build runs `npm ci` and `npm run build`")
 
 
 def _available_ram(host: Host) -> Optional[int]:
@@ -223,18 +257,10 @@ def check_disk(host: Host, report: Report, path: str, limits: Thresholds) -> Non
     # Measured at the checkout, i.e. the writable data volume (on macOS
     # /System/Volumes/Data), not the sealed read-only system snapshot.
     total, free = host.disk_usage(path)
-    registry_floor = max(limits.registry_min_free_gib * GIB, limits.registry_min_free_ratio * total)
     detail = "{:.1f} GiB free of {:.1f} GiB ({:.0f}% used) on {} for {}".format(
         free / GIB, total / GIB, 100.0 * (total - free) / total if total else 0, _mount_point(host, path), path)
     if free < limits.min_disk_gib * GIB:
         report.add("disk", FAIL, detail + "; VMs need {:g} GiB".format(limits.min_disk_gib))
-    elif free < (limits.min_disk_gib + limits.registry_min_free_gib) * GIB or free < registry_floor:
-        report.add("disk", WARN, detail + "; below VM + registry needs ({:g} GiB VMs; registry requires "
-                   "free >= max({:g} GiB, {:.0f}%) = {:.1f} GiB)".format(
-                       limits.min_disk_gib, limits.registry_min_free_gib, limits.registry_min_free_ratio * 100,
-                       registry_floor / GIB),
-                   "a registry stored on this volume is refused (429 image_quota_exceeded);\n"
-                   "use `vps-sim up --registry-disk-gib 20` for a run-scoped sparse disk image")
     else:
         report.add("disk", OK, detail)
 
@@ -302,6 +328,8 @@ def run_doctor(host: Host, checkout_path: str, limits: Optional[Thresholds] = No
     check_python(host, report)
     check_openssl(host, report)
     check_docker(host, report)
+    check_dotnet(host, report)
+    check_node(host, report)
     checkout = check_checkout(host, report, checkout_path)
     check_socket_paths(report, checkout)
     limits = limits or Thresholds()

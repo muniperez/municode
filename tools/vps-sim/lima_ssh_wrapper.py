@@ -11,10 +11,10 @@ import lima_seed
 
 def main():
     home = Path(os.environ["LIMA_HOME"])
-    instance = os.environ["SELFRUN_LIMA_INSTANCE"]
+    instance = os.environ["MUNICODE_LIMA_INSTANCE"]
     state = home / ".s" / instance
     if sys.argv[-1:] == ["-V"]:
-        lima_seed.prepare_iso(home, instance, state, int(os.environ["SELFRUN_LIMA_PORT"]), os.environ.copy())
+        lima_seed.prepare_iso(home, instance, state, int(os.environ["MUNICODE_LIMA_PORT"]), os.environ.copy())
         argv = ["/usr/bin/ssh"] + sys.argv[1:]
     else:
         lima_seed.wait_for_authenticated_pin(home, instance, state)
@@ -36,7 +36,7 @@ if __name__ == "__main__":
                 message = str(exc)
             else:
                 message = type(exc).__name__
-            state = Path(os.environ["LIMA_HOME"]) / ".s" / os.environ["SELFRUN_LIMA_INSTANCE"]
+            state = Path(os.environ["LIMA_HOME"]) / ".s" / os.environ["MUNICODE_LIMA_INSTANCE"]
             lima_seed.atomic_write(state / "hook-failure", message.encode("ascii", "replace"))
         except Exception:
             pass
