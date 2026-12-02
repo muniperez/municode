@@ -183,25 +183,71 @@ finally:
 _WORKER_FAILURE_LOG = r"""
 import json, re, subprocess
 
+template = (
+    "Workspace operation {OperationId} ({OperationKind}) failed at step {Step}; "
+    "exception type {ExceptionType}; HTTP status {HttpStatusCode}. Reconciliation is required."
+)
 pattern = re.compile(
     r"Workspace operation [A-Za-z0-9_-]+ \((start|stop|resume-local)\) failed at step "
     r"([A-Za-z0-9_-]+); exception type ([A-Za-z0-9_.+`]+); HTTP status "
-    r"(?:([1-5][0-9]{2})|<null>|null)?\. Reconciliation is required\."
+    r"(?:([1-5][0-9]{2})|<null>|\(null\)|null)?\. Reconciliation is required\."
 )
-service_ids = subprocess.run(
+allowed_kinds = {"start", "stop", "resume-local"}
+field_pattern = re.compile(r"[A-Za-z0-9_.+`-]{1,128}")
+
+def summary(kind, step, exception_type, http_status):
+    if kind not in allowed_kinds or not isinstance(step, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", step):
+        return None
+    if not isinstance(exception_type, str) or not field_pattern.fullmatch(exception_type):
+        return None
+    if http_status is not None and (not isinstance(http_status, (str, int))
+                                    or not re.fullmatch(r"[1-5][0-9]{2}", str(http_status))):
+        return None
+    return {
+        "available": True, "operation_kind": kind, "step": step,
+        "exception_type": exception_type,
+        "http_status": None if http_status is None else str(http_status),
+    }
+
+def emit_unavailable(reason):
+    print(json.dumps({"available": False, "reason": reason}, separators=(",", ":")))
+
+listing = subprocess.run(
     ["docker", "ps", "-q", "--filter", "label=com.docker.compose.service=worker"],
     capture_output=True, text=True, check=False,
-).stdout.split()
+)
+if listing.returncode:
+    emit_unavailable("worker_container_listing_failed")
+    raise SystemExit(0)
+service_ids = listing.stdout.split()
+if not service_ids:
+    emit_unavailable("worker_container_not_found")
+    raise SystemExit(0)
+log_read_failed = False
 for service_id in service_ids:
     logs = subprocess.run(
-        ["docker", "logs", "--since", "15m", service_id],
+        ["docker", "logs", "--since", "15m", "--tail", "500", service_id],
         capture_output=True, text=True, check=False,
     )
+    if logs.returncode:
+        log_read_failed = True
+        continue
     for line in (logs.stdout + "\n" + logs.stderr).splitlines():
         try:
             record = json.loads(line)
         except (ValueError, TypeError):
             record = {}
+        properties = record.get("State") or record.get("Properties") or record.get("properties") or {}
+        if isinstance(properties, dict):
+            original_format = properties.get("{OriginalFormat}") or properties.get("OriginalFormat")
+            if original_format == template:
+                details = summary(
+                    properties.get("OperationKind"), properties.get("Step"),
+                    properties.get("ExceptionType"), properties.get("HttpStatusCode"),
+                )
+                if details:
+                    print(json.dumps(details, separators=(",", ":")))
+                    raise SystemExit(0)
         messages = [record.get(key) for key in ("Message", "RenderedMessage", "message", "renderedMessage")]
         messages = [message for message in messages if isinstance(message, str)]
         if not messages:
@@ -210,12 +256,11 @@ for service_id in service_ids:
             match = pattern.search(message)
             if match:
                 kind, step, exception_type, http_status = match.groups()
-                print(json.dumps({
-                    "available": True, "operation_kind": kind, "step": step,
-                    "exception_type": exception_type, "http_status": http_status,
-                }, separators=(",", ":")))
-                raise SystemExit(0)
-print('{"available":false}')
+                details = summary(kind, step, exception_type, http_status)
+                if details:
+                    print(json.dumps(details, separators=(",", ":")))
+                    raise SystemExit(0)
+emit_unavailable("worker_logs_unavailable" if log_read_failed else "worker_failure_record_not_found")
 """
 
 
@@ -247,7 +292,13 @@ def _worker_failure_diagnostic(state: WorkspaceLifecycleState) -> str:
     except (StepFailed, ValueError, IndexError, TypeError):
         return "worker failure details unavailable"
     if not isinstance(summary, dict) or summary.get("available") is not True:
-        return "worker failure details unavailable"
+        reason = summary.get("reason") if isinstance(summary, dict) else None
+        allowed_reasons = {
+            "worker_container_listing_failed", "worker_container_not_found",
+            "worker_logs_unavailable", "worker_failure_record_not_found",
+        }
+        return ("worker failure details unavailable ({})".format(reason)
+                if reason in allowed_reasons else "worker failure details unavailable")
     kind, step, exception_type = (summary.get(key) for key in
                                   ("operation_kind", "step", "exception_type"))
     if (kind not in ("start", "stop", "resume-local")

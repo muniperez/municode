@@ -177,13 +177,20 @@ class WorkspaceLifecycleTests(unittest.TestCase):
     def test_worker_log_filter_emits_only_sanitized_failure_fields(self):
         output = io.StringIO()
         log_line = json.dumps({
-            "Message": "Workspace operation op_secret (start) failed at step allocate; "
-                       "exception type HttpRequestException; HTTP status 502. Reconciliation is required. "
-                       "credential=never-print",
+            "Message": "Workspace operation op_secret failed; credential=never-print",
+            "State": {
+                "{OriginalFormat}": (
+                    "Workspace operation {OperationId} ({OperationKind}) failed at step {Step}; "
+                    "exception type {ExceptionType}; HTTP status {HttpStatusCode}. Reconciliation is required."
+                ),
+                "OperationId": "op_secret", "OperationKind": "start", "Step": "allocate",
+                "ExceptionType": "HttpRequestException", "HttpStatusCode": 502,
+                "credential": "never-print",
+            },
         })
         calls = [
-            SimpleNamespace(stdout="worker-id\n", stderr=""),
-            SimpleNamespace(stdout=log_line + "\n", stderr=""),
+            SimpleNamespace(returncode=0, stdout="worker-id\n", stderr=""),
+            SimpleNamespace(returncode=0, stdout=log_line + "\n", stderr=""),
         ]
         with mock.patch("subprocess.run", side_effect=calls), mock.patch("sys.stdout", output):
             try:
