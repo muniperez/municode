@@ -1,0 +1,559 @@
+# SPDX-License-Identifier: MPL-2.0
+"""`workspace-lifecycle`: exercise a simulator-only arm64 workspace end to end."""
+
+import hashlib
+import json
+import os
+import shlex
+import signal
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any, Dict, Iterable, Optional
+
+from . import capabilities, seed_deploy
+from .framework import Scenario, Step, StepFailed
+from .runner_vm import WORKDIR
+
+NAME = "workspace-lifecycle"
+IMAGE_ID = "ubuntu-arm64-sim"
+PROFILE_ID = "sim-arm64"
+PLAN_NAME = "vps-sim-arm64"
+SERVER_TYPE = "cax21"
+REGION = "fsn1"
+WORKSPACE_TIMEOUT = 1800
+OUTCOME_UNKNOWN_FAULT = {"method": "POST", "path": "/v1/servers", "kind": "outcome_unknown"}
+IN_FLIGHT_FAULT = {"method": "POST", "path": "/v1/servers", "kind": "delay", "seconds": 30}
+
+
+class WorkspaceLifecycleState(seed_deploy.SeedDeployState):
+    """The seed scenario state plus workspace lifecycle evidence."""
+
+
+def _token_file() -> str:
+    digest = hashlib.sha256(("https://" + seed_deploy.API).encode("utf-8")).hexdigest()
+    return "{}/municode/tokens/{}.token".format(seed_deploy.CONFIG_HOME, digest)
+
+
+_API_CLIENT = r"""
+import json, sys, urllib.error, urllib.request
+method, url, token_path = sys.argv[1:]
+token = open(token_path, encoding="utf-8").read().strip()
+headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
+body = sys.stdin.buffer.read()
+if body:
+    headers["Content-Type"] = "application/json"
+request = urllib.request.Request(url, data=body or None, method=method, headers=headers)
+try:
+    response = urllib.request.urlopen(request, timeout=60)
+    status, payload = response.status, response.read()
+except urllib.error.HTTPError as error:
+    status, payload = error.code, error.read()
+try:
+    value = json.loads(payload) if payload else None
+except (ValueError, UnicodeError):
+    value = None
+print(json.dumps({"status": status, "body": value}, separators=(",", ":")))
+"""
+
+
+def _api(state: WorkspaceLifecycleState, method: str, path: str, body: Optional[Dict[str, Any]] = None,
+         expected: Iterable[int] = (200,)) -> Any:
+    url = "https://{}{}".format(seed_deploy.API, path)
+    script = "python3 -c {} {} {} {}".format(
+        shlex.quote(_API_CLIENT), shlex.quote(method), shlex.quote(url), shlex.quote(_token_file()))
+    payload = b"" if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+    result = state.runner.sh(script, timeout=120, input_bytes=payload)
+    if result.returncode:
+        raise StepFailed("control-plane API request failed")
+    try:
+        response = json.loads(result.output)
+    except (ValueError, TypeError) as error:
+        raise StepFailed("control-plane API returned invalid JSON") from error
+    status, value = response.get("status"), response.get("body")
+    expected = tuple(expected)
+    if status not in expected:
+        code = ""
+        if isinstance(value, dict):
+            code = ((value.get("error") or {}).get("code") if isinstance(value.get("error"), dict) else None) \
+                or value.get("code") or ""
+        raise StepFailed("control-plane API {} {} returned HTTP {}{}".format(
+            method, path.split("?", 1)[0], status, " ({})".format(code) if code else ""))
+    return value
+
+
+def _emulator(state: WorkspaceLifecycleState, method: str, path: str, body: Optional[Dict[str, Any]] = None):
+    data = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+    request = urllib.request.Request(
+        state.emulator.url + path, data=data, method=method,
+        headers={"Authorization": "Bearer " + seed_deploy.SIM_TOKEN,
+                 **({"Content-Type": "application/json"} if data is not None else {})})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = response.read()
+            return response.status, json.loads(payload) if payload else None
+    except urllib.error.HTTPError as error:
+        payload = error.read()
+        try:
+            value = json.loads(payload) if payload else None
+        except ValueError:
+            value = None
+        return error.code, value
+    except (OSError, urllib.error.URLError) as error:
+        raise StepFailed("Hetzner emulator is unavailable") from error
+
+
+def _set_faults(state: WorkspaceLifecycleState, rules) -> None:
+    base = state.emulator.url.split("/v1/", 1)[0]
+    request = urllib.request.Request(
+        base + "/__vps-sim/faults",
+        data=json.dumps({"faults": list(rules)}, separators=(",", ":")).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": "Bearer " + seed_deploy.SIM_TOKEN, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            if response.status != 201:
+                raise StepFailed("Hetzner emulator rejected fault injection")
+    except (OSError, urllib.error.URLError) as error:
+        raise StepFailed("Hetzner emulator is unavailable") from error
+
+
+def _fault_state(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    base = state.emulator.url.split("/v1/", 1)[0]
+    request = urllib.request.Request(
+        base + "/__vps-sim/faults", headers={"Authorization": "Bearer " + seed_deploy.SIM_TOKEN})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            if response.status != 200:
+                raise StepFailed("Hetzner emulator fault state is unavailable")
+            return json.loads(response.read())
+    except (OSError, urllib.error.URLError) as error:
+        raise StepFailed("Hetzner emulator is unavailable") from error
+
+
+_CONFIGURE_POLICY = r"""
+import json, os, stat, sys
+account, plan, region, sku = json.loads(sys.stdin.buffer.read())
+path = "/etc/municode/config/municode.json"
+info = os.lstat(path)
+if not stat.S_ISREG(info.st_mode):
+    raise SystemExit("policy is not a regular file")
+with open(path, encoding="utf-8") as handle:
+    document = json.load(handle)
+now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(timespec="seconds")
+workspaces = document.setdefault("DevelopmentWorkspaces", {})
+profiles = workspaces.setdefault("Profiles", {})
+profiles["sim-arm64"] = {
+    "MemoryGiB": 8, "CpuCount": 4, "ComputeHourlyRate": 0.05,
+    "AllowedPlanIds": [plan], "DefaultPlanIdsForNewWorkspaces": [plan],
+    "AllowedSkus": [sku], "AllowedRegions": [region]
+}
+images = workspaces.setdefault("Images", {})
+images["ubuntu-arm64-sim"] = {
+    "DisplayName": "Ubuntu 24.04 ARM64 (local simulator)", "Source": "ubuntu",
+    "ProviderImageId": "1002", "Architecture": "linux/arm64",
+    "ProviderAccountId": account, "AllowedRegions": [region], "Enabled": True,
+    "RuntimeQualified": True, "QualifiedAt": now, "T3ConnectForNewWorkspaces": True
+}
+workspaces["Currency"] = "USD"
+workspaces["PricingUpdatedAt"] = now
+workspaces["MaxPricingAgeDays"] = 365
+temporary = path + ".vps-sim-pending"
+fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, stat.S_IMODE(info.st_mode))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(document, handle, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chown(temporary, info.st_uid, info.st_gid)
+    os.replace(temporary, path)
+    directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+"""
+
+
+def _target_ssh(state: WorkspaceLifecycleState, remote_script: str, input_bytes: bytes = b"", timeout: int = 180):
+    key_dir = "{}/municode/seed/{}".format(seed_deploy.CONFIG_HOME, state.operation_id)
+    key, known_hosts = key_dir + "/id_ed25519", key_dir + "/known_hosts"
+    args = [
+        "ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes", "-o", "CheckHostIP=yes", "-o", "ConnectTimeout=20",
+        "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "ForwardAgent=no",
+        "-o", "ClearAllForwardings=yes", "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "UpdateHostKeys=no",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + known_hosts,
+        "-i", key, "root@" + state.target["ipv4"],
+        "env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -c "
+        + shlex.quote(remote_script)
+    ]
+    command = " ".join(shlex.quote(value) for value in args)
+    result = state.runner.sh(command, timeout=timeout, input_bytes=input_bytes)
+    if result.returncode:
+        raise StepFailed("pinned SSH operation on the simulator control plane failed")
+    return result.output
+
+
+def step_register_workspace_provider(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    state.capabilities.require(state.source_root, ["simulator-arm64-workspaces", "provider-endpoint-guard"])
+    owner = _api(state, "GET", "/api/me")
+    organizations = [item for item in (owner or {}).get("organizations", []) if item.get("role") == "owner"]
+    if len(organizations) != 1:
+        raise StepFailed("expected one owner organization")
+    organization_id = organizations[0].get("id")
+    if not organization_id:
+        raise StepFailed("owner organization has no identifier")
+    account = _api(state, "POST", "/api/providers", {
+        "organizationId": organization_id,
+        "name": "Local Hetzner simulator",
+        "providerType": "hetzner",
+        "credential": seed_deploy.SIM_TOKEN,
+    }, expected=(201,))
+    account_id = account.get("id") if isinstance(account, dict) else None
+    if not account_id:
+        raise StepFailed("provider registration returned no account identifier")
+    plan = _api(state, "POST", "/api/plans", {
+        "organizationId": organization_id, "providerAccountId": account_id,
+        "name": PLAN_NAME, "region": REGION, "sku": SERVER_TYPE, "image": "1002",
+        "buildPlatform": "linux/arm64", "enabled": True,
+    }, expected=(201,))
+    plan_id = plan.get("id") if isinstance(plan, dict) else None
+    if not plan_id:
+        raise StepFailed("provider plan registration returned no identifier")
+    patch_input = json.dumps([account_id, plan_id, REGION, SERVER_TYPE], separators=(",", ":")).encode("utf-8")
+    command = "python3 -c {} && /usr/local/sbin/municode-compose up -d --force-recreate api worker".format(
+        shlex.quote(_CONFIGURE_POLICY))
+    _target_ssh(state, command, patch_input)
+    selection_path = "/api/development-workspaces/selections?" + urllib.parse.urlencode(
+        {"organizationId": organization_id})
+    deadline = time.monotonic() + 180
+    chosen = None
+    while time.monotonic() < deadline:
+        try:
+            selection = _api(state, "GET", selection_path)
+        except StepFailed:
+            state.sleep(3)
+            continue
+        options = selection.get("options", []) if isinstance(selection, dict) else []
+        chosen = next((item for item in options if item.get("imageId") == IMAGE_ID
+                       and item.get("planId") == plan_id and item.get("sku") == SERVER_TYPE), None)
+        if selection.get("available") and chosen is not None:
+            break
+        state.sleep(3)
+    if chosen is None:
+        raise StepFailed("simulator-only arm64 workspace selection is unavailable")
+    state.facts.update(organization_id=organization_id, provider_account_id=account_id, plan_id=plan_id)
+    return {"provider": "hetzner", "plan_region": REGION, "plan_sku": SERVER_TYPE,
+            "build_platform": plan.get("buildPlatform"), "image_id": IMAGE_ID,
+            "storage": "local-only", "credential": "synthetic"}
+
+
+def step_supervise_emulator(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    """Move from the seed bootstrap listener to the run-owned loss-detecting emulator."""
+    state.emulator.close()
+    state.emulator = state.components.start_supervised_emulator(
+        state.context, driver="lima", lima_run=state.driver.run)
+    state.runner.emulator_url = state.emulator.url
+    state.closers.add("supervised emulator", state.emulator.close)
+    return {"supervised": True, "loss_detection": "EmulatorLost"}
+
+
+def _workspace_path(state: WorkspaceLifecycleState, workspace_id: str) -> str:
+    return "/api/development-workspaces/{}?{}".format(
+        urllib.parse.quote(workspace_id, safe=""),
+        urllib.parse.urlencode({"organizationId": state.facts["organization_id"]}))
+
+
+def _get_workspace(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, Any]:
+    result = _api(state, "GET", _workspace_path(state, workspace_id))
+    if not isinstance(result, dict):
+        raise StepFailed("workspace read returned an invalid response")
+    return result
+
+
+def _wait_workspace(state: WorkspaceLifecycleState, workspace_id: str, *, phase: str,
+                    desired: Optional[str] = None, timeout: int = WORKSPACE_TIMEOUT) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        workspace = _get_workspace(state, workspace_id)
+        if workspace.get("phase") == phase and (desired is None or workspace.get("desiredState") == desired):
+            return workspace
+        error = workspace.get("errorCode")
+        if error and workspace.get("phase") not in ("stopping", "starting", "deleting", "provisioning"):
+            raise StepFailed("workspace {} ended in {} ({})".format(workspace_id, workspace.get("phase"), error))
+        if time.monotonic() >= deadline:
+            raise StepFailed("workspace {} did not reach {}".format(workspace_id, phase))
+        state.sleep(5)
+
+
+def _create_workspace(state: WorkspaceLifecycleState, *, name: str) -> Dict[str, Any]:
+    created = _api(state, "POST", "/api/development-workspaces", {
+        "organizationId": state.facts["organization_id"], "name": name, "imageId": IMAGE_ID,
+        "profile": PROFILE_ID, "planId": state.facts["plan_id"], "volumeSizeGb": 0,
+        "idempotencyKey": uuid.uuid4().hex, "startPrimaryVm": True, "externalStorage": False,
+    }, expected=(201,))
+    if not isinstance(created, dict) or not created.get("id"):
+        raise StepFailed("workspace creation returned no workspace identifier")
+    return created
+
+
+def _vm(state: WorkspaceLifecycleState, workspace: Dict[str, Any]) -> Dict[str, Any]:
+    vm_id = workspace.get("primaryVmId")
+    if not vm_id:
+        raise StepFailed("workspace has no primary VM identifier")
+    values = _api(state, "GET", "/api/development-workspaces/{}/vms?{}".format(
+        urllib.parse.quote(workspace["id"], safe=""),
+        urllib.parse.urlencode({"organizationId": state.facts["organization_id"]})))
+    if not isinstance(values, list):
+        raise StepFailed("workspace VM list is invalid")
+    result = next((item for item in values if item.get("id") == vm_id), None)
+    if result is None:
+        raise StepFailed("workspace primary VM is missing")
+    return result
+
+
+def _emulator_resources(state: WorkspaceLifecycleState, resource: str) -> list:
+    status, payload = _emulator(state, "GET", resource)
+    if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get(resource), list):
+        raise StepFailed("Hetzner emulator {} inventory is unavailable".format(resource))
+    return payload[resource]
+
+
+def _owned(resources, organization_id: str, workspace_id: str):
+    return [item for item in resources
+            if (item.get("labels") or {}).get("managed-by") == "municode"
+            and (item.get("labels") or {}).get("organization") == organization_id
+            and (item.get("labels") or {}).get("workspace") == workspace_id
+            and (item.get("labels") or {}).get("kind") == "primary"]
+
+
+def _server_address(state: WorkspaceLifecycleState, server_id: str) -> Optional[str]:
+    status, payload = _emulator(state, "GET", "servers/" + urllib.parse.quote(server_id, safe=""))
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    server = payload.get("server") or {}
+    return (((server.get("public_net") or {}).get("ipv4") or {}).get("ip"))
+
+
+def step_create_and_list(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    created = _create_workspace(state, name="Simulator arm64 lifecycle")
+    state.facts["workspace_id"] = created["id"]
+    workspace = _wait_workspace(state, created["id"], phase="ready", desired="running")
+    listed = _api(state, "GET", "/api/development-workspaces?"
+                   + urllib.parse.urlencode({"organizationId": state.facts["organization_id"]}))
+    if not isinstance(listed, list) or not any(item.get("id") == created["id"] for item in listed):
+        raise StepFailed("created workspace is missing from the organization workspace list")
+    if (workspace.get("volumeStatus") != "local" or workspace.get("volumeSizeGb") != 0
+            or workspace.get("providerVolumeId") is not None or workspace.get("storageLayout") != 3):
+        raise StepFailed("workspace did not use local primary storage")
+    vm = _vm(state, workspace)
+    if vm.get("sku") != SERVER_TYPE or vm.get("providerServerId") is None:
+        raise StepFailed("workspace primary VM is not the selected simulator arm64 server")
+    state.facts.update(provider_server_id=str(vm["providerServerId"]), initial_ipv4=_server_address(
+        state, str(vm["providerServerId"])))
+    if not state.facts["initial_ipv4"]:
+        raise StepFailed("workspace server has no emulator IPv4 address")
+    return {"workspace_id": created["id"], "phase": workspace.get("phase"),
+            "desired_state": workspace.get("desiredState"), "server_id": str(vm["providerServerId"]),
+            "ipv4": state.facts["initial_ipv4"], "storage": workspace.get("volumeStatus"),
+            "volume_size_gb": workspace.get("volumeSizeGb"), "external_volume": False}
+
+
+def step_t3(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    workspace = _get_workspace(state, state.facts["workspace_id"])
+    vm = _vm(state, workspace)
+    launch = _api(state, "POST", "/api/development-workspaces/{}/vms/{}/launch".format(
+        urllib.parse.quote(workspace["id"], safe=""), urllib.parse.quote(vm["id"], safe="")),
+        {"generation": vm["generation"], "service": "t3"})
+    url = launch.get("url") if isinstance(launch, dict) else None
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise StepFailed("gateway did not issue an HTTPS T3 launch URL")
+    probe = r"""
+import json, sys, urllib.error, urllib.request
+url = sys.stdin.read()
+try:
+    response = urllib.request.urlopen(url, timeout=90)
+    status = response.status
+except urllib.error.HTTPError as error:
+    status = error.code
+print(json.dumps({"status": status}))
+"""
+    result = state.runner.sh("python3 -c {}".format(shlex.quote(probe)), timeout=120,
+                             input_bytes=url.encode("utf-8"))
+    if result.returncode:
+        raise StepFailed("T3 gateway request failed TLS or transport validation")
+    try:
+        status = json.loads(result.output).get("status")
+    except (ValueError, AttributeError):
+        status = None
+    if status != 200:
+        raise StepFailed("T3 gateway returned HTTP {}".format(status))
+    from urllib.parse import urlsplit
+    return {"t3_http": status, "gateway_host": urlsplit(url).hostname, "tls_verified": True}
+
+
+def step_stop_start(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    workspace_id = state.facts["workspace_id"]
+    org_id = state.facts["organization_id"]
+    base = "/api/development-workspaces/{}".format(urllib.parse.quote(workspace_id, safe=""))
+    query = "?" + urllib.parse.urlencode({"organizationId": org_id})
+    _api(state, "POST", base + "/stop" + query)
+    stopped = _wait_workspace(state, workspace_id, phase="stopped", desired="stopped", timeout=900)
+    stopped_vm = _vm(state, stopped)
+    if str(stopped_vm.get("providerServerId")) != state.facts["provider_server_id"]:
+        raise StepFailed("workspace stop replaced or lost its provider server")
+    if _server_address(state, state.facts["provider_server_id"]) != state.facts["initial_ipv4"]:
+        raise StepFailed("workspace stop changed its provider IPv4")
+    _api(state, "POST", base + "/start" + query)
+    started = _wait_workspace(state, workspace_id, phase="ready", desired="running", timeout=WORKSPACE_TIMEOUT)
+    started_vm = _vm(state, started)
+    address = _server_address(state, state.facts["provider_server_id"])
+    if (str(started_vm.get("providerServerId")) != state.facts["provider_server_id"]
+            or address != state.facts["initial_ipv4"]):
+        raise StepFailed("workspace start did not retain the same provider server and IPv4")
+    return {"stopped_phase": stopped.get("phase"), "started_phase": started.get("phase"),
+            "same_server_id": True, "same_ipv4": True}
+
+
+def _delete_workspace(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, Any]:
+    path = "/api/development-workspaces/{}?{}".format(
+        urllib.parse.quote(workspace_id, safe=""),
+        urllib.parse.urlencode({"organizationId": state.facts["organization_id"],
+                                "confirmPermanentDeletion": "true"}))
+    response = _api(state, "DELETE", path, expected=(200, 202))
+    return response if isinstance(response, dict) else {}
+
+
+def _assert_provider_resources_removed(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, int]:
+    organization_id = state.facts["organization_id"]
+    counts = {
+        "servers": len(_owned(_emulator_resources(state, "servers"), organization_id, workspace_id)),
+        "primary_ips": len(_owned(_emulator_resources(state, "primary_ips"), organization_id, workspace_id)),
+        "firewalls": len(_owned(_emulator_resources(state, "firewalls"), organization_id, workspace_id)),
+    }
+    if any(counts.values()):
+        raise StepFailed("deleted workspace still owns emulator resources")
+    return counts
+
+
+def step_delete(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    workspace_id = state.facts["workspace_id"]
+    _delete_workspace(state, workspace_id)
+    deadline = time.monotonic() + WORKSPACE_TIMEOUT
+    while True:
+        current = _get_workspace(state, workspace_id)
+        if current.get("phase") == "deleted":
+            break
+        if time.monotonic() >= deadline:
+            raise StepFailed("workspace deletion did not complete")
+        state.sleep(5)
+    removed = _assert_provider_resources_removed(state, workspace_id)
+    return {"phase": "deleted", "resources_remaining": removed}
+
+
+def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    _set_faults(state, [OUTCOME_UNKNOWN_FAULT])
+    created = _create_workspace(state, name="Simulator unknown create outcome")
+    workspace_id = created["id"]
+    state.facts["unknown_workspace_id"] = workspace_id
+    workspace = _wait_workspace(state, workspace_id, phase="ready", desired="running")
+    vm = _vm(state, workspace)
+    server_id = str(vm.get("providerServerId") or "")
+    matches = _owned(_emulator_resources(state, "servers"), state.facts["organization_id"], workspace_id)
+    fired = _fault_state(state)
+    if (not server_id or len(matches) != 1 or str(matches[0].get("id")) != server_id
+            or len((fired or {}).get("fired", [])) != 1):
+        raise StepFailed("worker did not reconcile the uncertain server create exactly once")
+    _delete_workspace(state, workspace_id)
+    deadline = time.monotonic() + WORKSPACE_TIMEOUT
+    while _get_workspace(state, workspace_id).get("phase") != "deleted":
+        if time.monotonic() >= deadline:
+            raise StepFailed("reconciled workspace deletion did not complete")
+        state.sleep(5)
+    _assert_provider_resources_removed(state, workspace_id)
+    return {"outcome_unknown_injected": True, "fault_fired": True, "server_creates": len(matches),
+            "reconciled_ready": True, "cleanup": "complete"}
+
+
+def step_emulator_loss_recovery(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    _set_faults(state, [IN_FLIGHT_FAULT])
+    created = _create_workspace(state, name="Simulator emulator loss")
+    workspace_id = created["id"]
+    deadline = time.monotonic() + 180
+    while True:
+        fired = _fault_state(state)
+        if any(item.get("method") == "POST" and item.get("path") == "/v1/servers"
+               and item.get("kind") == "delay" for item in fired.get("fired", [])):
+            break
+        if time.monotonic() >= deadline:
+            raise StepFailed("workspace provisioning never reached the injected server-create boundary")
+        state.sleep(1)
+
+    handle = state.emulator
+    os.kill(handle.pid, signal.SIGKILL)
+    from harness import emulator_service, emulator_supervisor
+
+    status = state.components.supervised_emulator_status(state.context)
+    try:
+        state.components.attach_supervised_emulator(state.context)
+    except emulator_supervisor.EmulatorLost:
+        loss_reported = True
+    else:
+        loss_reported = False
+    if status.get("status") != "lost" or not loss_reported:
+        raise StepFailed("the run did not report EmulatorLost after its emulator process was killed")
+
+    try:
+        snapshot = emulator_service.read_private_json(os.path.join(handle.state_dir, emulator_service.STATE))
+        emulator_state = snapshot.get("state") or {}
+    except (OSError, ValueError, emulator_service.PrivateFileError) as error:
+        raise StepFailed("the durable emulator snapshot could not verify the loss boundary") from error
+    servers = _owned(emulator_state.get("servers", []), state.facts["organization_id"], workspace_id)
+    if servers:
+        raise StepFailed("provider create mutated the emulator after the loss boundary")
+
+    try:
+        _api(state, "DELETE", "/api/development-workspaces/{}?{}".format(
+            urllib.parse.quote(workspace_id, safe=""),
+            urllib.parse.urlencode({"organizationId": state.facts["organization_id"],
+                                   "confirmPermanentDeletion": "true"})), expected=(200, 202, 409, 503))
+    except StepFailed:
+        pass
+    state.sleep(10)
+    current = _get_workspace(state, workspace_id)
+    if current.get("phase") == "deleted":
+        raise StepFailed("workspace teardown reported success while the provider emulator was lost")
+    return {"emulator": "lost", "loss_reported": "EmulatorLost", "server_creates": 0,
+            "workspace_delete_phase": current.get("phase"), "teardown_fail_closed": True,
+            "recovery": "not restarted with empty state"}
+
+
+STEPS = [
+    Step("workspace-provider", step_register_workspace_provider, ("owner-bootstrap",)),
+    Step("workspace-create-list", step_create_and_list, ("workspace-provider",)),
+    Step("workspace-t3", step_t3, ("workspace-create-list",)),
+    Step("workspace-stop-start", step_stop_start, ("workspace-t3",)),
+    Step("workspace-delete", step_delete, ("workspace-stop-start",)),
+    Step("workspace-outcome-unknown", step_outcome_unknown, ("workspace-delete",)),
+    Step("emulator-loss-recovery", step_emulator_loss_recovery, ("workspace-outcome-unknown",)),
+]
+
+
+def build(**_options) -> Scenario:
+    steps = []
+    for step in seed_deploy.STEPS:
+        if step.name == "emulator-forward":
+            steps.append(Step("supervised-emulator", step_supervise_emulator, ("upload",)))
+            step = Step(step.name, step.run, step.requires + ("supervised-emulator",), step.description)
+        steps.append(step)
+    return Scenario(NAME, steps + list(STEPS), description=__doc__.strip().splitlines()[0])
+
+
+State = WorkspaceLifecycleState
