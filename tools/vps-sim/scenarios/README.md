@@ -1,0 +1,72 @@
+# Local end-to-end scenarios
+
+`vps-sim run SCENARIO` runs a named scenario against fresh Lima VMs and the
+Hetzner emulator on this Mac. A run is local end-to-end evidence, not provider
+qualification. For the design and decisions D1–D5, see the
+[local VPS simulator spec](../../../docs/specs/local-vps-simulator.md).
+
+```sh
+PATH=/opt/homebrew/opt/openssl@3/bin:$PATH \
+  tools/vps-sim/vps-sim --checkout OWNER_CHECKOUT run seed-deploy \
+  [--source CLEAN_CHECKOUT] [--runner-cli LINUX_ARM64_CLI] [--until STEP] [--keep]
+```
+
+`--checkout` is the owning (non-linked) checkout whose git-ignored
+`.local/artifacts/` holds run state. `--source` is the clean commit under test
+and defaults to the checkout. `--until STEP` stops after that step and reports
+`partial`. `--keep` leaves guest-side processes running for inspection. The
+harness still records every resource, so `vps-sim down --run-id ID --purge`
+removes them.
+
+Each run writes `scenario-NAME.json` (mode 0600) in its run directory. It holds
+per-step status, timings and sanitized evidence, plus the teardown result. The
+exit codes are 0 for passed, 1 for failed, 3 for blocked and 4 for failed
+teardown.
+
+## seed-deploy (#366)
+
+This scenario seeds a Municode control plane from exact local source with the
+real `municode seed` CLI. It uses two VMs: runner `r` and the seed target that
+the emulator creates. The steps and their dependencies are listed in the
+[module docstring](seed_deploy.py). In outline:
+
+1. Build an arm64 bundle with `build_release.py --platform linux/arm64`.
+2. Build a simulator-enabled linux-arm64 CLI at the same revision.
+3. Start the runner, the DNS/Pebble seam and the test-CA trust.
+4. Expose the emulator privately through a relay.
+5. Run `seed plan`, then `apply`, then `resume`. The CLI's host-key pin must
+   equal the driver's.
+6. Check the installed revision and `local-build` trust through
+   `/health/version`.
+7. Complete first-owner setup and approve a real `municode login --no-browser`.
+
+To reuse a prebuilt bundle for the same clean revision, set
+`VPS_SIM_BUNDLE_DIR=<release output directory>`. The scenario rejects a bundle
+whose revision, dirty flag or platform differs.
+
+## Adding a scenario (#367, #368, #369)
+
+1. Add a module with these members:
+   - `NAME`
+   - `build() -> Scenario`
+   - a `State` class accepting `host`, `context`, `source_root`, `runner_cli` and
+     any `OPTIONS`
+   - optionally `OPTIONS`, for example `("previous_source",)` for upgrades
+
+   Then list the module in `registry()` in `__init__.py`.
+2. To reuse the seeded control plane, subclass `seed_deploy.SeedDeployState`.
+   Build the scenario from `seed_deploy.STEPS`, followed by the new steps, each
+   declaring its requirements. Steps return JSON evidence, raise `StepFailed`,
+   or raise `Blocked([...issues])` when a seam is missing. Steps that depend on
+   a blocked step are reported as blocked and do not run.
+3. Gate a product seam on `capabilities.require(root, [keys])` and add a probe
+   key in `capabilities.py` for anything new.
+4. Register cleanup with `state.closers.add(name, fn, guest=...)`. Record
+   external resources through `state.context.record(...)` so that
+   `vps-sim down` can remove them after an interrupted run.
+5. Add focused tests to `tests/test_scenarios.py` with `FakeRunner` and
+   `make_state`.
+
+```sh
+python3 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-sim
+```

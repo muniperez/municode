@@ -6,7 +6,7 @@ For the design, decisions and test tiers, see the
 Provenance: ported from the Selfrun local VPS simulator
 ([muniperez/selfrun#559](https://github.com/muniperez/selfrun/pull/559),
 `tools/vps-sim` at `e49addba82a1861f62111790702860c1438a3560`) with Municode
-identifiers. Scenarios (`scenarios/`) are added separately (#366).
+identifiers. End-to-end scenarios live in [`scenarios/`](scenarios/README.md) (#366).
 
 This is a local, synthetic test double, not Hetzner or a provider qualification.
 It uses Python 3.9+ and the standard library only. The standalone entry point's
@@ -298,6 +298,7 @@ driver calls must not be abandoned while mutating a VM.
 python3 -B -m unittest discover -s tools/vps-sim/tests -p 'test_*.py'
 python3 -B -m unittest discover -s tools/vps-sim/harness/tests -t tools/vps-sim/harness/tests
 python3 -B -m unittest discover -s tools/vps-sim/dns-acme -p 'test_*.py'
+python3 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-sim
 ```
 
 The suites need no VM, network or provider account and write scratch files only

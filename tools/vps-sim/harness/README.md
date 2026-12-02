@@ -12,7 +12,7 @@ tools/vps-sim/vps-sim list
 tools/vps-sim/vps-sim down --run-id ID [--purge]
 tools/vps-sim/vps-sim guest-status | guest-reconcile --run-id ID   # guest maintenance guard, see below
 tools/vps-sim/vps-sim up | run smoke | shell | proxy --run-id ID   # seams, see below
-tools/vps-sim/vps-sim run SCENARIO [--until STEP] [--keep]        # scenarios/ (#366), when present
+tools/vps-sim/vps-sim run SCENARIO [--until STEP] [--keep]        # scenarios/, e.g. seed-deploy (#366)
 ```
 
 `--checkout PATH` (or `VPS_SIM_CHECKOUT`) selects the owning git checkout.
