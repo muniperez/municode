@@ -17,6 +17,8 @@ system trust, which `test-ca-trust` extends with the run's test root):
 5. `GET  /api/me` -> the single owned organization.
 6. `POST /api/cli-login-sessions/<id>/approve` with cookies, `Origin` and `X-Municode-CSRF`,
    body `{organizationId}`. The CLI then exchanges the approved session for its token.
+7. `POST /api/api-keys` with the dashboard session creates a short-lived-run scoped credential.
+   The one-time token is written to a 0600 file and never printed.
 
 The generated password stays in `--secret-dir` (0700/0600) and is never printed. stdout
 carries one JSON object of non-secret identifiers.
@@ -35,6 +37,10 @@ import urllib.request
 
 CSRF_HEADER = "X-Municode-CSRF"
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+WORKSPACE_LIFECYCLE_SCOPES = [
+    "providers:read", "providers:write", "plans:read", "plans:write",
+    "workspaces:read", "workspaces:write",
+]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -125,9 +131,21 @@ def bootstrap(args, stdin=None, client=None):
     organization = owned_organization(client)
     approved = client.call("POST", "/api/cli-login-sessions/{}/approve".format(args.cli_session),
                            {"organizationId": organization})
+    key = client.call("POST", "/api/api-keys", {
+        "organizationId": organization, "name": "vps-sim workspace lifecycle",
+        "scopes": WORKSPACE_LIFECYCLE_SCOPES,
+    }, expect=(201,))
+    token = key.get("token")
+    if not token:
+        raise SystemExit("scoped workspace API key was not returned")
+    token_path = os.path.join(args.secret_dir, "workspace-lifecycle.token")
+    fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(token + "\n")
     print(json.dumps({"organizationId": organization, "setupBefore": status.get("state"),
                       "setupAfter": after.get("state"), "approval": approved.get("status"),
                       "scopes": approved.get("scopes"),
+                      "workspaceApiKeyScopes": WORKSPACE_LIFECYCLE_SCOPES,
                       "signInMethods": sorted(k for k in ("password", "passkey") if capabilities.get(k) is True)}))
 
 

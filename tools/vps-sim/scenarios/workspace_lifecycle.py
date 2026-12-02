@@ -33,8 +33,7 @@ class WorkspaceLifecycleState(seed_deploy.SeedDeployState):
 
 
 def _token_file() -> str:
-    digest = hashlib.sha256(("https://" + seed_deploy.API).encode("utf-8")).hexdigest()
-    return "{}/municode/tokens/{}.token".format(seed_deploy.CONFIG_HOME, digest)
+    return seed_deploy.OWNER_DIR + "/workspace-lifecycle.token"
 
 
 _API_CLIENT = r"""

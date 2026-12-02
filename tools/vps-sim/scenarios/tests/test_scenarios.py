@@ -321,6 +321,7 @@ class SeedDeployTests(unittest.TestCase):
             ("POST", "/api/account/flows/login"): {"session": {"csrfToken": "x1"}},
             ("GET", "/api/me"): {"organizations": [{"id": "org_9", "role": "owner"}]},
             ("POST", "/api/cli-login-sessions/s1/approve"): {"status": "approved", "scopes": ["a"]},
+            ("POST", "/api/api-keys"): {"token": "mncd_test_scoped"},
         }
 
         def call(client, method, path, body=None, **kwargs):
@@ -338,11 +339,18 @@ class SeedDeployTests(unittest.TestCase):
         self.assertIsNone(setup[4])
         approve = next(c for c in calls if c[1].endswith("/approve"))
         self.assertEqual((approve[2], approve[4]), ({"organizationId": "org_9"}, "x1"))
+        key_call = next(c for c in calls if c[1] == "/api/api-keys")
+        self.assertEqual(key_call[3]["expect"], (201,))
+        self.assertEqual(set(key_call[2]["scopes"]), set(owner.WORKSPACE_LIFECYCLE_SCOPES))
+        token_path = secret_dir / "workspace-lifecycle.token"
+        self.assertEqual(token_path.read_text(), "mncd_test_scoped\n")
+        self.assertEqual(stat.S_IMODE(token_path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE((secret_dir / "owner-password").stat().st_mode), 0o600)
         self.assertNotIn("secret", out.getvalue())
         self.assertNotIn(setup[2]["password"], out.getvalue())
         self.assertEqual(json.loads(out.getvalue())["signInMethods"], ["passkey", "password"])
         self.assertEqual(json.loads(out.getvalue())["organizationId"], "org_9")
+        self.assertNotIn("mncd_test_scoped", out.getvalue())
         with self.assertRaises(SystemExit):
             owner.main(["bootstrap", "--api", "a", "--console", "c", "--email", "e", "--secret-dir", str(secret_dir),
                         "--cli-session", "../x"])
