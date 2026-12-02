@@ -202,11 +202,19 @@ def create_vm(run, adapter, server_id, name, payload=None, keys=(), emulator=Non
         if payload is not None:
             body["user_data"] = payload.decode("utf-8")
         server = emulator.call("POST", "servers", body)["server"]
-        if server["id"] != server_id or server["status"] != "running":
-            raise SmokeFailure("The emulator did not return the expected running server")
-        ipv4 = server["public_net"]["ipv4"]["ip"]
-        inspected = emulator.call("GET", "servers/" + str(server_id))["server"]
-        if inspected["status"] != "running" or inspected["public_net"]["ipv4"]["ip"] != ipv4:
+        if server["id"] != server_id or server["status"] not in ("initializing", "running"):
+            raise SmokeFailure("The emulator did not return the expected server")
+        # Create answers before the VM boots, like Hetzner's asynchronous create action.
+        deadline = time.monotonic() + 900
+        while True:
+            inspected = emulator.call("GET", "servers/" + str(server_id))["server"]
+            if inspected["status"] == "running":
+                break
+            if inspected["status"] != "initializing" or time.monotonic() > deadline:
+                raise SmokeFailure("The emulator server did not reach running")
+            time.sleep(2)
+        ipv4 = inspected["public_net"]["ipv4"]["ip"]
+        if not ipv4:
             raise SmokeFailure("The emulator could not inspect its created server")
     matches = [instance for instance, _, meta in run._states() if meta.get("server_id") == server_id]
     if len(matches) != 1:

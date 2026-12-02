@@ -58,6 +58,10 @@ def locked():
     return ApiError(423, "locked", "The server has a running action.")
 
 
+def in_use(kind):
+    return ApiError(422, "resource_in_use", "The {} is still in use.".format(kind))
+
+
 def driver_failed():
     return ApiError(503, "driver_error", "VM driver outcome unavailable; reconcile before retrying.")
 
@@ -241,6 +245,54 @@ def _resource_id(value):
     return int(value)
 
 
+def _cidrs(value):
+    if not isinstance(value, list) or len(value) > 100:
+        raise invalid()
+    result = []
+    for item in value:
+        if not isinstance(item, str) or "/" not in item:
+            raise invalid()
+        try:
+            ipaddress.ip_network(item, strict=True)
+        except ValueError:
+            raise invalid()
+        result.append(item)
+    return result
+
+
+def _firewall_rules(value):
+    """Hetzner firewall rules; stored and reported but never enforced on a VM."""
+    if not isinstance(value, list) or len(value) > 50:
+        raise invalid()
+    rules = []
+    for item in value:
+        rule = _object(item, {"direction", "protocol"},
+                       {"direction", "protocol", "port", "source_ips", "destination_ips", "description"})
+        direction, protocol = rule["direction"], rule["protocol"]
+        if direction not in ("in", "out") or protocol not in FIREWALL_PROTOCOLS:
+            raise invalid()
+        port = rule.get("port")
+        if protocol in ("tcp", "udp"):
+            match = PORT.fullmatch(port) if isinstance(port, str) else None
+            if match is None or any(int(part) > 65535 for part in match.groups() if part) or (
+                    match.group(2) and int(match.group(2)) < int(match.group(1))):
+                raise invalid()
+        elif port is not None:
+            raise invalid()
+        description = rule.get("description")
+        if description is not None and (not isinstance(description, str) or len(description) > 255):
+            raise invalid()
+        source = _cidrs(rule.get("source_ips", []))
+        destination = _cidrs(rule.get("destination_ips", []))
+        if direction == "in" and (not source or destination):
+            raise invalid()
+        if direction == "out" and (not destination or source):
+            raise invalid()
+        rules.append({"description": description, "direction": direction, "protocol": protocol,
+                      "port": port, "source_ips": source, "destination_ips": destination})
+    return rules
+
+
 @dataclass
 class KeyRecord:
     id: int
@@ -269,6 +321,8 @@ class ServerRecord:
     state: str = "ready"
     # Status reported while a power or snapshot action runs in the background.
     busy_status: Optional[str] = None
+    # Firewall IDs requested at create; recorded and reported, never enforced.
+    firewalls: list = field(default_factory=list)
 
 
 def _start_thread(job):
@@ -285,13 +339,49 @@ class PrimaryIpRecord:
     created: str
     auto_delete: bool = True
     assignee_id: Optional[int] = None
+    labels: Dict[str, str] = field(default_factory=dict)
 
     def response(self):
         return {"id": self.id, "name": "primary_ip-{}".format(self.id), "ip": self.ip or None, "type": "ipv4",
                 "location": dict(self.location), "auto_delete": self.auto_delete,
                 "assignee_type": "server" if self.assignee_id is not None else "unassigned",
                 "assignee_id": self.assignee_id, "blocked": False, "created": self.created,
-                "labels": {}, "protection": {"delete": False}}
+                "labels": dict(self.labels), "protection": {"delete": False}}
+
+
+@dataclass
+class FirewallRecord:
+    id: int
+    name: str
+    labels: Dict[str, str]
+    rules: list
+    created: str
+    # Server IDs in `applied_to`, in application order.
+    servers: list = field(default_factory=list)
+
+    def response(self):
+        return {"id": self.id, "name": self.name, "labels": dict(self.labels), "created": self.created,
+                "rules": [dict(rule, source_ips=list(rule["source_ips"]),
+                               destination_ips=list(rule["destination_ips"])) for rule in self.rules],
+                "applied_to": [{"type": "server", "server": {"id": server_id}} for server_id in self.servers]}
+
+
+@dataclass
+class VolumeRecord:
+    id: int
+    name: str
+    size: int
+    location: dict
+    labels: Dict[str, str]
+    format: Optional[str]
+    created: str
+    server: Optional[int] = None
+
+    def response(self):
+        return {"id": self.id, "name": self.name, "size": self.size, "location": dict(self.location),
+                "server": self.server, "linux_device": "/dev/disk/by-id/scsi-0HC_Volume_{}".format(self.id),
+                "format": self.format, "status": "available", "created": self.created,
+                "labels": dict(self.labels), "protection": {"delete": False}}
 
 
 @dataclass
@@ -319,7 +409,11 @@ class ImageRecord:
 
 
 FAULT_KINDS = ("http", "delay", "outcome_unknown", "action_running", "action_error")
-ACTION_ROUTE = re.compile(r"/v1/servers/[^/]+/actions/[^/]+\Z")
+ACTION_ROUTE = re.compile(r"/v1/(servers|volumes|firewalls|primary_ips)/[^/]+/actions/[^/]+\Z")
+ACTION_RESOURCES = {"servers": "server", "volumes": "volume", "firewalls": "firewall",
+                    "primary_ips": "primary_ip"}
+FIREWALL_PROTOCOLS = ("tcp", "udp", "icmp", "esp", "gre")
+PORT = re.compile(r"(?:any|([1-9][0-9]{0,4})(?:-([1-9][0-9]{0,4}))?)\Z")
 HTTP_FAULTS = {429: "rate_limit_exceeded", 500: "service_error", 502: "service_error",
                503: "unavailable", 504: "timeout"}
 POWER_COMMANDS = ("shutdown", "poweroff", "poweron", "reboot")
@@ -388,6 +482,8 @@ class HetznerSimulator:
         self._servers: Dict[int, ServerRecord] = {}
         self._primary_ips: Dict[int, PrimaryIpRecord] = {}
         self._images: Dict[int, ImageRecord] = {}
+        self._firewalls: Dict[int, FirewallRecord] = {}
+        self._volumes: Dict[int, VolumeRecord] = {}
         self._actions: Dict[int, dict] = {}
         self._pending: Dict[int, list] = {}
         self._faults: list = []
@@ -396,6 +492,8 @@ class HetznerSimulator:
         self._next_server = 1
         self._next_ip = 1
         self._next_image = 100001
+        self._next_firewall = 1
+        self._next_volume = 1
         self._next_action = 1
         self._clock = 0
 
@@ -500,8 +598,12 @@ class HetznerSimulator:
             "datacenter": {"location": dict(record.location)},
             "server_type": dict(record.server_type), "image": dict(record.image),
             "public_net": {"ipv4": {"id": primary.id, "ip": primary.ip or None, "blocked": False},
-                           "ipv6": None, "floating_ips": [], "firewalls": []},
-            "private_net": [], "volumes": [],
+                           "ipv6": None, "floating_ips": [],
+                           "firewalls": [{"id": firewall_id,
+                                          "status": "applied" if record.state == "ready" else "pending"}
+                                         for firewall_id in record.firewalls]},
+            "private_net": [],
+            "volumes": sorted(volume.id for volume in self._volumes.values() if volume.server == record.id),
         }
 
     def _action(self, command, resources, *, fault=None, run=None, record=None, busy_status=None):
@@ -578,6 +680,14 @@ class HetznerSimulator:
             self._finish(action)
         except ApiError as error:
             self._finish(action, error=error.code)
+
+    def _require_unlocked(self, *resources):
+        """423 while any running action (background or injected `action_running`) touches a resource."""
+        wanted = {(kind, resource_id) for kind, resource_id in resources}
+        for action in self._actions.values():
+            if action["status"] == "running" and any(
+                    (item["type"], item["id"]) in wanted for item in action["resources"]):
+                raise locked()
 
     def _require_capability(self, name):
         method = getattr(self.driver, name, None)
@@ -659,7 +769,7 @@ class HetznerSimulator:
     def create_server(self, payload):
         _object(payload, {"name", "location", "server_type", "image"},
                 {"name", "location", "server_type", "image", "ssh_keys", "labels",
-                 "public_net", "user_data", "start_after_create"})
+                 "public_net", "user_data", "start_after_create", "firewalls"})
         name = _name(payload["name"])
         labels = _labels(payload.get("labels", {}))
         if "user_data" in payload and not isinstance(payload["user_data"], str):
@@ -699,6 +809,13 @@ class HetznerSimulator:
                 or any(type(key) is not int or key < 1 for key in key_ids)
                 or len(set(key_ids)) != len(key_ids)):
             raise invalid()
+        firewalls = payload.get("firewalls", [])
+        if not isinstance(firewalls, list) or len(firewalls) > 5:
+            raise invalid()
+        firewall_ids = [_object(item, {"firewall"}, {"firewall"})["firewall"] for item in firewalls]
+        if (any(type(item) is not int or item < 1 for item in firewall_ids)
+                or len(set(firewall_ids)) != len(firewall_ids)):
+            raise invalid()
         with self._lock:
             snapshot = next((item for item in self._images.values()
                              if str(item.id) == str(image_ref)), None)
@@ -728,6 +845,9 @@ class HetznerSimulator:
                 raise conflict()
             if any(key_id not in self._keys for key_id in key_ids):
                 raise missing()
+            if any(firewall_id not in self._firewalls for firewall_id in firewall_ids):
+                raise missing()
+            self._require_unlocked(*(("firewall", firewall_id) for firewall_id in firewall_ids))
             server_id = self._next_server
             self._next_server += 1
             if retained is None:
@@ -735,8 +855,11 @@ class HetznerSimulator:
                 self._next_ip += 1
             else:
                 ip_id = retained.id
-            record = ServerRecord(server_id, name, location, size, image, labels, ip_id)
+            record = ServerRecord(server_id, name, location, size, image, labels, ip_id,
+                                  firewalls=list(firewall_ids))
             record.state = "creating"
+            for firewall_id in firewall_ids:
+                self._firewalls[firewall_id].servers.append(server_id)
             request = VmCreateRequest(
                 server_id, name, size["name"], location["name"], system_name,
                 size["architecture"], size["cores"], size["memory"] * 1024, size["disk"],
@@ -798,6 +921,7 @@ class HetznerSimulator:
             action["error"]["message"] = "The VM driver could not create the server."
             if outcome == "failed":
                 del self._servers[record.id]
+                self._detach_firewalls(record.id)
                 if request.ipv4 is not None:
                     primary.assignee_id = None
                 else:
@@ -817,15 +941,19 @@ class HetznerSimulator:
             return {
                 "counters": {"next_key": self._next_key, "next_server": self._next_server,
                              "next_ip": self._next_ip, "next_image": self._next_image,
+                             "next_firewall": self._next_firewall, "next_volume": self._next_volume,
                              "next_action": self._next_action, "clock": self._clock},
                 "ssh_keys": [{"id": key.id, "name": key.name, "fingerprint": key.fingerprint,
                               "labels": dict(key.labels)} for key in sorted(self._keys.values(), key=lambda k: k.id)],
                 "servers": [{"id": record.id, "name": record.name, "labels": dict(record.labels),
                              "location": record.location["name"], "server_type": record.server_type["name"],
                              "image": record.image.get("id"), "primary_ip_id": record.primary_ip_id,
+                             "firewalls": list(record.firewalls),
                              "state": record.state, "busy_status": record.busy_status} for record in servers],
                 "primary_ips": [primary.response() for _, primary in sorted(self._primary_ips.items())],
                 "images": [image.response() for _, image in sorted(self._images.items())],
+                "firewalls": [firewall.response() for _, firewall in sorted(self._firewalls.items())],
+                "volumes": [volume.response() for _, volume in sorted(self._volumes.items())],
                 "actions": [json.loads(json.dumps(action)) for _, action in sorted(self._actions.items())],
                 "pending_actions": [{"id": action_id, "polls": pending[0]}
                                     for action_id, pending in sorted(self._pending.items())],
@@ -837,6 +965,11 @@ class HetznerSimulator:
                     "running_actions": running,
                 },
             }
+
+    def _detach_firewalls(self, server_id):
+        for firewall in self._firewalls.values():
+            if server_id in firewall.servers:
+                firewall.servers.remove(server_id)
 
     def wait_for_creates(self, timeout=None):
         """Join background create, power and snapshot actions."""
@@ -856,6 +989,7 @@ class HetznerSimulator:
                 raise missing()
             if record.state == "creating" or record.busy_status is not None:
                 raise locked()
+            self._require_unlocked(("server", server_id))
             # The driver runs outside the API lock (it may wait for another VM's boot);
             # meanwhile the server reports `deleting` and other actions get 423.
             record.busy_status = "deleting"
@@ -870,6 +1004,11 @@ class HetznerSimulator:
         release_ip = None
         with self._lock:
             del self._servers[server_id]
+            # Like Hetzner, the firewalls stop listing the server and its volumes are detached.
+            self._detach_firewalls(server_id)
+            for volume in self._volumes.values():
+                if volume.server == server_id:
+                    volume.server = None
             primary = self._primary_ips.get(record.primary_ip_id)
             if primary is not None:
                 primary.assignee_id = None
@@ -893,6 +1032,7 @@ class HetznerSimulator:
                 raise missing()
             if record.state == "creating" or record.busy_status is not None:
                 raise locked()
+            self._require_unlocked(("server", server_id))
             resources = [{"id": server_id, "type": "server"}]
             if command == "create_image":
                 return self._create_image(record, payload or {}, resources, fault)
@@ -1010,10 +1150,17 @@ class HetznerSimulator:
                 raise missing()
             return {"primary_ip": primary.response()}
 
+    def list_primary_ips(self, query):
+        _only_query(query, {"name", "label_selector", "page", "per_page"})
+        with self._lock:
+            items = [primary.response() for _, primary in sorted(self._primary_ips.items())]
+        return _pagination(_filter(items, query, labels=True), "primary_ips", query)
+
     def update_primary_ip(self, ip_id, payload):
-        _object(payload, set(), {"auto_delete"})
+        _object(payload, set(), {"auto_delete", "labels"})
         if "auto_delete" in payload and type(payload["auto_delete"]) is not bool:
             raise invalid()
+        labels = _labels(payload["labels"]) if "labels" in payload else None
         with self._lock:
             primary = self._primary_ips.get(ip_id)
             if primary is None:
@@ -1022,6 +1169,8 @@ class HetznerSimulator:
                 raise driver_failed()
             if "auto_delete" in payload:
                 primary.auto_delete = payload["auto_delete"]
+            if labels is not None:
+                primary.labels = labels
             return {"primary_ip": primary.response()}
 
     def delete_primary_ip(self, ip_id):
@@ -1041,7 +1190,7 @@ class HetznerSimulator:
                     self._primary_ips[ip_id] = primary
                 raise
 
-    def assign_primary_ip(self, ip_id, payload):
+    def assign_primary_ip(self, ip_id, payload, fault=None):
         _object(payload, {"assignee_id"}, {"assignee_id", "assignee_type"})
         if (type(payload["assignee_id"]) is not int or payload["assignee_id"] < 1
                 or payload.get("assignee_type", "server") != "server"):
@@ -1053,11 +1202,184 @@ class HetznerSimulator:
             if primary.assignee_id != payload["assignee_id"]:
                 # Moving an address onto an existing VM is not supported by the drivers.
                 raise unsupported()
-            return {"action": self._action("assign_primary_ip", [{"id": ip_id, "type": "primary_ip"}])}
+            self._require_unlocked(("primary_ip", ip_id))
+            return {"action": self._action("assign_primary_ip", [{"id": ip_id, "type": "primary_ip"}],
+                                           fault=fault)}
 
-    def get_action(self, action_id):
+    # Firewalls are recorded and reported (rules, `applied_to`, server `public_net.firewalls`)
+    # but never enforced on a VM.
+    def list_firewalls(self, query):
+        _only_query(query, {"name", "label_selector", "page", "per_page"})
         with self._lock:
-            if action_id not in self._actions:
+            items = [firewall.response() for _, firewall in sorted(self._firewalls.items())]
+        return _pagination(_filter(items, query, labels=True), "firewalls", query)
+
+    def create_firewall(self, payload):
+        _object(payload, {"name"}, {"name", "labels", "rules", "apply_to"})
+        name, labels = _name(payload["name"]), _labels(payload.get("labels", {}))
+        rules = _firewall_rules(payload.get("rules", []))
+        if not isinstance(payload.get("apply_to", []), list):
+            raise invalid()
+        if payload.get("apply_to"):
+            # Firewalls are applied through `POST servers` `firewalls` only.
+            raise unsupported()
+        with self._lock:
+            if any(firewall.name == name for firewall in self._firewalls.values()):
+                raise conflict()
+            firewall = FirewallRecord(self._next_firewall, name, labels, rules, self._now())
+            self._next_firewall += 1
+            self._firewalls[firewall.id] = firewall
+            actions = []
+            if rules:
+                actions.append(self._action("set_firewall_rules", [{"id": firewall.id, "type": "firewall"}]))
+            return {"firewall": firewall.response(), "actions": actions}
+
+    def get_firewall(self, firewall_id):
+        with self._lock:
+            firewall = self._firewalls.get(firewall_id)
+            if firewall is None:
+                raise missing()
+            return {"firewall": firewall.response()}
+
+    def delete_firewall(self, firewall_id):
+        with self._lock:
+            firewall = self._firewalls.get(firewall_id)
+            if firewall is None:
+                raise missing()
+            self._require_unlocked(("firewall", firewall_id))
+            if firewall.servers:
+                raise in_use("firewall")
+            del self._firewalls[firewall_id]
+
+    def firewall_action(self, firewall_id, command, payload, fault=None):
+        if command != "set_rules":
+            raise unsupported()
+        _object(payload, {"rules"}, {"rules"})
+        rules = _firewall_rules(payload["rules"])
+        with self._lock:
+            firewall = self._firewalls.get(firewall_id)
+            if firewall is None:
+                raise missing()
+            self._require_unlocked(("firewall", firewall_id))
+
+            def run():
+                firewall.rules = rules
+
+            action = self._action("set_firewall_rules", [{"id": firewall_id, "type": "firewall"}],
+                                  fault=fault, run=run)
+            return {"actions": [action]}
+
+    def list_volumes(self, query):
+        _only_query(query, {"name", "label_selector", "status", "page", "per_page"})
+        if query.get("status", "available") not in ("available", "creating"):
+            raise invalid()
+        with self._lock:
+            items = [volume.response() for _, volume in sorted(self._volumes.items())]
+        if "status" in query:
+            items = [item for item in items if item["status"] == query["status"]]
+        return _pagination(_filter(items, query, labels=True), "volumes", query)
+
+    def create_volume(self, payload):
+        _object(payload, {"name", "size"}, {"name", "size", "location", "labels", "format", "automount", "server"})
+        name, labels = _name(payload["name"]), _labels(payload.get("labels", {}))
+        if type(payload["size"]) is not int or not 10 <= payload["size"] <= 10240:
+            raise invalid()
+        if payload.get("format") not in (None, "ext4", "xfs"):
+            raise invalid()
+        if type(payload.get("automount", False)) is not bool:
+            raise invalid()
+        if payload.get("server") is not None or payload.get("automount"):
+            # Creating attached or automounted volumes is not simulated; attach separately.
+            raise unsupported()
+        if not isinstance(payload.get("location"), str):
+            raise invalid()
+        location = next((item for item in catalog.LOCATIONS if item["name"] == payload["location"]), None)
+        if location is None:
+            raise invalid()
+        with self._lock:
+            if any(volume.name == name for volume in self._volumes.values()):
+                raise conflict()
+            volume = VolumeRecord(self._next_volume, name, payload["size"], dict(location), labels,
+                                  payload.get("format"), self._now())
+            self._next_volume += 1
+            self._volumes[volume.id] = volume
+            action = self._action("create_volume", [{"id": volume.id, "type": "volume"}])
+            return {"volume": volume.response(), "action": action, "next_actions": []}
+
+    def get_volume(self, volume_id):
+        with self._lock:
+            volume = self._volumes.get(volume_id)
+            if volume is None:
+                raise missing()
+            return {"volume": volume.response()}
+
+    def delete_volume(self, volume_id):
+        with self._lock:
+            volume = self._volumes.get(volume_id)
+            if volume is None:
+                raise missing()
+            self._require_unlocked(("volume", volume_id))
+            if volume.server is not None:
+                raise in_use("volume")
+            del self._volumes[volume_id]
+
+    def volume_action(self, volume_id, command, payload, fault=None):
+        if command == "attach":
+            _object(payload, {"server"}, {"server", "automount"})
+            if type(payload["server"]) is not int or payload["server"] < 1:
+                raise invalid()
+            if type(payload.get("automount", False)) is not bool:
+                raise invalid()
+            if payload.get("automount"):
+                raise unsupported()
+        elif command == "detach":
+            _object(payload or {}, set(), set())
+        else:
+            raise unsupported()
+        with self._lock:
+            volume = self._volumes.get(volume_id)
+            if volume is None:
+                raise missing()
+            self._require_unlocked(("volume", volume_id))
+            server_id = payload["server"] if command == "attach" else volume.server
+            if command == "detach" and server_id is None:
+                raise ApiError(409, "conflict", "Volume is not attached.")
+            record = self._servers.get(server_id)
+            if record is None:
+                raise missing()
+            if record.state == "creating" or record.busy_status is not None:
+                raise locked()
+            self._require_unlocked(("server", server_id))
+            if record.state != "ready":
+                raise ApiError(409, "conflict", "Server state is unresolved.")
+            if command == "attach":
+                if volume.server == server_id:
+                    raise ApiError(409, "conflict", "Volume is already attached to this server.")
+                if volume.server is not None:
+                    raise ApiError(409, "conflict", "Volume is attached to another server.")
+                if volume.location["name"] != record.location["name"]:
+                    raise invalid()
+                operation = self._require_capability("volume_attach")
+            else:
+                operation = self._require_capability("volume_detach")
+
+            def run():
+                if command == "attach":
+                    self._call_driver(operation, server_id, volume_id, volume.size)
+                    volume.server = server_id
+                else:
+                    self._call_driver(operation, server_id, volume_id)
+                    volume.server = None
+
+            resources = [{"id": volume_id, "type": "volume"}, {"id": server_id, "type": "server"}]
+            return {"action": self._action(command + "_volume", resources, fault=fault, run=run)}
+
+    def get_action(self, action_id, resource=None):
+        with self._lock:
+            action = self._actions.get(action_id)
+            # Resource-scoped polling (`<resource>/actions/{id}`) only finds that resource's actions.
+            if action is None or (resource is not None and not any(
+                    item["type"] == ACTION_RESOURCES[resource] for item in action["resources"])):
                 raise missing()
             self._advance(action_id)
             return {"action": dict(self._actions[action_id])}
@@ -1269,9 +1591,23 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "POST":
                     _only_query(query, set())
                     return 201, api.create_server(self._body())
+            if resource == "primary_ips" and method == "GET":
+                return 200, api.list_primary_ips(query)
+            if resource == "firewalls":
+                if method == "GET":
+                    return 200, api.list_firewalls(query)
+                if method == "POST":
+                    _only_query(query, set())
+                    return 201, api.create_firewall(self._body())
+            if resource == "volumes":
+                if method == "GET":
+                    return 200, api.list_volumes(query)
+                if method == "POST":
+                    _only_query(query, set())
+                    return 201, api.create_volume(self._body())
         if len(parts) == 4:
             resource = parts[2]
-            if resource in ("ssh_keys", "servers", "primary_ips", "actions", "images"):
+            if resource in ("ssh_keys", "servers", "primary_ips", "actions", "images", "firewalls", "volumes"):
                 _only_query(query, set())
                 resource_id = _resource_id(parts[3])
                 if resource == "ssh_keys":
@@ -1299,11 +1635,24 @@ class Handler(BaseHTTPRequestHandler):
                     if method == "DELETE":
                         api.delete_image(resource_id)
                         return 204, None
+                if resource == "firewalls":
+                    if method == "GET":
+                        return 200, api.get_firewall(resource_id)
+                    if method == "DELETE":
+                        api.delete_firewall(resource_id)
+                        return 204, None
+                if resource == "volumes":
+                    if method == "GET":
+                        return 200, api.get_volume(resource_id)
+                    if method == "DELETE":
+                        api.delete_volume(resource_id)
+                        return 204, None
                 if resource == "actions" and method == "GET":
                     return 200, api.get_action(resource_id)
-        if len(parts) == 5 and parts[2:4] == ["servers", "actions"] and method == "GET":
+        if (len(parts) == 5 and parts[2] in ACTION_RESOURCES and parts[3] == "actions"
+                and method == "GET"):
             _only_query(query, set())
-            return 200, api.get_action(_resource_id(parts[4]))
+            return 200, api.get_action(_resource_id(parts[4]), parts[2])
         if len(parts) == 6 and parts[4] == "actions" and method == "POST":
             _only_query(query, set())
             resource_id = _resource_id(parts[3])
@@ -1311,7 +1660,13 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self._body() if self._has_body() else None
                 return 201, api.server_action(resource_id, parts[5], payload, fault)
             if parts[2] == "primary_ips" and parts[5] == "assign":
-                return 201, api.assign_primary_ip(resource_id, self._body())
+                return 201, api.assign_primary_ip(resource_id, self._body(), fault)
+            if parts[2] == "firewalls":
+                payload = self._body() if self._has_body() else None
+                return 201, api.firewall_action(resource_id, parts[5], payload, fault)
+            if parts[2] == "volumes":
+                payload = self._body() if self._has_body() else None
+                return 201, api.volume_action(resource_id, parts[5], payload, fault)
         raise unsupported()
 
     def _has_body(self):

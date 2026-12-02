@@ -186,6 +186,8 @@ path; these actions exist for emulator API completeness. Snapshots and retained 
 The emulator runs these actions in the background and reports
 `stopping`/`starting` meanwhile.
 
-Provider volumes and networks are not implemented, and Windows is not
+Provider volumes and networks are not implemented: the emulator records volumes,
+but volume attach and detach through this driver return 501 (local storage
+only). Windows is not
 validated. The driver alone does not establish a full Municode deployment.
 `restart_for_validation` is only a smoke helper.

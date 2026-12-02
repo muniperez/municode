@@ -55,20 +55,24 @@ deleted or failed creates; it fails explicitly after that limit.
 
 | Operation | Supported behavior |
 | --- | --- |
-| `GET locations`, `server_types`, `datacenters` | Synthetic paged catalog; optional exact `name` filter. `cx23` and `cx22` are x86 in `fsn1`/`nbg1`; `cax11` is ARM in `fsn1`. The latter uses seed's datacenter availability fallback. |
+| `GET locations`, `server_types`, `datacenters` | Synthetic paged catalog; optional exact `name` filter. `cx23` and `cx22` (2 vCPU, 4 GiB) and `cx33` (4 vCPU, 8 GiB, the only x86 8 GiB size, so seed's workspace quote is deterministic) are x86 in `fsn1`/`nbg1`; `cax11` (2 vCPU, 4 GiB) and `cax21` (4 vCPU, 8 GiB, synthetic 40 GB disk within the Lima bounds, for simulator-only arm64 workspaces with image 1002) are ARM in `fsn1`. `cax11` omits `locations`, so it uses seed's datacenter availability fallback. |
 | `GET images` with optional `type=system` or `snapshot`, `architecture`, `name`, `label_selector` | One available synthetic Ubuntu 24.04 system image per architecture, plus this process's snapshots. `GET images/{id}` reads either kind. `DELETE images/{id}` deletes a snapshot (403 for system images, 409 while a snapshot is still `creating`). |
-| `GET pricing` | Synthetic EUR server and auto-assigned IPv4 prices with the fields consumed by seed. |
+| `GET pricing` | Synthetic EUR server, auto-assigned IPv4 and volume (`volume.price_per_gb_month`) prices with the fields consumed by seed. |
 | `GET/POST ssh_keys`, `GET/DELETE ssh_keys/{id}` | Numeric IDs, public key and labels; duplicate names or key material conflict. OpenSSH Ed25519, RSA, and NIST P-256/P-384/P-521 key encodings are checked structurally, not cryptographically. |
 | `GET/POST servers`, `GET/DELETE servers/{id}` | Name and labels are preserved; registered numeric key IDs, Ubuntu image ID or `ubuntu-24.04` or an available snapshot ID (number or string), requested size, location, optional `public_net.ipv4` (an unassigned Primary IP in the same location), and optional `user_data` go to the driver. Name conflicts are refused. `POST servers` answers at once with status `initializing` and a `running` `create_server` action; the driver create continues in the background. `DELETE` during that create returns 423 `locked`. |
-| `GET/PUT/DELETE primary_ips/{id}` | IPv4, location, `assignee_type` (`server` or `unassigned`), `assignee_id` and `auto_delete` (default `true`). `PUT` changes only `auto_delete`. Deleting a server deletes an auto-delete address and otherwise leaves it `unassigned`; `DELETE` of an assigned address is 501. The address is stable across power cycles. |
+| `GET primary_ips`, `GET/PUT/DELETE primary_ips/{id}` | IPv4, location, `assignee_type` (`server` or `unassigned`), `assignee_id`, `auto_delete` (default `true`) and `labels`. The list supports `name` and `label_selector`. `PUT` changes only `auto_delete` and `labels`. Deleting a server deletes an auto-delete address and otherwise leaves it `unassigned`; `DELETE` of an assigned address is 501. The address is stable across power cycles. |
 | `POST primary_ips/{id}/actions/assign` | Succeeds when the address is already assigned to that server (the wake path creates the server on the address). Moving an address onto another existing VM is 501. |
 | `POST servers/{id}/actions/{shutdown,poweroff,poweron,reboot}` | Power actions through the driver's optional `power`; an already-reached state succeeds without a driver call. Power and `create_image` answer a `running` action and run in the background; the server reports `stopping`/`starting` (or its current status for snapshots) and other actions and delete get 423 `locked` until it settles, as during the create action. |
 | `POST servers/{id}/actions/create_image` | `{type: "snapshot", description, labels}` returns `image` (status `creating` until the action succeeds) and `action`. The driver's `snapshot_create` copies the disk; like Hetzner, the Lima driver also snapshots a running server (crash-consistent). |
-| `GET actions/{id}`, `GET servers/actions/{id}` | Poll actions. A create action moves from `running` (progress 0) to `success` (100) after the driver create and inspection succeed, or to `error` with code `action_failed`. Delete actions are synchronous. Success does not assert that the guest has finished booting. |
+| `GET/POST firewalls`, `GET/DELETE firewalls/{id}` | Name, labels and `rules` are validated and recorded, not enforced. Rules need `direction` `in` (with `source_ips` only) or `out` (with `destination_ips` only), a protocol of `tcp`, `udp`, `icmp`, `esp` or `gre`, a `port` (`N` or `N-M`) for TCP/UDP only, and canonical CIDRs; at most 50 rules. `POST` with rules also returns a `set_firewall_rules` action. `applied_to` lists the servers created with `firewalls: [{firewall: id}]` (at most 5); the server reports them in `public_net.firewalls` as `pending` until the create action succeeds and `applied` after. Deleting a server removes it from `applied_to` immediately (a real provider can lag, see #344). `DELETE` of an applied firewall is 422 `resource_in_use`. `apply_to` on create and other firewall actions are 501. |
+| `POST firewalls/{id}/actions/set_rules` | Replaces the rules; returns `actions` with one `set_firewall_rules` action. |
+| `GET/POST volumes`, `GET/DELETE volumes/{id}` | `name`, `size` (10–10240 GB), `location`, `format` (`ext4`, `xfs` or null) and labels; `linux_device` is `/dev/disk/by-id/scsi-0HC_Volume_<id>`. The list supports `name`, `label_selector` and `status`. `POST` returns `volume`, a `create_volume` action and empty `next_actions`. `server` or `automount: true` on create is 501. `DELETE` of an attached volume is 422 `resource_in_use`. Servers list attached volume IDs in `volumes`; deleting a server detaches them. |
+| `POST volumes/{id}/actions/{attach,detach}` | `attach` takes `{server, automount: false}` for a server in the same location (powered off is allowed); `detach` takes `{}`. Through the driver's optional `volume_attach`/`volume_detach`: the fake keeps attachments in memory; the [Lima driver](LIMA.md) answers 501 because the local simulator provides local storage only. Attaching an attached volume or detaching an unattached one is 409 `conflict`. |
+| `GET actions/{id}`, `GET {servers,volumes,firewalls,primary_ips}/actions/{id}` | Poll actions; a resource-scoped path returns 404 unless the action touches that resource type. While an action is `running`, other mutations of the resources it lists get 423 `locked`. A create action moves from `running` (progress 0) to `success` (100) after the driver create and inspection succeed, or to `error` with code `action_failed`. Delete actions are synchronous. Success does not assert that the guest has finished booting. |
 
 List responses use `meta.pagination` with `page`, `per_page`, `previous_page`,
 `next_page`, `last_page`, and `total_entries`. The default page size is 25;
-`per_page` must be 1–100. Keys and servers support exact `name` and
+`per_page` must be 1–100. Keys, servers, firewalls, volumes and Primary IPs support exact `name` and
 `label_selector` filters before pagination. Selectors support equality
 (`=`, `==`), inequality (`!=`), existence (`key`, `!key`), and set membership
 (`in`, `notin`), with comma-separated AND terms. Unknown filters, operations,
@@ -81,7 +85,8 @@ transfer without chunk extensions or trailers.
 The simulated create default is IPv4-only, including when `public_net` is
 omitted by the worker; this differs from a real provider's networking defaults.
 Explicit IPv6, disabling IPv4, creating standalone Primary IPs, unassigning or
-moving a Primary IP, creating a stopped VM, volumes, networks (including
+moving a Primary IP, creating a stopped VM, volume resize/update/automount,
+firewall update/`apply_to_resources`/`remove_from_resources`, networks (including
 `attach_to_network`), backups, rebuild/rescue/resize and other server actions
 are **unsupported** (501),
 not simulated successes. The standalone fake CLI has no DNS, TLS, or real
@@ -202,8 +207,8 @@ and `DELETE` clears both. Rules match in insertion order by exact method and a
 | `http` | Returns 429, 500, 502, 503 or 504 without mutation. 429 includes `RateLimit-Limit`, `RateLimit-Remaining: 0` and `RateLimit-Reset`. |
 | `delay` | Sleeps up to 30 seconds, then handles the request normally. |
 | `outcome_unknown` | Performs the request, then returns 504 `timeout` or, with `close: true`, drops the connection. |
-| `action_running` | Server actions only. The action stays `running` for `polls` reads of `GET actions/{id}`, then applies. |
-| `action_error` | Server actions only. The action ends in `error` with `code` and nothing is applied. |
+| `action_running` | `POST` server, volume, firewall and Primary IP actions only. The action stays `running` for `polls` reads of `GET actions/{id}`, then applies. |
+| `action_error` | `POST` server, volume, firewall and Primary IP actions only. The action ends in `error` with `code` and nothing is applied. |
 
 The asynchronous create action is driven by the VM driver, not by these rules.
 
@@ -221,7 +226,9 @@ delete(server_id: int) -> None
 Drivers may also implement the optional `VmLifecycleDriver` methods
 `power(server_id, op) -> VmInfo` (`shutdown`, `poweroff`, `poweron`, `reboot`),
 `snapshot_create(server_id, snapshot_id) -> SnapshotInfo`,
-`snapshot_delete(snapshot_id)` and `release_ipv4(ipv4)`. A missing method makes
+`snapshot_delete(snapshot_id)`, `release_ipv4(ipv4)`, and the `VmVolumeDriver`
+methods `volume_attach(server_id, volume_id, size_gib)` and
+`volume_detach(server_id, volume_id)`. A missing method makes
 the corresponding API call return 501. `VmCreateRequest` carries optional
 `snapshot_id` (restore that disk) and `ipv4` (reuse a retained address the
 driver handed out before). Driver codes `unsupported`, `requires_off`,

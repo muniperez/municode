@@ -639,6 +639,31 @@ class LimaDriverTests(unittest.TestCase):
         self.assertIsNone(simulator.driver.inspect(server["id"]))
         run.close()
 
+    def test_arm_workspace_size_boots_and_volume_attach_is_unsupported(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        for call in (lambda: adapter.volume_attach(1, 1, 10), lambda: adapter.volume_detach(1, 1)):
+            with self.assertRaises(vm_contract.DriverError) as error:
+                call()
+            self.assertEqual(("unsupported", False), (error.exception.code, error.exception.outcome_unknown))
+        simulator = HetznerSimulator(adapter, create_runner=lambda job: job())
+        server = simulator.create_server({"name": "no-volumes", "location": "fsn1", "server_type": "cax11",
+                                          "image": 1002})["server"]
+        volume = simulator.create_volume({"name": "v", "size": 10, "location": "fsn1", "format": "ext4",
+                                          "automount": False})["volume"]
+        with self.assertRaises(ApiError) as error:
+            simulator.volume_action(volume["id"], "attach", {"server": server["id"], "automount": False})
+        self.assertEqual((501, "unsupported_operation"), (error.exception.status, error.exception.code))
+        self.assertIsNone(simulator.get_volume(volume["id"])["volume"]["server"])
+        self.assertEqual([], simulator.get_server(server["id"])["server"]["volumes"])
+        self.assertFalse(any(action["command"] == "attach_volume" for action in simulator.export_state()["actions"]))
+        simulator.delete_server(server["id"])
+        arm_workspace = simulator.create_server({"name": "arm-workspace", "location": "fsn1",
+                                                 "server_type": "cax21", "image": 1002})["server"]
+        self.assertEqual("running", simulator.get_server(arm_workspace["id"])["server"]["status"])
+        simulator.delete_server(arm_workspace["id"])
+        run.close()
+
     def test_emulator_reads_and_unrelated_servers_stay_responsive_while_a_vm_boots(self):
         run = self.new()
         self.runner.leases = {}
