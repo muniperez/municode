@@ -1,5 +1,9 @@
 # Hetzner API simulator: fake-driver foundation
 
+For current scenario status, the Apple Silicon Lima workflow, CI test selectors
+and platform limits, see the [local end-to-end guide](../../docs/local-e2e.md).
+This tool is synthetic test infrastructure, not provider qualification.
+
 For the design, decisions and test tiers, see the
 [local VPS simulator spec](../../docs/specs/local-vps-simulator.md).
 

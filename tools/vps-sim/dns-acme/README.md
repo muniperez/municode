@@ -1,5 +1,9 @@
 # Test DNS and Pebble ACME fixture
 
+For current local-e2e host requirements and scenario status, see the
+[local end-to-end guide](../../../docs/local-e2e.md). This fixture is synthetic
+and does not qualify public DNS, certificates or a real provider.
+
 Test-only tooling (ported from Selfrun; provenance in [../README.md](../README.md))
 for the [local VPS simulator](../../../docs/specs/local-vps-simulator.md). It
 needs Docker and an `openssl` CLI. Each run uses Python 3.9+ standard library

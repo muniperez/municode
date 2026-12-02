@@ -117,21 +117,19 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         self.assertTrue(request["startPrimaryVm"])
         self.assertEqual("plan_1", request["planId"])
 
-    def test_workspace_scenario_hands_emulator_to_supervisor_after_runner_is_ready(self):
+    def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
         state = make_state(self.root)
         old = mock.Mock(url="http://127.0.0.1:41000/v1/")
         managed = mock.Mock(url="http://127.0.0.1:41001/v1/")
         state.emulator = old
         state.runner = SimpleNamespace(emulator_url=old.url)
-        state.driver = SimpleNamespace(run=object())
-        state.components.start_supervised_emulator = mock.Mock(return_value=managed)
+        state.components.attach_supervised_emulator = mock.Mock(return_value=managed)
 
         result = lifecycle.step_supervise_emulator(state)
 
         self.assertTrue(result["supervised"])
         old.close.assert_called_once_with()
-        state.components.start_supervised_emulator.assert_called_once_with(
-            state.context, driver="lima", lima_run=state.driver.run)
+        state.components.attach_supervised_emulator.assert_called_once_with(state.context)
         self.assertIs(state.emulator, managed)
         self.assertEqual(managed.url, state.runner.emulator_url)
 

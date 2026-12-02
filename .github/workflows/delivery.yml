@@ -31,6 +31,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
       - name: Report tested source revision
         run: |
           tested_sha="$(git rev-parse HEAD)"
@@ -46,8 +49,19 @@ jobs:
       - name: Verify ignored release output and package contracts
         run: |
           git check-ignore .local/artifacts/probe
+          simulator_property='EnableVpsSimulator'
+          if grep -nE -- \
+            "(^|[[:space:]])(-p|--property)(:|[[:space:]]+)${simulator_property}([[:space:]]|=)" \
+            .github/workflows/*.yml; then
+            echo "::error::Delivery and release workflows must not opt in to the VPS simulator CLI."
+            exit 1
+          fi
           python3 -B -m unittest discover -s scripts/delivery -p 'test_*.py' -v
-      - name: Build and test the runtime
+          python3.13 -B -m unittest discover -s tools/vps-sim/tests -p 'test_*.py'
+          python3.13 -B -m unittest discover -s tools/vps-sim/harness/tests -t tools/vps-sim/harness/tests
+          python3.13 -B -m unittest discover -s tools/vps-sim/dns-acme -p 'test_*.py'
+          python3.13 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-sim
+      - name: Build and test the runtime and VPS simulator contracts
         run: |
           dotnet clean Municode.slnx -c Release
           dotnet build Municode.slnx -c Release

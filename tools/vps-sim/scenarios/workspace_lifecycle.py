@@ -315,10 +315,9 @@ def step_register_workspace_provider(state: WorkspaceLifecycleState) -> Dict[str
 
 
 def step_supervise_emulator(state: WorkspaceLifecycleState) -> Dict[str, Any]:
-    """Move from the seed bootstrap listener to the run-owned loss-detecting emulator."""
+    """Reattach to seed-deploy's run-owned loss-detecting emulator."""
     state.emulator.close()
-    state.emulator = state.components.start_supervised_emulator(
-        state.context, driver="lima", lima_run=state.driver.run)
+    state.emulator = state.components.attach_supervised_emulator(state.context)
     state.runner.emulator_url = state.emulator.url
     state.closers.add("supervised emulator", state.emulator.close)
     return {"supervised": True, "loss_detection": "EmulatorLost"}

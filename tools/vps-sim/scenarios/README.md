@@ -4,6 +4,20 @@
 Hetzner emulator on this Mac. A run is local end-to-end evidence, not provider
 qualification. For the design and decisions D1–D5, see the
 [local VPS simulator spec](../../../docs/specs/local-vps-simulator.md).
+For Apple Silicon requirements, workflow, evidence and test tiers, see the
+[local end-to-end guide](../../../docs/local-e2e.md).
+
+## Scenario status
+
+| Scenario | Status at integration base `2e07f26` (#378/#379) |
+| --- | --- |
+| `seed-deploy` | Available (#366) |
+| `upgrade-rollback` | Available (#367) |
+| `backup-restore` | Planned (#368); not registered at this base |
+| `workspace-lifecycle` | Planned (#369); not registered at this base |
+
+The scenario registry is authoritative for what can run. The planned entries
+are issue scope, not available commands or evidence of live passes.
 
 ```sh
 PATH=/opt/homebrew/opt/openssl@3/bin:$PATH \

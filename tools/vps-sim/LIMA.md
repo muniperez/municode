@@ -188,6 +188,7 @@ The emulator runs these actions in the background and reports
 
 Provider volumes and networks are not implemented: the emulator records volumes,
 but volume attach and detach through this driver return 501 (local storage
-only). Windows is not
-validated. The driver alone does not establish a full Municode deployment.
+only). The live Lima workflow is Apple Silicon macOS only; Windows and
+Ryzen/Linux hosts are deferred. The driver alone does not establish a full
+Municode deployment.
 `restart_for_validation` is only a smoke helper.
