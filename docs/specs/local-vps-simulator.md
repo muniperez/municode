@@ -1,7 +1,8 @@
 # Local VPS simulator
 
-Status: draft. Tracking issue and integration PR are linked from the
-`feat/vps-sim-local-e2e` branch's draft PR.
+Status: draft. Tracking issue:
+[#358](https://github.com/muniperez/municode/issues/358). Integration PR:
+[#357](https://github.com/muniperez/municode/pull/357).
 
 Source: the Selfrun local VPS simulator,
 [muniperez/selfrun#559](https://github.com/muniperez/selfrun/pull/559)
@@ -87,8 +88,8 @@ release. Live-provider validation
 
 ## Simulator flag interface
 
-This is the shared contract for the CLI seed seam (I3) and the host
-install/deploy seam (I5). Implementations must use these names and rules.
+This is the shared contract for the CLI seed seam (#360) and the host
+install/deploy seam (#362). Implementations must use these names and rules.
 
 ### Build gate
 
@@ -164,10 +165,10 @@ credential are in use.
 
 | Scenario | Covers | Depends on |
 | --- | --- | --- |
-| `seed-deploy` | Local build, simulator CLI, seed plan/apply/resume, TOFU host-key pin, test DNS/ACME, HTTPS health, first-owner setup, password sign-in, CLI login. `--workspace-provider no`. | I1–I5 |
+| `seed-deploy` | Local build, simulator CLI, seed plan/apply/resume, TOFU host-key pin, test DNS/ACME, HTTPS health, first-owner setup, password sign-in, CLI login. `--workspace-provider no`. | #359–#363 |
 | `upgrade-rollback` | Deploy a candidate local build with `--offhost-backup`, data markers, `deploy rollback --restore-database`, interrupted `deploy apply` then `deploy resume`, teardown refused while the deploy unit is active. | `seed-deploy` |
 | `backup-restore` | Native matched backup, off-host copy, state change, rollback restore, interrupted restore reconcile, teardown fenced. | `seed-deploy` |
-| `workspace-lifecycle` | Register emulator Hetzner account, create arm64 local-storage workspace, T3 via on-demand TLS, stop/start (same server ID and IPv4), delete (server, Primary IP, firewall removed), injected `outcome_unknown`, emulator loss without double-create. | `seed-deploy`, arm64 support, emulator workspace surface |
+| `workspace-lifecycle` | Register emulator Hetzner account, create arm64 local-storage workspace, T3 via on-demand TLS, stop/start (same server ID and IPv4), delete (server, Primary IP, firewall removed), injected `outcome_unknown`, emulator loss without double-create. | `seed-deploy`, #365, #363 |
 
 ## Safety and fidelity
 
