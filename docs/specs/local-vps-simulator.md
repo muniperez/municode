@@ -125,7 +125,7 @@ credential are in use.
 
 - The four host flags are refused unless trust is `local-build`.
 - The installer persists them in a root-owned record (proposed
-  `/var/lib/municode/simulator.json`, mode `0600`; I5 confirms the path) and
+  `/var/lib/municode/simulator.json`, mode `0600`; #362 confirms the path) and
   renders:
   - `Providers:Hetzner:BaseUrl` and `Providers:Hetzner:SimulatorOnly=true` into
     installer-generated configuration, not into operator `municode.json`;
