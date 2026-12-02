@@ -259,7 +259,7 @@ class SeedDeployTests(unittest.TestCase):
         state.driver.inspect.return_value = SimpleNamespace(status="running", ipv4="192.168.170.9")
         with mock.patch.object(seed_deploy, "_pinned_key", return_value=key):
             evidence = seed_deploy.step_host_key_pin(state)
-        self.assertEqual((evidence["host_fingerprint"], len(evidence["resumes"])), (fingerprint, 1))
+        self.assertEqual((evidence["host_fingerprint"], evidence["resume_exits"]), (fingerprint, [2]))
         runner.responses["seed status"] = journal("awaiting_dns", hostFingerprint="SHA256:other")
         with mock.patch.object(seed_deploy, "_pinned_key", return_value=key):
             with self.assertRaisesRegex(StepFailed, "other than the driver"):
@@ -341,6 +341,7 @@ class SeedDeployTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((secret_dir / "owner-password").stat().st_mode), 0o600)
         self.assertNotIn("secret", out.getvalue())
         self.assertNotIn(setup[2]["password"], out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["signInMethods"], ["passkey", "password"])
         self.assertEqual(json.loads(out.getvalue())["organizationId"], "org_9")
         with self.assertRaises(SystemExit):
             owner.main(["bootstrap", "--api", "a", "--console", "c", "--email", "e", "--secret-dir", str(secret_dir),

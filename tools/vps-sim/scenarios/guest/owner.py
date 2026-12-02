@@ -128,7 +128,7 @@ def bootstrap(args, stdin=None, client=None):
     print(json.dumps({"organizationId": organization, "setupBefore": status.get("state"),
                       "setupAfter": after.get("state"), "approval": approved.get("status"),
                       "scopes": approved.get("scopes"),
-                      "capabilities": {k: capabilities.get(k) for k in ("password", "passkey")}}))
+                      "signInMethods": sorted(k for k in ("password", "passkey") if capabilities.get(k) is True)}))
 
 
 def main(argv=None):

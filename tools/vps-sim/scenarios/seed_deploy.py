@@ -506,7 +506,9 @@ def step_host_key_pin(state: SeedDeployState) -> Dict[str, Any]:
     if journal["hostFingerprint"] != expected:
         raise StepFailed("seed CLI pinned a host key other than the driver's authenticated pin")
     state.target["hostFingerprint"] = expected
-    return {"server_id": server_id, "ipv4": info.ipv4, "host_fingerprint": expected, "resumes": resumes,
+    return {"server_id": server_id, "ipv4": info.ipv4, "host_fingerprint": expected,
+            "resume_exits": [r["exit"] for r in resumes],
+            "last_resume_tail": resumes[-1]["output_tail"] if resumes else [],
             "source": "lima enrollment HMAC pin (simulated provider console)", "journal": _journal_summary(journal)}
 
 
@@ -594,7 +596,7 @@ def step_owner_bootstrap(state: SeedDeployState) -> Dict[str, Any]:
         raise StepFailed("authenticated `municode workspaces list` failed (exit {})".format(listed.returncode))
     return {"organization_id": summary.get("organizationId"), "setup_before": summary.get("setupBefore"),
             "setup_after": summary.get("setupAfter"), "approval": summary.get("approval"),
-            "scopes": summary.get("scopes"), "auth_capabilities": summary.get("capabilities"),
+            "scopes": summary.get("scopes"), "sign_in_methods": summary.get("signInMethods"),
             "cli_login_exit": 0, "workspaces_list_exit": 0}
 
 
