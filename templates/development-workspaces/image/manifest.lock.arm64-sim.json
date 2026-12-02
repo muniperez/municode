@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 1,
+  "architecture": "linux/arm64",
+  "simulatorOnly": true,
+  "os": {
+    "name": "Ubuntu",
+    "version": "24.04",
+    "cloudImageSerial": "20251001",
+    "url": "https://cloud-images.ubuntu.com/releases/noble/release-20251001/ubuntu-24.04-server-cloudimg-arm64.img",
+    "sha256": "88b381e23c422d4c625d8fb24d3d5bd03339c642c77bcb75f317cbef0dedd50f",
+    "format": "qcow2",
+    "aptSnapshot": "20251115T000000Z"
+  },
+  "node": {
+    "version": "24.11.1",
+    "url": "https://nodejs.org/dist/v24.11.1/node-v24.11.1-linux-arm64.tar.xz",
+    "sha256": "6b0863fb9f627bf4a6c5948dce1de4398174a2e05dbe717503d828e211ca01f0"
+  },
+  "dotnet": {
+    "version": "10.0.100",
+    "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.100/dotnet-sdk-10.0.100-linux-arm64.tar.gz",
+    "sha512": "24fc2b105ab8484c34213ef57ac4e6a36a6593241f0ebc6cf0a40ec2f5fea2d76de85c4b87b2a53814d194e32ec1288dd5053cd6f52768d79cd0ac948cbf84ea"
+  },
+  "codex": {
+    "version": "0.169.0",
+    "source": "https://registry.npmjs.org/@openai/codex/0.169.0",
+    "integrity": "sha512-KhzYlkKPxoNssR8CEm45IjqnFWn7UtlF4CiD3tOJPea51xBs7MaHy0UQG9GSbCqk6Lrjn5QdJDV0QD1/FgWlGw==",
+    "dependencyLock": "tools/arm64-sim/package-lock.json"
+  },
+  "copilot": {
+    "version": "1.0.114",
+    "source": "https://github.com/github/copilot-cli/releases/tag/v1.0.114",
+    "url": "https://github.com/github/copilot-cli/releases/download/v1.0.114/copilot-linux-arm64.tar.gz",
+    "sha256": "a204154d4522a7c3aa73a65ba598e432f6aafe37d5fa31cf853163a27d98018e"
+  },
+  "claude": {
+    "version": "2.1.328",
+    "source": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/2.1.328",
+    "integrity": "sha512-zeWsClzx/rli8q6RsngKisu5BnuZ41J7Htp0qgsdZomaJCINiksf+mewQ/gyaylKajBZCoE9Z8R+OkLMjIkJig==",
+    "dependencyLock": "tools/arm64-sim/package-lock.json",
+    "executable": "node_modules/@anthropic-ai/claude-code-linux-arm64/claude"
+  },
+  "gemini": {
+    "version": "0.71.1",
+    "source": "https://registry.npmjs.org/@google/gemini-cli/0.71.1",
+    "integrity": "sha512-FYDTjU+9BFPYKBcFS3vCjJol8pFyV0iHVigUNr2wZqk4vYNFgacGB5ubyrySFGM5jWxCK+1EFdcDJiEQjNomaw==",
+    "dependencyLock": "tools/arm64-sim/package-lock.json",
+    "executable": "node_modules/@google/gemini-cli/bundle/gemini.js",
+    "systemSettings": "/etc/gemini-cli/settings.json"
+  },
+  "agents": [
+    {
+      "id": "codex",
+      "name": "Codex",
+      "version": "0.169.0"
+    },
+    {
+      "id": "copilot",
+      "name": "GitHub Copilot CLI",
+      "version": "1.0.114"
+    },
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "version": "2.1.328"
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini CLI",
+      "version": "0.71.1"
+    }
+  ],
+  "unavailableTools": [
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "reason": "No pinned linux/arm64 artifact with a published digest; omitted, never emulated"
+    },
+    {
+      "id": "muse",
+      "name": "Muse Code",
+      "reason": "No pinned linux/arm64 artifact with a published digest; omitted, never emulated"
+    }
+  ],
+  "gh": {
+    "version": "2.83.1",
+    "url": "https://github.com/cli/cli/releases/download/v2.83.1/gh_2.83.1_linux_arm64.tar.gz",
+    "sha256": "36af472f8e96fd67253f813f71d9610624cc4e3c7a5b148459e42ffa1a933f64",
+    "executable": "gh_2.83.1_linux_arm64/bin/gh"
+  },
+  "glab": {
+    "version": "1.74.0",
+    "url": "https://gitlab.com/api/v4/projects/gitlab-org%2Fcli/packages/generic/glab/1%2E74%2E0/glab_1%2E74%2E0_linux_arm64.tar.gz",
+    "sha256": "65f987456b884a9b230895010d24431507e4c9b48bbada4de5400d2d11b0ccee",
+    "executable": "bin/glab"
+  },
+  "t3": {
+    "version": "0.1.9",
+    "source": "https://github.com/pingdotgg/t3code",
+    "commit": "24e77473ecf41bc1f7142529c7911c1c1aae1d76",
+    "url": "https://github.com/pingdotgg/t3code/releases/download/v0.1.9/t3-0.1.9-linux-arm64.tar.gz",
+    "sha256": "52023bc5728a4dee4de361ad6fef7c236f1efb2742ff25e29d5c55e2fb662eea",
+    "relayClient": {
+      "version": "2026.10.4",
+      "url": "https://github.com/cloudflare/cloudflared/releases/download/2026.10.4/cloudflared-linux-arm64",
+      "sha256": "2b7203b4fb0ba28a0c1e12f8855ce2c25f76d266a8d5edafac5540b6812acff6"
+    },
+    "resourceMonitor": {
+      "path": "t3-0.1.9-linux-arm64/resource-monitor/linux-arm64/t3-resource-monitor",
+      "sha256": "eb465c915654d519122a555506d6a9118d0698b5ae6c860c7f9fa4c5028d6e7e"
+    },
+    "environmentProtocol": 2
+  },
+  "codingUid": 2000,
+  "codingGid": 2000,
+  "browserLibraries": [
+    "libnss3",
+    "libatk1.0-0t64",
+    "libatk-bridge2.0-0t64",
+    "libcups2t64",
+    "libdrm2",
+    "libxkbcommon0",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxfixes3",
+    "libxrandr2",
+    "libgbm1",
+    "libasound2t64",
+    "libpango-1.0-0",
+    "libcairo2",
+    "fonts-liberation",
+    "libgtk-3-0t64"
+  ],
+  "provenance": {
+    "retrievedFrom": "Official Ubuntu SHA256SUMS, Node SHASUMS256.txt, .NET 10 releases.json, npm registry integrity, GitHub release asset digests (Copilot CLI, gh, cloudflared, T3 with its SHA256SUMS), GitLab glab v1.74.0 checksums.txt; T3 telemetry helper digest from the verified T3 archive",
+    "sourceRevision": "REQUIRED_AT_BUILD",
+    "builderIdentity": "REQUIRED_AT_BUILD",
+    "qualification": "Simulator-only and unqualified: stock Ubuntu provisioning on local VPS simulator guests; never a qualified, signed or production image"
+  }
+}

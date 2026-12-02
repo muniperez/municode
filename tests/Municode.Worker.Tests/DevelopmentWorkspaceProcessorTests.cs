@@ -146,7 +146,10 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     private WorkspaceDbContext Context() => postgresOptions is not null ? new WorkspaceDbContext(postgresOptions) :
         new WorkspaceSqliteDbContext(new DbContextOptionsBuilder<WorkspaceSqliteDbContext>().UseSqlite(connection,
             sqlite => sqlite.MigrationsHistoryTable(MunicodeDatabase.MigrationsHistoryTable)).Options);
-    private DevelopmentWorkspaceProcessor Processor() => ActivatorUtilities.CreateInstance<DevelopmentWorkspaceProcessor>(services);
+    private HetznerOptions? hetznerOptions;
+    private DevelopmentWorkspaceProcessor Processor() => hetznerOptions is null
+        ? ActivatorUtilities.CreateInstance<DevelopmentWorkspaceProcessor>(services)
+        : ActivatorUtilities.CreateInstance<DevelopmentWorkspaceProcessor>(services, lifecycle, Options.Create(hetznerOptions));
 
     [Fact]
     public async Task BootstrapRefusalPersistsAndLogsOnlySanitizedEvidence()
