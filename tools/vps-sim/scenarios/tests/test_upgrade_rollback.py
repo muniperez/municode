@@ -157,6 +157,31 @@ class UpgradeRollbackTests(unittest.TestCase):
         self.assertEqual(report["resume_exit"], 0)
         self.assertFalse(report["unit_active"])
 
+    def test_guest_waiter_passes_required_continue_file_to_supervisor(self):
+        state_dir = Path(self.root, "deploy-operations")
+        args = SimpleNamespace(
+            mode="interrupt", state_dir=str(state_dir), guard_id="a" * 32,
+            deploy_id="deploy-123", cli="/verified/municode", instance="api.example.com",
+            expected_revision="b" * 40, expected_action="apply", expected_phase="committed",
+            continue_file="/private/continue", backup_dir=None, wait_timeout=5,
+            argv=["deploy", "apply", "deploy-123"])
+        commands = []
+
+        def start_supervisor(command, **_kwargs):
+            commands.append(command)
+            operation_dir = state_dir / args.guard_id
+            deploy_op._private(operation_dir / "done.json", {
+                "receipt": {"outcome": "succeeded"}})
+            return mock.Mock(poll=mock.Mock(return_value=None))
+
+        with mock.patch.object(deploy_op.subprocess, "Popen", side_effect=start_supervisor), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(deploy_op._wait(args), 0)
+
+        command = commands[0]
+        self.assertIn("--continue-file", command)
+        self.assertEqual(command[command.index("--continue-file") + 1], args.continue_file)
+
     def test_real_down_command_returns_exit_four_while_upgrade_guard_is_active(self):
         os.makedirs(os.path.join(self.root, ".local", "artifacts"), exist_ok=True)
         host = FakeHost({("git", "-C", self.root, "check-ignore"): Result(0),

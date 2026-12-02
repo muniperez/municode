@@ -178,6 +178,7 @@ def _wait(args):
                               "--deploy-id", args.deploy_id, "--cli", args.cli,
                               "--instance", args.instance, "--expected-revision", args.expected_revision,
                               "--expected-action", args.expected_action, "--expected-phase", args.expected_phase,
+                              "--continue-file", args.continue_file,
                               "--supervise-mode", args.mode,
                               "--wait-timeout", str(args.wait_timeout)] +
                              (["--backup-dir", args.backup_dir] if args.backup_dir else []),
