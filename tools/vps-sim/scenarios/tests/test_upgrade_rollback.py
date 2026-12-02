@@ -143,7 +143,7 @@ class UpgradeRollbackTests(unittest.TestCase):
         continue_file.touch()
         deploy_op._private(operation_dir / "request.json", {
             "mode": "interrupt", "expected_action": "apply", "expected_phase": "committed",
-            "argv": [str(cli_path), "deploy", "apply", "deploy-123"],
+            "argv": ["deploy", "apply", "deploy-123"],
             "continue_file": str(continue_file), "backup_dir": None})
         args = SimpleNamespace(mode="supervise", state_dir=str(state_dir), guard_id="a" * 32,
                                deploy_id="deploy-123", cli=str(cli_path), instance="api.example.com",

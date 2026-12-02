@@ -95,7 +95,7 @@ def _supervise(args, directory):
     mode = request["mode"]
     expected_action = request["expected_action"]
     expected_phase = request["expected_phase"]
-    command = request["argv"]
+    command = [args.cli] + request["argv"]
     if mode == "interrupt":
         with open(directory / "apply.log", "wb") as output:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
