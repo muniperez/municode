@@ -4,6 +4,7 @@ COPY Directory.Build.props ./
 COPY src/Municode.Api/ src/Municode.Api/
 COPY src/Municode.Common/ src/Municode.Common/
 COPY templates/development-workspaces/image/manifest.lock.json templates/development-workspaces/image/manifest.lock.json
+COPY templates/development-workspaces/image/manifest.lock.arm64-sim.json templates/development-workspaces/image/manifest.lock.arm64-sim.json
 RUN dotnet publish src/Municode.Api -c Release -o /out --no-self-contained
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
