@@ -1,5 +1,8 @@
 # vps-sim harness (CLI, run isolation, preflight)
 
+See the [local end-to-end guide](../../../docs/local-e2e.md) for the current
+scenario list, host workflow and CI test tiers.
+
 Ported from the Selfrun harness (provenance in [../README.md](../README.md)). It runs
 with Python 3.9+ and the standard library only, and targets Apple Silicon
 macOS with stock Lima 2.3.0 (`vmType: vz`). `up --isolation-only` creates no
@@ -235,6 +238,10 @@ the budget: the runner is `r` and each server is at most 5 bytes.
 ```sh
 python3 -B -m unittest discover -s tools/vps-sim/harness/tests -t tools/vps-sim/harness/tests
 ```
+
+These are unit tests; they do not start Lima VMs. CI runs this suite alongside
+the fake emulator, DNS/ACME and scenario suites documented in the
+[local-e2e guide](../../../docs/local-e2e.md#ci-and-test-tiers).
 
 The tests mock subprocesses and use temporary directories under
 `.local/artifacts/vps-sim/test-tmp/`. They create no VM, disk image or Lima

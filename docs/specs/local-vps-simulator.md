@@ -124,9 +124,13 @@ credential are in use.
 ### Host install and deploy (`install_host.py`, `seed-start.sh`, `install.sh`, `deploy_host.py`)
 
 - The four host flags are refused unless trust is `local-build`.
-- The installer persists them in a root-owned record (proposed
-  `/var/lib/municode/simulator.json`, mode `0600`; #362 confirms the path) and
-  renders:
+- The installer persists them in a root-owned record at
+  `/var/lib/municode/simulator.json` (mode `0600`; implemented by #362)
+  containing the simulator endpoint, test ACME directory and CA digest when
+  configured. The CA certificate is stored separately with the local release.
+  Keep the record with the installation and do not edit it manually: local-build
+  deploy carries settings forward, rollback restores the previous record, and
+  signed deploys or changed/missing settings fail closed. The installer renders:
   - `Providers:Hetzner:BaseUrl` and `Providers:Hetzner:SimulatorOnly=true` into
     installer-generated configuration, not into operator `municode.json`;
   - a Caddy global `acme_ca` / `acme_ca_root` snippet, empty when unset, with
@@ -174,10 +178,10 @@ credential are in use.
 
 | Scenario | Covers | Depends on |
 | --- | --- | --- |
-| `seed-deploy` | Local build, simulator CLI, seed plan/apply/resume, TOFU host-key pin, test DNS/ACME, HTTPS health, first-owner setup, password sign-in, CLI login. `--workspace-provider no`. | #359–#363 |
-| `upgrade-rollback` | Deploy a candidate local build with `--offhost-backup`, data markers, `deploy rollback --restore-database`, interrupted `deploy apply` then `deploy resume`, teardown refused while the deploy unit is active. | `seed-deploy` |
-| `backup-restore` | Native matched backup, off-host copy, state change, rollback restore, interrupted restore reconcile, teardown fenced. | `seed-deploy` |
-| `workspace-lifecycle` | Register emulator Hetzner account, create arm64 local-storage workspace, T3 via on-demand TLS, stop/start (same server ID and IPv4), delete (server, Primary IP, firewall removed), injected `outcome_unknown`, emulator loss without double-create. | `seed-deploy`, #365, #363 |
+| `seed-deploy` | Available at integration base `2e07f26`: local build, simulator CLI, seed plan/apply/resume, TOFU host-key pin, test DNS/ACME, HTTPS health, first-owner setup, password sign-in, CLI login. `--workspace-provider no`. | #359–#363 |
+| `upgrade-rollback` | Available at integration base `2e07f26`: deploy a candidate local build with `--offhost-backup`, data markers, `deploy rollback --restore-database`, interrupted `deploy apply` then `deploy resume`, teardown refused while the deploy unit is active. | `seed-deploy` |
+| `backup-restore` | Planned in #368; not registered at base `2e07f26`. Native matched backup, off-host copy, state change, rollback restore, interrupted restore reconcile, teardown fenced. | `seed-deploy` |
+| `workspace-lifecycle` | Planned in #369; not registered at base `2e07f26`. Register emulator Hetzner account, create arm64 local-storage workspace, T3 via on-demand TLS, stop/start (same server ID and IPv4), delete (server, Primary IP, firewall removed), injected `outcome_unknown`, emulator loss without double-create. | `seed-deploy`, #365, #363 |
 
 ## Safety and fidelity
 
@@ -209,3 +213,6 @@ credential are in use.
   seed plans and approval digests are unchanged.
 - CI runs the unit and contract tiers without VMs and asserts release builds
   never set `EnableVpsSimulator`.
+
+See the [local end-to-end guide](../local-e2e.md) for the current host workflow,
+scenario status, exact CI selectors and evidence requirements.
