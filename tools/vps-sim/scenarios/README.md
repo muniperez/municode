@@ -9,15 +9,15 @@ For Apple Silicon requirements, workflow, evidence and test tiers, see the
 
 ## Scenario status
 
-| Scenario | Status at integration base `2e07f26` (#378/#379) |
+| Scenario | Status on this branch |
 | --- | --- |
 | `seed-deploy` | Available (#366) |
 | `upgrade-rollback` | Available (#367) |
-| `backup-restore` | Planned (#368); not registered at this base |
-| `workspace-lifecycle` | Planned (#369); not registered at this base |
+| `backup-restore` | Available (#368) |
+| `workspace-lifecycle` | Planned (#369); not registered on this branch |
 
-The scenario registry is authoritative for what can run. The planned entries
-are issue scope, not available commands or evidence of live passes.
+The scenario registry is authoritative for what can run. `Available` means a
+scenario is registered; it is not evidence that a live run passed.
 
 ```sh
 PATH=/opt/homebrew/opt/openssl@3/bin:$PATH \
@@ -58,6 +58,25 @@ To reuse a prebuilt bundle for the same clean revision, set
 `VPS_SIM_BUNDLE_DIR=<release output directory>`. The scenario rejects a bundle
 whose revision, dirty flag or platform differs.
 
+## backup-restore (#368)
+
+This scenario reuses the seeded control plane and plans a same-release
+`local-build` redeploy, which exercises the native deploy backup without
+building a second candidate. It verifies every file in the off-host snapshot
+against `backup-manifest.json`, then creates a post-backup state change and
+rolls back with `--restore-database` and the exact `openAt` acknowledgement.
+The rollback client is killed after its host unit starts; the unit is stopped
+over the instance's pinned SSH connection, teardown must remain blocked while
+the restore is unresolved, and `deploy resume` reconciles the operation. The
+pre-backup marker must remain and the post-backup marker must disappear.
+
+```sh
+tools/vps-sim/vps-sim --checkout OWNER_CHECKOUT run backup-restore
+```
+
+The off-host backup stays on the disposable runner VM and is removed with the
+run's Lima resources.
+
 ## upgrade-rollback (#367)
 
 This scenario requires two clean checkouts: `--previous-source` is seeded, and
@@ -78,7 +97,7 @@ tools/vps-sim/vps-sim --checkout OWNER_CHECKOUT run upgrade-rollback \
 The run owns its Lima resources and local evidence under the selected checkout's
 ignored `.local/artifacts/`.
 
-## Adding a scenario
+## Adding a scenario (#369)
 
 1. Add a module with these members:
    - `NAME`
