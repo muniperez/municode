@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
+import io
 import json
 import os
 import sys
@@ -150,6 +151,55 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                          tuple(lifecycle.OUTCOME_UNKNOWN_FAULT[key] for key in ("method", "path", "kind")))
         self.assertEqual(("POST", "/v1/servers", "delay", 30),
                          tuple(lifecycle.IN_FLIGHT_FAULT[key] for key in ("method", "path", "kind", "seconds")))
+
+    def test_worker_failure_diagnostic_only_reports_allowlisted_fields(self):
+        state = make_state(self.root)
+        summary = {
+            "available": True, "operation_kind": "start", "step": "allocate",
+            "exception_type": "HttpRequestException", "http_status": "502",
+            "token": "must-not-appear",
+        }
+        with mock.patch.object(lifecycle, "_target_ssh", return_value=json.dumps(summary)) as ssh:
+            result = lifecycle._worker_failure_diagnostic(state)
+
+        self.assertEqual("worker start step allocate: HttpRequestException (HTTP 502)", result)
+        self.assertNotIn("must-not-appear", result)
+        self.assertIn('"docker", "logs"', ssh.call_args.args[1])
+
+    def test_worker_failure_diagnostic_rejects_untrusted_log_fields(self):
+        state = make_state(self.root)
+        summary = {
+            "available": True, "operation_kind": "start", "step": "allocate",
+            "exception_type": "HttpRequestException\nsecret", "http_status": "502",
+        }
+        with mock.patch.object(lifecycle, "_target_ssh", return_value=json.dumps(summary)):
+            self.assertEqual("worker failure details unavailable",
+                             lifecycle._worker_failure_diagnostic(state))
+
+    def test_worker_log_filter_emits_only_sanitized_failure_fields(self):
+        output = io.StringIO()
+        log_line = json.dumps({
+            "Message": "Workspace operation op_secret (start) failed at step allocate; "
+                       "exception type HttpRequestException; HTTP status 502. Reconciliation is required. "
+                       "credential=never-print",
+        })
+        calls = [
+            SimpleNamespace(stdout="worker-id\n", stderr=""),
+            SimpleNamespace(stdout=log_line + "\n", stderr=""),
+        ]
+        with mock.patch("subprocess.run", side_effect=calls), mock.patch("sys.stdout", output):
+            try:
+                exec(compile(lifecycle._WORKER_FAILURE_LOG, "<worker-log-filter>", "exec"), {})
+            except SystemExit as exit_error:
+                self.assertEqual(0, exit_error.code)
+
+        result = json.loads(output.getvalue())
+        self.assertEqual({
+            "available": True, "operation_kind": "start", "step": "allocate",
+            "exception_type": "HttpRequestException", "http_status": "502",
+        }, result)
+        self.assertNotIn("op_secret", output.getvalue())
+        self.assertNotIn("credential", output.getvalue())
 
 
 if __name__ == "__main__":

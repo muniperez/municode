@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import time
@@ -179,6 +180,44 @@ finally:
         os.unlink(temporary)
 """
 
+_WORKER_FAILURE_LOG = r"""
+import json, re, subprocess
+
+pattern = re.compile(
+    r"Workspace operation [A-Za-z0-9_-]+ \((start|stop|resume-local)\) failed at step "
+    r"([A-Za-z0-9_-]+); exception type ([A-Za-z0-9_.+`]+); HTTP status "
+    r"(?:([1-5][0-9]{2})|<null>|null)?\. Reconciliation is required\."
+)
+service_ids = subprocess.run(
+    ["docker", "ps", "-q", "--filter", "label=com.docker.compose.service=worker"],
+    capture_output=True, text=True, check=False,
+).stdout.split()
+for service_id in service_ids:
+    logs = subprocess.run(
+        ["docker", "logs", "--since", "15m", service_id],
+        capture_output=True, text=True, check=False,
+    )
+    for line in (logs.stdout + "\n" + logs.stderr).splitlines():
+        try:
+            record = json.loads(line)
+        except (ValueError, TypeError):
+            record = {}
+        messages = [record.get(key) for key in ("Message", "RenderedMessage", "message", "renderedMessage")]
+        messages = [message for message in messages if isinstance(message, str)]
+        if not messages:
+            messages = [line]
+        for message in messages:
+            match = pattern.search(message)
+            if match:
+                kind, step, exception_type, http_status = match.groups()
+                print(json.dumps({
+                    "available": True, "operation_kind": kind, "step": step,
+                    "exception_type": exception_type, "http_status": http_status,
+                }, separators=(",", ":")))
+                raise SystemExit(0)
+print('{"available":false}')
+"""
+
 
 def _target_ssh(state: WorkspaceLifecycleState, remote_script: str, input_bytes: bytes = b"", timeout: int = 180):
     key_dir = "{}/municode/seed/{}".format(seed_deploy.CONFIG_HOME, state.operation_id)
@@ -198,6 +237,29 @@ def _target_ssh(state: WorkspaceLifecycleState, remote_script: str, input_bytes:
     if result.returncode:
         raise StepFailed("pinned SSH operation on the simulator control plane failed")
     return result.output
+
+
+def _worker_failure_diagnostic(state: WorkspaceLifecycleState) -> str:
+    try:
+        output = _target_ssh(
+            state, "python3 -c {}".format(shlex.quote(_WORKER_FAILURE_LOG)), timeout=60)
+        summary = json.loads(output.strip().splitlines()[-1])
+    except (StepFailed, ValueError, IndexError, TypeError):
+        return "worker failure details unavailable"
+    if not isinstance(summary, dict) or summary.get("available") is not True:
+        return "worker failure details unavailable"
+    kind, step, exception_type = (summary.get(key) for key in
+                                  ("operation_kind", "step", "exception_type"))
+    if (kind not in ("start", "stop", "resume-local")
+            or not isinstance(step, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", step)
+            or not isinstance(exception_type, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.+`]{1,128}", exception_type)):
+        return "worker failure details unavailable"
+    status = summary.get("http_status")
+    if status is not None and (not isinstance(status, str) or not re.fullmatch(r"[1-5][0-9]{2}", status)):
+        return "worker failure details unavailable"
+    http = " (HTTP {})".format(status) if status is not None else ""
+    return "worker {} step {}: {}{}".format(kind, step, exception_type, http)
 
 
 def step_register_workspace_provider(state: WorkspaceLifecycleState) -> Dict[str, Any]:
@@ -284,7 +346,11 @@ def _wait_workspace(state: WorkspaceLifecycleState, workspace_id: str, *, phase:
             return workspace
         error = workspace.get("errorCode")
         if error and workspace.get("phase") not in ("stopping", "starting", "deleting", "provisioning"):
-            raise StepFailed("workspace {} ended in {} ({})".format(workspace_id, workspace.get("phase"), error))
+            detail = "workspace {} ended in {} ({})".format(
+                workspace_id, workspace.get("phase"), error)
+            if error == "workspace_reconciliation_required":
+                detail += "; " + _worker_failure_diagnostic(state)
+            raise StepFailed(detail)
         if time.monotonic() >= deadline:
             raise StepFailed("workspace {} did not reach {}".format(workspace_id, phase))
         state.sleep(5)
