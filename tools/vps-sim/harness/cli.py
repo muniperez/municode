@@ -141,7 +141,9 @@ def cmd_run(host: Host, args) -> int:
     components.require("scenario {}".format(args.scenario),
                        [components.LIMA_DRIVER, components.RUNNER_VM, components.DNS_ACME],
                        runner_cli=args.runner_cli, needs_cli=True, needs_routing=True)
-    raise components.ComponentUnavailable("scenario runner", ["#366"])
+    print("vps-sim: `run smoke` only checks prerequisites of an existing run; registered scenarios: {}".format(
+        ", ".join(sorted(scenarios)) or "none"), file=sys.stderr)
+    return EXIT_USAGE
 
 
 def _run_scenario(host: Host, args, module) -> int:
