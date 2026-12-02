@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
+import base64
 import hashlib
 import json
 import os
@@ -123,10 +124,19 @@ class BackupRestoreTests(unittest.TestCase):
         instance.mkdir(parents=True)
         identity = instance / "id_ed25519"
         identity.write_text("synthetic private key")
+        os.chmod(identity, 0o600)
+        key = b"synthetic pinned host key"
+        fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
         known_hosts = instance / "known_hosts"
-        known_hosts.write_text("municode-instance ssh-ed25519 synthetic-pin\n")
+        known_hosts.write_text(
+            "municode-instance ssh-ed25519 " + base64.b64encode(key).decode() + "\n")
+        os.chmod(known_hosts, 0o600)
         (instance / "instance.json").write_text(json.dumps({
-            "ssh": {"destination": "root@192.168.5.10", "identityFile": str(identity)},
+            "ssh": {
+                "destination": "root@192.168.5.10",
+                "identityFile": str(identity),
+                "hostFingerprint": fingerprint,
+            },
         }))
         args = SimpleNamespace(instance="cloud.vps-sim.example.com", deploy_id="deploy-123")
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), \
@@ -137,6 +147,32 @@ class BackupRestoreTests(unittest.TestCase):
         self.assertIn("HostKeyAlias=municode-instance", command)
         self.assertIn("UserKnownHostsFile=" + str(known_hosts), command)
         self.assertEqual(command[-3:], ["systemctl", "stop", "municode-deploy-deploy-123.service"])
+
+    def test_pinned_stop_unit_rejects_host_key_not_matching_instance_record(self):
+        config = Path(self.root, "config")
+        instance = config / "instances" / "cloud.vps-sim.example.com"
+        instance.mkdir(parents=True)
+        identity = instance / "id_ed25519"
+        identity.write_text("synthetic private key")
+        os.chmod(identity, 0o600)
+        key = b"synthetic pinned host key"
+        known_hosts = instance / "known_hosts"
+        known_hosts.write_text(
+            "municode-instance ssh-ed25519 " + base64.b64encode(key).decode() + "\n")
+        os.chmod(known_hosts, 0o600)
+        (instance / "instance.json").write_text(json.dumps({
+            "ssh": {
+                "destination": "root@192.168.5.10",
+                "identityFile": str(identity),
+                "hostFingerprint": "SHA256:not-the-key",
+            },
+        }))
+        args = SimpleNamespace(instance="cloud.vps-sim.example.com", deploy_id="deploy-123")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), \
+                mock.patch.object(deploy_op.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "does not match the recorded pin"):
+                deploy_op._stop_unit(args)
+        run.assert_not_called()
 
     def test_guest_interrupt_kills_rollback_client_stops_unit_then_resumes(self):
         state_dir = Path(self.root, "deploy-operations")

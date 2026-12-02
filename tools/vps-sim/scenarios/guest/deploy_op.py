@@ -2,12 +2,15 @@
 """Supervise a native deploy CLI operation on the simulator runner."""
 
 import argparse
+import base64
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -114,11 +117,28 @@ def _stop_unit(args):
         address = ipaddress.IPv4Address(destination.removeprefix("root@"))
     except ipaddress.AddressValueError:
         raise RuntimeError("instance has an invalid SSH address")
-    if not isinstance(identity, str) or not os.path.isabs(identity) or not os.path.isfile(identity):
+    if not isinstance(identity, str) or not os.path.isabs(identity) or os.path.islink(identity):
         raise RuntimeError("instance has no usable SSH identity")
+    try:
+        identity_stat = os.stat(identity, follow_symlinks=False)
+    except OSError:
+        raise RuntimeError("instance has no usable SSH identity")
+    if not stat.S_ISREG(identity_stat.st_mode) or stat.S_IMODE(identity_stat.st_mode) & 0o077:
+        raise RuntimeError("instance SSH identity is not owner-only")
     known_hosts = instance_dir / "known_hosts"
-    if not known_hosts.is_file():
+    if known_hosts.is_symlink() or not known_hosts.is_file() \
+            or stat.S_IMODE(known_hosts.stat().st_mode) & 0o077:
         raise RuntimeError("instance has no pinned SSH host key")
+    try:
+        fields = known_hosts.read_text(encoding="utf-8").strip().split()
+        key = base64.b64decode(fields[2], validate=True) if len(fields) == 3 else b""
+    except (OSError, ValueError, IndexError):
+        key = b""
+        fields = []
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode("ascii").rstrip("=")
+    if (len(fields) != 3 or fields[0] != "municode-instance"
+            or ssh.get("hostFingerprint") != fingerprint):
+        raise RuntimeError("instance SSH host key does not match the recorded pin")
     unit = "municode-deploy-{}.service".format(args.deploy_id)
     if not re.fullmatch(r"municode-deploy-[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.service", unit):
         raise RuntimeError("invalid deploy unit name")
