@@ -302,5 +302,18 @@ python3 -B -m unittest discover -s tools/vps-sim/scenarios/tests -t tools/vps-si
 ```
 
 The suites need no VM, network or provider account and write scratch files only
-under `.local/artifacts/vps-sim/`. The .NET contract tests that run the real
-worker client and seed provider against this emulator are tracked in #364.
+under `.local/artifacts/vps-sim/`.
+
+The .NET contract tests start this emulator on loopback with the fake driver
+and run the production worker `HetznerClient` (`VpsSimHetznerContractTests`)
+and seed `SeedProvider` (`SeedProviderEmulatorTests`) against it. Both share
+`tests/Municode.Worker.Tests/VpsSimHetznerEmulator.cs`, need `python3` on
+`PATH` (they skip without it), and refuse any request that would leave the
+emulator:
+
+```sh
+dotnet build Municode.slnx -c Release
+dotnet test Municode.slnx -c Release --no-build \
+  --filter 'FullyQualifiedName~VpsSimHetzner|FullyQualifiedName~SeedProviderEmulator' \
+  --results-directory .local/artifacts/vps-sim/test-results
+```
