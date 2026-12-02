@@ -46,6 +46,10 @@ public sealed partial class HetznerClient
 
     private HttpRequestMessage CreateRequest(HttpMethod method, string path)
     {
+        // Checked before any request exists, so no Hetzner request path can send a real token to the simulator.
+        if (_options.SimulatorOnly && !string.Equals(_options.ApiToken, HetznerOptions.SimulatorCredential, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "This installation routes Hetzner to a test-only simulator and accepts only the synthetic simulator credential.");
         var request = new HttpRequestMessage(method, path);
         if (!string.IsNullOrWhiteSpace(_options.ApiToken))
         {
