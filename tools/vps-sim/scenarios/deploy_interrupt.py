@@ -27,7 +27,7 @@ def _upload_wrapper(state):
 
 
 def _wrapper_command(state, mode, guard_id, deploy_id, expected_revision, expected_action, expected_phase,
-                     argv, *, continue_file, backup_dir=None, timeout=3600):
+                     argv, *, continue_file, backup_dir=None, stop_unit=False, timeout=3600):
     _upload_wrapper(state)
     args = [WRAPPER, mode, "--state-dir", STATE_DIR, "--guard-id", guard_id, "--deploy-id", deploy_id,
             "--cli", seed_deploy.CLI, "--instance", seed_deploy.DASHBOARD,
@@ -35,6 +35,8 @@ def _wrapper_command(state, mode, guard_id, deploy_id, expected_revision, expect
             "--expected-phase", expected_phase, "--continue-file", continue_file]
     if backup_dir:
         args += ["--backup-dir", backup_dir]
+    if stop_unit:
+        args.append("--stop-unit")
     args += ["--wait-timeout", "1800", "--"] + argv
     environment = {
         "XDG_CONFIG_HOME": seed_deploy.CONFIG_HOME,
@@ -61,7 +63,7 @@ def _report(output):
 
 
 def run_guarded(state, argv, *, deploy_id, expected_revision, expected_action, expected_phase,
-                mode="run", backup_dir=None, continue_file=None, timeout=3600):
+                mode="run", backup_dir=None, continue_file=None, stop_unit=False, timeout=3600):
     """Run a deploy under a durable harness guard and confirm only its guest receipt."""
     outcome = {}
 
@@ -72,7 +74,8 @@ def run_guarded(state, argv, *, deploy_id, expected_revision, expected_action, e
                 remote_continue = continue_file or (STATE_DIR + "/" + guard.operation_id + "/continue")
                 result = _wrapper_command(
                     state, mode, guard.operation_id, deploy_id, expected_revision, expected_action,
-                    expected_phase, argv, continue_file=remote_continue, backup_dir=backup_dir, timeout=timeout)
+                    expected_phase, argv, continue_file=remote_continue, backup_dir=backup_dir,
+                    stop_unit=stop_unit, timeout=timeout)
                 if result.returncode != 0:
                     report = _report(result.output)
                     outcome["report"] = report
@@ -85,6 +88,8 @@ def run_guarded(state, argv, *, deploy_id, expected_revision, expected_action, e
             outcome["error"] = error
 
     if mode == "run":
+        if stop_unit:
+            raise StepFailed("stopping the deploy unit requires an interrupted rollback")
         run()
         if "error" in outcome:
             raise outcome["error"]
@@ -92,6 +97,8 @@ def run_guarded(state, argv, *, deploy_id, expected_revision, expected_action, e
 
     if mode != "interrupt":
         raise StepFailed("invalid interrupted-deploy scenario inputs")
+    if stop_unit and expected_action != "rollback":
+        raise StepFailed("stopping the deploy unit is only supported for an interrupted rollback")
     thread = threading.Thread(target=run, name="vps-sim-deploy-interrupt", daemon=True)
     thread.start()
     remote_continue = None
@@ -112,16 +119,19 @@ def run_guarded(state, argv, *, deploy_id, expected_revision, expected_action, e
                         active = {}
                     if active.get("operation_id") == deploy_id and active.get("active_state") not in (
                             "inactive", "failed", "unknown"):
+                        if stop_unit and active.get("unit_stopped") is not True:
+                            state.sleep(1)
+                            continue
                         break
             if not thread.is_alive():
                 break
             state.sleep(1)
         else:
-            raise StepFailed("deploy apply did not reach an active host unit")
+            raise StepFailed("deploy operation did not reach an active host unit")
 
         if not outcome.get("guard_id") or not thread.is_alive():
-            raise StepFailed("deploy apply exited before its host unit could be guarded")
-        # A real `down` must fail closed with exit 4 while the host deploy unit is active.
+            raise StepFailed("deploy operation exited before its host unit could be guarded")
+        # A real `down` must fail closed while the interrupted operation guard is unresolved.
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = harness_cli.main(["--checkout", state.context.checkout, "down",

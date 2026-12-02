@@ -9,15 +9,15 @@ For Apple Silicon requirements, workflow, evidence and test tiers, see the
 
 ## Scenario status
 
-| Scenario | Status at integration base `2e07f26` (#378/#379) |
+| Scenario | Status on this branch |
 | --- | --- |
 | `seed-deploy` | Available (#366) |
 | `upgrade-rollback` | Available (#367) |
-| `backup-restore` | Planned (#368); not registered at this base |
-| `workspace-lifecycle` | Planned (#369); not registered at this base |
+| `backup-restore` | Available (#368) |
+| `workspace-lifecycle` | Available (#369) |
 
-The scenario registry is authoritative for what can run. The planned entries
-are issue scope, not available commands or evidence of live passes.
+The scenario registry is authoritative for what can run. `Available` means a
+scenario is registered; it is not evidence that a live run passed.
 
 ```sh
 PATH=/opt/homebrew/opt/openssl@3/bin:$PATH \
@@ -77,6 +77,25 @@ and workspace deletion must not be reported complete while provider state is
 unavailable. The emulator is not restarted over empty state; normal run teardown
 removes the run-owned Lima instances after verifying the emulator process exited.
 This tests local failure handling only, not provider qualification.
+
+## backup-restore (#368)
+
+This scenario reuses the seeded control plane and plans a same-release
+`local-build` redeploy, which exercises the native deploy backup without
+building a second candidate. It verifies every file in the off-host snapshot
+against `backup-manifest.json`, then creates a post-backup state change and
+rolls back with `--restore-database` and the exact `openAt` acknowledgement.
+The rollback client is killed after its host unit starts; the unit is stopped
+over the instance's pinned SSH connection, teardown must remain blocked while
+the restore is unresolved, and `deploy resume` reconciles the operation. The
+pre-backup marker must remain and the post-backup marker must disappear.
+
+```sh
+tools/vps-sim/vps-sim --checkout OWNER_CHECKOUT run backup-restore
+```
+
+The off-host backup stays on the disposable runner VM and is removed with the
+run's Lima resources.
 
 ## upgrade-rollback (#367)
 

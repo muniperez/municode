@@ -8,5 +8,5 @@ def registry():
     """Scenario name -> module with `NAME`, `build() -> Scenario` and a `State` class. Imported lazily.
 
     A module may also declare `OPTIONS` (for example `("previous_source",)`) for extra `vps-sim run` inputs."""
-    from . import seed_deploy, upgrade_rollback, workspace_lifecycle
-    return {module.NAME: module for module in (seed_deploy, upgrade_rollback, workspace_lifecycle)}
+    from . import backup_restore, seed_deploy, upgrade_rollback, workspace_lifecycle
+    return {module.NAME: module for module in (seed_deploy, upgrade_rollback, backup_restore, workspace_lifecycle)}
