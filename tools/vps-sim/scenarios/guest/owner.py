@@ -28,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -103,6 +104,50 @@ def owned_organization(client):
     return owned[0]["id"]
 
 
+def authenticated_client(args):
+    path = os.path.join(args.secret_dir, "owner-password")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
+                raise SystemExit("owner password file is not private")
+            password = handle.read().strip()
+    except OSError:
+        raise SystemExit("owner password file is unavailable")
+    if not password:
+        raise SystemExit("owner password file is empty")
+    client = Client(args.api, args.console)
+    login(client, args.email, password)
+    return client
+
+
+def create_marker(args):
+    if not re.fullmatch(r"vps-sim-(before|after)-[a-f0-9]{16}", args.slug or ""):
+        raise SystemExit("invalid simulator marker slug")
+    if not args.name or len(args.name) > 100:
+        raise SystemExit("invalid simulator marker name")
+    client = authenticated_client(args)
+    marker = client.call("POST", "/api/organizations", {
+        "name": args.name, "slug": args.slug}, expect=(201,))
+    if marker.get("slug") != args.slug or not isinstance(marker.get("id"), str):
+        raise SystemExit("API did not create the requested simulator marker")
+    print(json.dumps({"id": marker["id"], "slug": marker["slug"]}))
+
+
+def check_marker(args):
+    if not re.fullmatch(r"vps-sim-(before|after)-[a-f0-9]{16}", args.slug or ""):
+        raise SystemExit("invalid simulator marker slug")
+    client = authenticated_client(args)
+    organizations = client.call("GET", "/api/organizations", origin=False)
+    if not isinstance(organizations, list):
+        raise SystemExit("API returned an invalid organization list")
+    matches = [item for item in organizations if isinstance(item, dict) and item.get("slug") == args.slug]
+    if len(matches) > 1:
+        raise SystemExit("API returned duplicate simulator markers")
+    print(json.dumps({"present": bool(matches), "slug": args.slug}))
+
+
 def bootstrap(args, stdin=None, client=None):
     stdin = stdin or sys.stdin
     if not SESSION_ID.fullmatch(args.cli_session or ""):
@@ -133,7 +178,7 @@ def bootstrap(args, stdin=None, client=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["bootstrap"])
+    parser.add_argument("command", choices=["bootstrap", "create-marker", "check-marker"])
     parser.add_argument("--api", required=True)
     parser.add_argument("--console", required=True)
     parser.add_argument("--email", required=True)
@@ -141,8 +186,19 @@ def main(argv=None):
     parser.add_argument("--org-slug", default="vps-sim")
     parser.add_argument("--secret-dir", required=True)
     parser.add_argument("--cli-session")
+    parser.add_argument("--name")
+    parser.add_argument("--slug")
     args = parser.parse_args(argv)
-    {"bootstrap": bootstrap}[args.command](args)
+    if args.command == "bootstrap":
+        bootstrap(args)
+    elif args.command == "create-marker":
+        if not args.name or not args.slug:
+            parser.error("create-marker requires --name and --slug")
+        create_marker(args)
+    elif args.command == "check-marker":
+        if not args.slug:
+            parser.error("check-marker requires --slug")
+        check_marker(args)
 
 
 if __name__ == "__main__":
