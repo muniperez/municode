@@ -203,13 +203,11 @@ def _target_ssh(state: WorkspaceLifecycleState, remote_script: str, input_bytes:
 
 def step_register_workspace_provider(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     state.capabilities.require(state.source_root, ["simulator-arm64-workspaces", "provider-endpoint-guard"])
-    owner = _api(state, "GET", "/api/me")
-    organizations = [item for item in (owner or {}).get("organizations", []) if item.get("role") == "owner"]
-    if len(organizations) != 1:
-        raise StepFailed("expected one owner organization")
-    organization_id = organizations[0].get("id")
-    if not organization_id:
-        raise StepFailed("owner organization has no identifier")
+    identity = _api(state, "GET", "/api/me")
+    organizations = (identity or {}).get("organizations", [])
+    organization_id = state.facts.get("organization_id")
+    if not organization_id or not any(item.get("id") == organization_id for item in organizations):
+        raise StepFailed("owner-bootstrap organization is not accessible to the CLI token")
     account = _api(state, "POST", "/api/providers", {
         "organizationId": organization_id,
         "name": "Local Hetzner simulator",

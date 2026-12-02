@@ -67,8 +67,9 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         state = make_state(self.root)
         state.runner = ApiRunner(None)
         state.emulator = SimpleNamespace(url="http://127.0.0.1:41000/v1/")
+        state.facts["organization_id"] = "org_1"
         responses = [
-            {"organizations": [{"id": "org_1", "role": "owner"}]},
+            {"organizations": [{"id": "org_1", "role": "api_key"}]},
             {"id": "provider_1"},
             {"id": "plan_1", "buildPlatform": "linux/arm64"},
             {"available": True, "options": [
