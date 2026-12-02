@@ -1230,6 +1230,28 @@ class InstalledManifestTests(unittest.TestCase):
             self.write_manifest()
         self.assertFalse(self.manifest.exists())
 
+    def test_simulator_lock_records_its_arm64_inputs_and_no_omitted_tools(self):
+        self.lock = json.loads((HERE / "image/manifest.lock.arm64-sim.json").read_text())
+        tools = self.root / "opt/municode-tools"
+        for name in ("package.json", "package-lock.json"):
+            (tools / name).chmod(0o644)
+            shutil.copy2(HERE / "image/tools/arm64-sim" / name, tools / name)
+        for target in ("/opt/municode-tools/" + self.lock["claude"]["executable"],
+                       "/opt/municode-t3/" + self.lock["t3"]["resourceMonitor"]["path"]):
+            path = self.root / target.lstrip("/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"synthetic arm64 bytes")
+            path.chmod(0o755)
+        files = self.write_manifest()["provenance"]["installedImmutableInputs"]["files"]
+        self.assertIn(str(self.root / "opt/municode-tools/node_modules/@anthropic-ai/claude-code-linux-arm64/claude"),
+                      files)
+        relative = [str(Path(name).relative_to(self.root)) for name in files]
+        self.assertFalse([name for name in relative if "muse" in name or "antigravity" in name or "x64" in name])
+        # The arm64 npm lock is the verified source copy.
+        (tools / "package-lock.json").write_bytes((HERE / "image/tools/package-lock.json").read_bytes())
+        with self.assertRaisesRegex(builder.Blocked, "differs from source"):
+            self.write_manifest()
+
 
 class SourceControlInstallTests(unittest.TestCase):
     def setUp(self):
@@ -1317,6 +1339,33 @@ class AgentInstallTests(unittest.TestCase):
         for name in ("antigravity", "muse"):
             self.assertRegex(self.lock[name]["sha256"], "^[0-9a-f]{64}$")
             self.assertTrue(self.lock[name]["url"].startswith("https://"))
+
+    def test_simulator_arm64_lock_pins_every_artifact_and_omits_unpublished_tools(self):
+        lock = json.loads((HERE / "image/manifest.lock.arm64-sim.json").read_text())
+        self.assertEqual((lock["architecture"], lock["simulatorOnly"]), ("linux/arm64", True))
+        self.assertTrue(lock["provenance"]["qualification"].startswith("Simulator-only and unqualified"))
+        for item in (lock["os"], lock["node"], lock["copilot"], lock["gh"], lock["glab"], lock["t3"],
+                     lock["t3"]["relayClient"]):
+            self.assertTrue(item["url"].startswith("https://"))
+            self.assertRegex(item["url"], "arm64")
+            self.assertRegex(item["sha256"], "^[0-9a-f]{64}$")
+        self.assertRegex(lock["dotnet"]["sha512"], "^[0-9a-f]{128}$")
+        self.assertRegex(lock["t3"]["resourceMonitor"]["path"], "/linux-arm64/t3-resource-monitor$")
+        tools = builder.tools_directory(lock)
+        self.assertEqual(tools, Path("tools/arm64-sim"))
+        package = json.loads((HERE / "image" / tools / "package.json").read_text())
+        npm_lock = json.loads((HERE / "image" / tools / "package-lock.json").read_text())
+        claude = npm_lock["packages"]["node_modules/@anthropic-ai/claude-code-linux-arm64"]
+        self.assertEqual(package["dependencies"]["@anthropic-ai/claude-code-linux-arm64"], lock["claude"]["version"])
+        self.assertEqual((claude["version"], claude["integrity"], claude["cpu"]),
+                         (lock["claude"]["version"], lock["claude"]["integrity"], ["arm64"]))
+        self.assertEqual(lock["claude"]["executable"], "node_modules/@anthropic-ai/claude-code-linux-arm64/claude")
+        self.assertNotIn("node_modules/@anthropic-ai/claude-code-linux-x64", npm_lock["packages"])
+        self.assertEqual({agent["id"]: agent["version"] for agent in lock["agents"]},
+                         {name: lock[name]["version"] for name in ("codex", "copilot", "claude", "gemini")})
+        self.assertEqual({tool["id"] for tool in lock["unavailableTools"]}, {"antigravity", "muse"})
+        self.assertFalse({"antigravity", "muse"} & set(lock))
+        self.assertEqual(builder.tools_directory(self.lock), Path("tools"))
 
     def test_claude_wrapper_disables_self_update_and_requires_the_pinned_version(self):
         binary = self.root / self.lock["claude"]["executable"]

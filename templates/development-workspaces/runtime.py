@@ -118,8 +118,8 @@ def image_identity(manifest, raw):
     return recipe
 
 
-def qualified_t3(manifest):
-    require(isinstance(manifest, dict) and manifest.get("architecture") == "linux/amd64" and
+def validated_t3(manifest, architecture, monitor_platform):
+    require(isinstance(manifest, dict) and manifest.get("architecture") == architecture and
             isinstance(manifest.get("provenance"), dict) and
             manifest["provenance"].get("toolArtifactsVerified") is True, "Unqualified prepared image")
     t3 = manifest.get("t3")
@@ -129,17 +129,41 @@ def qualified_t3(manifest):
             "Unsupported qualified T3 version or protocol")
     monitor = t3.get("resourceMonitor")
     require(isinstance(monitor, dict) and isinstance(monitor.get("path"), str) and
-            re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/resource-monitor/linux-x64/t3-resource-monitor",
-                         monitor["path"]), "Invalid qualified T3 telemetry helper path")
+            re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/resource-monitor/" + monitor_platform +
+                         r"/t3-resource-monitor", monitor["path"]), "Invalid qualified T3 telemetry helper path")
     for artifact in (t3.get("relayClient"), monitor):
         require(isinstance(artifact, dict) and isinstance(artifact.get("sha256"), str) and
                 re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]), "Invalid qualified T3 helper digest")
     return t3
 
 
+def qualified_t3(manifest):
+    """T3 of a qualified linux/amd64 image: a prepared snapshot or a VM provisioned from the pinned recipe."""
+    require(isinstance(manifest, dict) and "simulatorOnly" not in manifest, "Unqualified prepared image")
+    return validated_t3(manifest, "linux/amd64", "linux-x64")
+
+
+def simulator_t3(manifest, machine=None):
+    """T3 of a stock linux/arm64 VM provisioned from the simulator-only recipe on an aarch64 guest."""
+    provenance = manifest.get("provenance") if isinstance(manifest, dict) else None
+    require(isinstance(provenance, dict) and manifest.get("simulatorOnly") is True and
+            isinstance(provenance.get("recipeSha256"), str) and
+            re.fullmatch(r"[0-9a-f]{64}", provenance["recipeSha256"]) and
+            isinstance(provenance.get("qualification"), str) and
+            provenance["qualification"].startswith("Simulator-only and unqualified") and
+            (machine or os.uname().machine) == "aarch64", "Unqualified prepared image")
+    return validated_t3(manifest, "linux/arm64", "linux-arm64")
+
+
+def workspace_t3(manifest, machine=None):
+    if isinstance(manifest, dict) and manifest.get("architecture") == "linux/arm64":
+        return simulator_t3(manifest, machine)
+    return qualified_t3(manifest)
+
+
 def installed_t3():
     manifest, _ = read_image_manifest()
-    return qualified_t3(manifest)
+    return workspace_t3(manifest)
 
 
 def t3_descriptor_matches(descriptor, t3):

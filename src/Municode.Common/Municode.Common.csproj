@@ -16,5 +16,7 @@
   <ItemGroup>
     <EmbeddedResource Include="../../templates/development-workspaces/image/manifest.lock.json"
                       LogicalName="Municode.WorkspaceRecipe.lock.json" />
+    <EmbeddedResource Include="../../templates/development-workspaces/image/manifest.lock.arm64-sim.json"
+                      LogicalName="Municode.WorkspaceRecipe.arm64-sim.lock.json" />
   </ItemGroup>
 </Project>

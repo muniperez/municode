@@ -17,6 +17,10 @@ import urllib.request
 import zipfile
 
 HERE = Path(__file__).resolve().parent
+LOCK = HERE / "manifest.lock.json"
+# Unqualified linux/arm64 recipe for the local VPS simulator; selected only by its exact digest.
+SIMULATOR_LOCK = HERE / "manifest.lock.arm64-sim.json"
+LOCK_MACHINES = {"linux/amd64": "x86_64", "linux/arm64": "aarch64"}
 sys.path.insert(0, str(HERE.parent))
 from runtime import Blocked, atomic_json, exact_mount, mount_entries, require, run
 from copilot_provider import probe as probe_copilot
@@ -50,7 +54,7 @@ def builder_guard(acknowledgement):
             marker.read_text().strip() == acknowledgement, "Disposable builder marker missing")
     require(os.geteuid() == 0 and os.uname().machine == "x86_64", "Root linux/amd64 builder required")
     require('VERSION_ID="24.04"' in Path("/etc/os-release").read_text(), "Ubuntu 24.04 required")
-    manifest = json.loads((HERE / "manifest.lock.json").read_text())
+    manifest = json.loads(LOCK.read_text())
     require(cloud_image_serial() == manifest["os"]["cloudImageSerial"],
             "Builder cloud-image serial does not match the pinned Ubuntu image")
     require(not Path("/etc/municode-workspace/runtime.json").exists(), "Already enrolled runtime")
@@ -93,6 +97,26 @@ PINNED_EXECUTABLE_FILES = (
     "/usr/local/bin/cloudflared", "/usr/local/bin/gh", "/usr/local/bin/glab",
     "/usr/local/bin/copilot", "/usr/local/bin/claude", "/usr/local/bin/gemini", "/usr/local/bin/muse",
 )
+# Tools a lock may omit (reported in its unavailableTools); their files are then neither installed nor recorded.
+OPTIONAL_TOOL_FILES = {
+    "antigravity": ("/opt/municode-antigravity/agy_acp_server.par", "/opt/municode-antigravity/localharness_external"),
+    "muse": ("/opt/municode-muse/muse", "/usr/local/bin/muse"),
+}
+
+
+def pinned_executable_files(lock):
+    omitted = {path for tool, paths in OPTIONAL_TOOL_FILES.items() if tool not in lock for path in paths}
+    return tuple(path for path in PINNED_EXECUTABLE_FILES if path not in omitted)
+
+
+def tools_directory(lock):
+    """The npm manifest directory shared by the lock's Codex, Claude Code and Gemini CLI entries."""
+    locks = {lock[name]["dependencyLock"] for name in ("codex", "claude", "gemini")}
+    require(len(locks) == 1, "Pinned npm tools must share one dependency lock")
+    relative = Path(locks.pop())
+    require(not relative.is_absolute() and ".." not in relative.parts and relative.name == "package-lock.json" and
+            relative.parts[0] == "tools", "Invalid pinned npm dependency lock")
+    return relative.parent
 PROVISION_ACKNOWLEDGEMENT = "PROVISION-FRESH-STOCK-WORKSPACE-VM"
 PROVISION_STATE = Path("/var/lib/municode-provision")
 # The control plane binds a provisioned VM to the pinned recipe through this installed lock copy.
@@ -131,7 +155,7 @@ def write_image_manifest(lock, source_directory=HERE.parent, root=Path("/")):
                for name, target in STORAGE_TIER_FILES]
     copies += [(source_directory / "systemd" / name, "/etc/systemd/system/" + name)
                for name in SYSTEMD_FILES]
-    copies += [(source_directory / "image/tools" / name, "/opt/municode-tools/" + name)
+    copies += [(source_directory / "image" / tools_directory(lock) / name, "/opt/municode-tools/" + name)
                for name in ("package.json", "package-lock.json")]
     files = {}
 
@@ -150,7 +174,7 @@ def write_image_manifest(lock, source_directory=HERE.parent, root=Path("/")):
 
     for source, target in copies:
         record(root / target.lstrip("/"), source)
-    for target in (*PINNED_EXECUTABLE_FILES,
+    for target in (*pinned_executable_files(lock),
                    "/opt/municode-tools/" + lock["claude"]["executable"],
                    "/opt/municode-tools/" + lock["gemini"]["executable"], lock["gemini"]["systemSettings"],
                    "/opt/municode-t3/" + lock["t3"]["resourceMonitor"]["path"]):
@@ -329,12 +353,13 @@ def run_apt(args, env, timeout=1800, attempts=APT_ATTEMPTS, sleep=time.sleep):
             sleep(min(30 * 2 ** (attempt - 1), 120))
 
 
-def install(source_revision, builder, recipe_sha256=None):
+def install(source_revision, builder, recipe_sha256=None, lock_path=LOCK):
     """Builds the image; with a recipe digest, provisions a stock VM from its current Ubuntu archive."""
     stock = recipe_sha256 is not None
     require(stock or re.fullmatch(r"[a-f0-9]{40}", source_revision or ""), "Exact source commit required")
     require(builder, "Builder provenance identity required")
-    lock = json.loads((HERE / "manifest.lock.json").read_text())
+    require(stock or lock_path == LOCK, "Only stock provisioning may use the simulator-only recipe")
+    lock = json.loads(lock_path.read_text())
     cache = Path.cwd() / ".local/artifacts/runtime/image-build"
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not stock:
@@ -384,7 +409,7 @@ def install(source_revision, builder, recipe_sha256=None):
     tools = Path("/opt/municode-tools")
     tools.mkdir(exist_ok=True)
     for name in ("package.json", "package-lock.json"):
-        shutil.copy2(HERE / "tools" / name, tools / name)
+        shutil.copy2(HERE / tools_directory(lock) / name, tools / name)
         os.chown(tools / name, 0, 0)
         (tools / name).chmod(0o644)
     run(["npm", "ci", "--prefix", str(tools), "--ignore-scripts", "--omit=dev"],
@@ -392,8 +417,10 @@ def install(source_revision, builder, recipe_sha256=None):
     Path("/usr/local/bin/codex").symlink_to(tools / "node_modules/.bin/codex")
     install_claude(lock, tools)
     install_gemini(lock, tools, cache)
-    install_antigravity(lock, cache)
-    install_muse(lock, cache)
+    if "antigravity" in lock:
+        install_antigravity(lock, cache)
+    if "muse" in lock:
+        install_muse(lock, cache)
     # ACP initialize needs no credentials and never creates a coding thread.
     copilot = install_copilot(lock, cache)
     run(["groupadd", "--gid", "2000", "coding"])
@@ -442,20 +469,33 @@ def install(source_revision, builder, recipe_sha256=None):
     shutil.rmtree(cache)
 
 
-def recipe_digest():
-    return hashlib.sha256((HERE / "manifest.lock.json").read_bytes()).hexdigest()
+def recipe_digest(path=LOCK):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def recipe_lock(recipe_sha256):
+    """The shipped lock with exactly this digest: the qualified amd64 recipe or the simulator-only arm64 one."""
+    for path in (LOCK, SIMULATOR_LOCK):
+        if re.fullmatch(r"[0-9a-f]{64}", recipe_sha256 or "") and path.is_file() and recipe_digest(path) == recipe_sha256:
+            lock = json.loads(path.read_text())
+            require(path == LOCK and lock.get("architecture") == "linux/amd64" and "simulatorOnly" not in lock or
+                    path == SIMULATOR_LOCK and lock.get("architecture") == "linux/arm64" and
+                    lock.get("simulatorOnly") is True, "Invalid pinned recipe architecture")
+            return path, lock
+    raise Blocked("Uploaded recipe differs from the control plane's pinned recipe")
 
 
 def provision_guard(acknowledgement, recipe_sha256):
     require(acknowledgement == PROVISION_ACKNOWLEDGEMENT,
             "Explicit fresh stock workspace VM provisioning acknowledgement required")
-    require(re.fullmatch(r"[0-9a-f]{64}", recipe_sha256 or "") and recipe_digest() == recipe_sha256,
-            "Uploaded recipe differs from the control plane's pinned recipe")
-    require(os.geteuid() == 0 and os.uname().machine == "x86_64", "Root linux/amd64 VM required")
+    path, lock = recipe_lock(recipe_sha256)
+    require(os.geteuid() == 0 and os.uname().machine == LOCK_MACHINES[lock["architecture"]],
+            "Root " + lock["architecture"] + " VM required")
     require('VERSION_ID="24.04"' in Path("/etc/os-release").read_text(), "Ubuntu 24.04 required")
     require(not Path("/etc/municode-workspace/runtime.json").exists(), "Already enrolled runtime")
     require(not exact_mount("/workspace"), "Provisioning must precede the workspace volume mount")
     require(run(["systemd-detect-virt", "--vm"]) not in ("", "none"), "A workspace VM is required")
+    return path
 
 
 def provisioned(recipe_sha256):
@@ -465,7 +505,7 @@ def provisioned(recipe_sha256):
         return False
 
 
-def provision(recipe_sha256, state=PROVISION_STATE):
+def provision(recipe_sha256, state=PROVISION_STATE, lock_path=LOCK):
     """Installs the pinned runtime on a fresh stock VM, then applies what a snapshot boot would."""
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not provisioned(recipe_sha256):
@@ -476,8 +516,8 @@ def provision(recipe_sha256, state=PROVISION_STATE):
         subprocess.run(["systemctl", "stop", "unattended-upgrades.service", "apt-daily.service",
                         "apt-daily-upgrade.service", "apt-daily.timer", "apt-daily-upgrade.timer"],
                        capture_output=True, timeout=300, check=False)
-        install(None, "municode-worker stock provisioning", recipe_sha256)
-        shutil.copy2(HERE / "manifest.lock.json", RECIPE_LOCK)
+        install(None, "municode-worker stock provisioning", recipe_sha256, lock_path)
+        shutil.copy2(lock_path, RECIPE_LOCK)
         os.chown(RECIPE_LOCK, 0, 0)
         RECIPE_LOCK.chmod(0o644)
     run(["systemctl", "daemon-reload"])
@@ -569,8 +609,7 @@ def main():
     args = parser.parse_args()
     if args.action == "provision":
         try:
-            provision_guard(args.acknowledgement, args.recipe_sha256)
-            provision(args.recipe_sha256)
+            provision(args.recipe_sha256, lock_path=provision_guard(args.acknowledgement, args.recipe_sha256))
         except Exception as error:
             PROVISION_STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_json(PROVISION_STATE / "result.json",

@@ -20,7 +20,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
     IOptions<WorkspaceSshOptions> ssh, IIdGenerator ids, TimeProvider clock,
     WorkspaceGitAccessService gitAccess, IOptions<DevelopmentWorkspaceOptions> policy,
     IOptions<DevelopmentWorkspaceGatewayOptions> gateway,
-    ILogger<DevelopmentWorkspaceProcessor>? logger = null)
+    ILogger<DevelopmentWorkspaceProcessor>? logger = null, IOptions<HetznerOptions>? hetzner = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private DateTimeOffset Now => clock.GetUtcNow();
@@ -303,13 +303,16 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 }
                 var image = await cloud.GetWorkspaceImageAsync(op.ProviderImage, ct);
                 var stockImage = StockImage(vm, op);
+                var architecture = await SimulatorArm64Async(vm, op, ct)
+                    ? WorkspaceArchitecture.SimulatorArm64 : WorkspaceArchitecture.Amd64;
                 var custom = IsVultrCustomIso159(image, op.ProviderImage);
                 if (custom)
                 {
                     await RequireVultrCustomRegistrationAsync(workspace, vm, op, ct);
                     evidence.VultrCustomIso159Snapshot = true;
                 }
-                else if (image is null || image.Status != "available" || image.Architecture != "x86" || image.OsFlavor != "ubuntu"
+                else if (vm.Architecture != architecture || image is null || image.Status != "available"
+                    || image.Architecture != WorkspaceArchitecture.ProviderArchitecture(architecture) || image.OsFlavor != "ubuntu"
                     || (stockImage ? image.Type is not ("system" or "base") : image.Type != "snapshot"))
                     throw new InvalidOperationException(stockImage
                         ? "The provider's stock Ubuntu amd64 image is unavailable."
@@ -563,13 +566,25 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         policy.Value.Images.TryGetValue(vm.ImageId, out var image) && image.IsStockUbuntu()
         && image.ProviderImageId == op.ProviderImage;
 
+    // Only a simulator installation's Hetzner account may run a stock Ubuntu arm64 VM; everything else is amd64.
+    private async Task<bool> SimulatorArm64Async(DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op, CancellationToken ct) =>
+        vm.Architecture == WorkspaceArchitecture.SimulatorArm64 && StockImage(vm, op)
+        && policy.Value.Images.TryGetValue(vm.ImageId, out var image) && image.IsSimulatorArm64(hetzner?.Value)
+        && image.ProviderAccountId == op.ProviderAccountId && vm.ProviderAccountId == op.ProviderAccountId
+        && await db.ProviderAccounts.AsNoTracking().AnyAsync(x => x.Id == op.ProviderAccountId &&
+            x.OrganizationId == vm.OrganizationId && x.ProviderType == CloudProvider.Hetzner && x.Enabled, ct);
+
     private async Task ProvisionStepAsync(DevelopmentWorkspace workspace, DevelopmentWorkspaceVm vm, DevelopmentWorkspaceOperation op, Evidence evidence, CancellationToken ct)
     {
         if (!StockImage(vm, op) || evidence.ProvisionDeadline is null)
             throw new InvalidOperationException("Stock workspace provisioning has no reserved recipe or deadline.");
         if (Now >= evidence.ProvisionDeadline)
             throw new WorkspaceProvisionException($"did not finish within {ProvisionMinutes} minutes.");
-        var recipe = WorkspaceRecipe.Sha256;
+        var architecture = await SimulatorArm64Async(vm, op, ct)
+            ? WorkspaceArchitecture.SimulatorArm64 : WorkspaceArchitecture.Amd64;
+        if (vm.Architecture != architecture)
+            throw new InvalidOperationException("Stock workspace provisioning has no reserved recipe or deadline.");
+        var recipe = WorkspaceRecipe.Sha256For(architecture);
         var status = await runtime.GetProvisionStatusAsync(Target(vm), recipe, ct);
         switch (status.State)
         {
@@ -585,7 +600,7 @@ public sealed partial class DevelopmentWorkspaceProcessor(
             case "NotStarted":
                 evidence.ProvisionStarted = true;
                 await SaveAsync(op, evidence, op.Step, null, ct, release: false);
-                await runtime.StartProvisioningAsync(Target(vm), RecipeDirectory(), recipe, ct);
+                await runtime.StartProvisioningAsync(Target(vm), RecipeDirectory(architecture), recipe, ct);
                 logger?.LogInformation("Workspace operation {OperationId} started stock VM provisioning.", op.Id);
                 break;
         }
@@ -595,11 +610,12 @@ public sealed partial class DevelopmentWorkspaceProcessor(
     // Messages carry only the guest's bounded, output-free recipe failure reason.
     private sealed class WorkspaceProvisionException(string message) : Exception(message);
 
-    private static string RecipeDirectory()
+    private static string RecipeDirectory(string architecture)
     {
         var directory = Path.Combine(AppContext.BaseDirectory, "development-workspaces");
-        var shipped = Path.Combine(directory, "image", "manifest.lock.json");
-        if (!File.Exists(shipped) || Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(shipped))) != WorkspaceRecipe.Sha256)
+        var shipped = Path.Combine(directory, "image", architecture == WorkspaceArchitecture.SimulatorArm64
+            ? "manifest.lock.arm64-sim.json" : "manifest.lock.json");
+        if (!File.Exists(shipped) || Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(shipped))) != WorkspaceRecipe.Sha256For(architecture))
             throw new InvalidOperationException("The worker's provisioning recipe differs from its pinned workspace recipe.");
         return directory;
     }
