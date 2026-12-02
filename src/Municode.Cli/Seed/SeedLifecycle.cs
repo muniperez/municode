@@ -39,6 +39,7 @@ internal sealed class SeedLifecycle(
         string? approval,
         CancellationToken cancellationToken)
     {
+        SeedSimulator.Verify(state, provider.IsSimulator, journal.DirectoryPath);
         SeedGuard.Require(provider.CredentialScope(state.Id) == state.Plan.Quote.CredentialScope
             && await provider.GetAccountIdentityAsync(cancellationToken) == state.Plan.Quote.Account,
             "Resume requires the exact provider credential/account scope approved by the plan.");

@@ -26,17 +26,14 @@ internal sealed partial class SeedProvider : ISeedProvider
             "Provider API credential is invalid.");
         _provider = provider;
         _credential = credential;
-        _origin = new Uri(provider switch
-        {
-            "hetzner" => "https://api.hetzner.cloud/v1/",
-            "digitalocean" => "https://api.digitalocean.com/v2/",
-            _ => "https://api.vultr.com/v2/"
-        });
+        _origin = ResolveOrigin(provider, credential, out var simulator);
+        IsSimulator = simulator;
         _http = new HttpClient(handler ?? new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
             UseCookies = false,
-            ActivityHeadersPropagator = null
+            ActivityHeadersPropagator = null,
+            UseProxy = !simulator
         })
         {
             Timeout = TimeSpan.FromSeconds(60),
@@ -58,7 +55,9 @@ internal sealed partial class SeedProvider : ISeedProvider
         _ => "instance"
     };
 
-    public string CredentialScope(string operationId) => SeedGuard.CredentialScope(_credential, operationId);
+    public string CredentialScope(string operationId) => IsSimulator
+        ? SimulatorScope(operationId)
+        : SeedGuard.CredentialScope(_credential, operationId);
 
     public async Task<string> GetAccountIdentityAsync(CancellationToken cancellationToken)
     {
@@ -263,16 +262,25 @@ runcmd:
         return location.GetProperty("name").GetString()!;
     }
 
-    private async Task<JsonElement> SendAsync(
+    internal async Task<JsonElement> SendAsync(
         HttpMethod method,
         string path,
         object? body,
         CancellationToken cancellationToken)
     {
-        var uri = new Uri(_origin, path);
-        SeedGuard.Require(uri.Scheme == Uri.UriSchemeHttps && uri.Host == _origin.Host
-            && uri.AbsolutePath.StartsWith(_origin.AbsolutePath, StringComparison.Ordinal),
-            "Provider pagination attempted to leave its authenticated HTTPS API origin.");
+        SeedGuard.Require(Uri.TryCreate(_origin, path, out var uri)
+            && uri.Scheme == _origin.Scheme
+            && string.Equals(uri.Host, _origin.Host, StringComparison.OrdinalIgnoreCase)
+            && uri.Port == _origin.Port
+            && uri.UserInfo.Length == 0
+            && string.Equals(uri.GetLeftPart(UriPartial.Authority), _origin.GetLeftPart(UriPartial.Authority),
+                StringComparison.OrdinalIgnoreCase)
+            && uri.Fragment.Length == 0
+            && uri.AbsolutePath.StartsWith(_origin.AbsolutePath, StringComparison.Ordinal)
+            && !uri.AbsolutePath.Contains("%2f", StringComparison.OrdinalIgnoreCase)
+            && !uri.AbsolutePath.Contains("%5c", StringComparison.OrdinalIgnoreCase)
+            && !uri.AbsolutePath.Contains("%25", StringComparison.OrdinalIgnoreCase),
+            "Provider pagination attempted to leave its authenticated API origin.");
         using var request = new HttpRequestMessage(method, uri);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _credential);
         if (body is not null) request.Content = JsonContent.Create(body);

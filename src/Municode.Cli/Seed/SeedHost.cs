@@ -200,6 +200,12 @@ install -d -m 0700 __REMOTE__
     {
         var remote = RemoteDirectory(state);
         var remoteRelease = remote + "/release";
+        var simulator = state.Plan.Simulator;
+        if (simulator is not null)
+        {
+            SeedGuard.Require(SeedSimulator.Enabled, SeedSimulator.DisabledMessage);
+            SeedSimulator.Verify(state, true, directory);
+        }
         await RequireSshAsync(state, directory,
             "install -d -m 0700 " + SeedGuard.SafeShellQuote(remoteRelease), cancellationToken);
         var localBuild = state.Plan.Release.Trust == DeployReleaseSource.LocalBuild;
@@ -215,6 +221,15 @@ install -d -m 0700 __REMOTE__
                     ? 32L * 1024 * 1024 * 1024 : 128L * 1024 * 1024);
             else SeedFiles.Check(local);
             await UploadAsync(state, directory, local, remoteRelease + "/" + name, cancellationToken);
+        }
+        // The reviewed CA copy travels over the pinned session and is re-hashed on the host before use.
+        var remoteCa = remoteRelease + "/" + SeedSimulator.CaFile;
+        var simulatorCheck = "";
+        if (simulator?.TestAcmeCaSha256 is { } caSha256)
+        {
+            await UploadAsync(state, directory, Path.Combine(directory, SeedSimulator.CaFile), remoteCa, cancellationToken);
+            simulatorCheck = " && printf '%s  %s\\n' " + Quote(caSha256) + " " + Quote(remoteCa)
+                + " | sha256sum --check --strict --status";
         }
         var selection = state.Plan.Selection;
         var setupToken = Path.Combine(directory, "setup-token");
@@ -268,7 +283,9 @@ install -d -m 0700 __REMOTE__
             + " && if grep -qF -e '--management-address' \"$bundle_root/seed-start.sh\"; then management_args="
             + Quote("--management-address " + managementAddress) + "; fi"
             + " && defaults_args=''" + defaultsArgs
+            + simulatorCheck
             + " && \"$bundle_root/seed-start.sh\" " + config + " $management_args $defaults_args"
+            + SeedSimulator.InstallArguments(simulator, remoteCa)
             + " --release-root \"$bundle_root\""
             + " --bundle-sha256 " + Quote(state.Plan.Release.BundleSha256)
             + " --setup-token-output " + Quote(remote + "/setup-token");
