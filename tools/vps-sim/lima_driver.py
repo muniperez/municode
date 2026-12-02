@@ -1459,6 +1459,13 @@ class LimaVmDriver:
             except Exception as exc:
                 raise vm_contract.DriverError("address_in_use") from exc
 
+    # Local e2e uses local primary storage only (decision D4); there is no volume shim.
+    def volume_attach(self, server_id, volume_id, size_gib):
+        raise vm_contract.DriverError("unsupported")
+
+    def volume_detach(self, server_id, volume_id):
+        raise vm_contract.DriverError("unsupported")
+
 
 @dataclass(frozen=True)
 class CommandResult:

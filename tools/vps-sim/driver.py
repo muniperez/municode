@@ -78,6 +78,17 @@ class VmLifecycleDriver(VmDriver, Protocol):
         ...
 
 
+class VmVolumeDriver(VmDriver, Protocol):
+    """Optional block-volume capability. Drivers without it, or that raise
+    `DriverError("unsupported")`, make the API refuse attach explicitly."""
+
+    def volume_attach(self, server_id: int, volume_id: int, size_gib: int) -> None:
+        ...
+
+    def volume_detach(self, server_id: int, volume_id: int) -> None:
+        ...
+
+
 class FakeVmDriver:
     """A deterministic fake; no processes, VMs, network, or disk writes."""
 
@@ -87,6 +98,7 @@ class FakeVmDriver:
         self._requests: Dict[int, VmCreateRequest] = {}
         self._snapshots: Dict[int, int] = {}
         self._retained: set = set()
+        self._volumes: Dict[int, Tuple[int, int]] = {}
 
     def create(self, request: VmCreateRequest) -> VmInfo:
         if (
@@ -142,6 +154,9 @@ class FakeVmDriver:
         with self._lock:
             self._vms.pop(server_id, None)
             self._requests.pop(server_id, None)
+            # Like Hetzner, deleting a server detaches its volumes.
+            for volume_id in [v for v, (s, _) in self._volumes.items() if s == server_id]:
+                del self._volumes[volume_id]
 
     def power(self, server_id: int, operation: str) -> VmInfo:
         with self._lock:
@@ -180,6 +195,30 @@ class FakeVmDriver:
             if any(vm.ipv4 == ipv4 for vm in self._vms.values()):
                 raise DriverError("address_in_use")
             self._retained.discard(ipv4)
+
+    def volume_attach(self, server_id: int, volume_id: int, size_gib: int) -> None:
+        """In-memory only: records which server a volume is attached to."""
+        if any(type(value) is not int or value < 1 for value in (server_id, volume_id, size_gib)):
+            raise DriverError("invalid_request")
+        with self._lock:
+            if server_id not in self._vms:
+                raise DriverError("not_found")
+            current = self._volumes.get(volume_id)
+            if current is not None and current[0] != server_id:
+                raise DriverError("volume_in_use")
+            self._volumes[volume_id] = (server_id, size_gib)
+
+    def volume_detach(self, server_id: int, volume_id: int) -> None:
+        with self._lock:
+            current = self._volumes.get(volume_id)
+            if current is None or current[0] != server_id:
+                raise DriverError("not_attached")
+            del self._volumes[volume_id]
+
+    def inspect_volumes(self, server_id: int) -> Tuple[int, ...]:
+        """Test-only access to the volumes attached to a server."""
+        with self._lock:
+            return tuple(sorted(v for v, (s, _) in self._volumes.items() if s == server_id))
 
     def inspect_request(self, server_id: int) -> Optional[VmCreateRequest]:
         """Test-only access to the in-memory bootstrap request."""

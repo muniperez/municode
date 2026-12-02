@@ -501,8 +501,10 @@ class HetznerHttpTests(HttpTestCase):
     def test_omitted_features_never_report_success(self):
         for method, path in (
             ("GET", "/v1/images?type=backup"),
-            ("GET", "/v1/volumes"),
-            ("POST", "/v1/volumes"),
+            ("PUT", "/v1/volumes/1"),
+            ("POST", "/v1/volumes/1/actions/resize"),
+            ("PUT", "/v1/firewalls/1"),
+            ("POST", "/v1/firewalls/1/actions/apply_to_resources"),
             ("GET", "/v1/networks?name=n"),
             ("POST", "/v1/networks"),
             ("POST", "/v1/servers/1/actions/attach_to_network"),
@@ -1015,6 +1017,357 @@ class HetznerLifecycleAndFaultTests(HttpTestCase):
         self.assertEqual(("error", "unsupported_operation"),
                          (created["action"]["status"], created["action"]["error"]["code"]))
         self.assert_error("GET", "/v1/images/{}".format(created["image"]["id"]), 404, "not_found")
+
+
+MANAGEMENT = ["192.0.2.10/32", "2001:db8::10/128"]
+ANYWHERE = ["0.0.0.0/0", "::/0"]
+OWNER = {"managed-by": "municode", "kind": "primary", "workspace": "ws1", "organization": "org1"}
+
+
+def workspace_rules():
+    """The rule set Municode's worker sends (HetznerClient.CreateWorkspaceFirewallAsync)."""
+    rules = [{"direction": "in", "protocol": "tcp", "port": "22", "source_ips": MANAGEMENT}]
+    for protocol, port in (("tcp", "80"), ("tcp", "443"), ("tcp", "7844"), ("udp", "7844"),
+                           ("tcp", "53"), ("udp", "53"), ("udp", "123")):
+        rules.append({"direction": "out", "protocol": protocol, "port": port, "destination_ips": ANYWHERE})
+    return rules
+
+
+def selector(labels):
+    return urlencode({"label_selector": ",".join("{}={}".format(k, v) for k, v in sorted(labels.items()))})
+
+
+class WorkspaceApiTests(HttpTestCase):
+    """The firewall, volume, Primary IP and per-resource action surface Municode's worker uses."""
+
+    def faults(self, *rules):
+        status, body = self.request("POST", "/__vps-sim/faults", {"faults": list(rules)})
+        self.assertEqual(201, status, body)
+
+    def firewall(self, name="fw", labels=None, rules=None):
+        status, body = self.request("POST", "/v1/firewalls", {
+            "name": name, "labels": OWNER if labels is None else labels,
+            "rules": workspace_rules() if rules is None else rules})
+        self.assertEqual(201, status, body)
+        return body
+
+    def volume(self, name="vol", labels=None, location="fsn1"):
+        status, body = self.request("POST", "/v1/volumes", {
+            "name": name, "size": 10, "location": location, "format": "ext4", "automount": False,
+            "labels": OWNER if labels is None else labels})
+        self.assertEqual(201, status, body)
+        return body
+
+    def workspace_server(self, name, firewall_id, **changes):
+        payload = create_payload(name, image=1001, user_data="#cloud-config\n", labels=OWNER,
+                                 firewalls=[{"firewall": firewall_id}], **changes)
+        del payload["ssh_keys"]
+        status, body = self.request("POST", "/v1/servers", payload)
+        self.assertEqual(201, status, body)
+        return body
+
+    def test_catalog_offers_seed_workspace_quote_and_arm_workspace_sizes(self):
+        types = self.list_all("/v1/server_types", "server_types")
+        datacenters = self.list_all("/v1/datacenters", "datacenters")
+        fsn1 = next(item for item in self.list_all("/v1/locations", "locations") if item["name"] == "fsn1")
+        pricing = self.request("GET", "/v1/pricing")[1]["pricing"]
+
+        def available(size):
+            return any(dc["location"]["id"] == fsn1["id"] and size["id"] in dc["server_types"]["available"]
+                       for dc in datacenters) and all(
+                item["available"] for item in size.get("locations", []) if item["name"] == "fsn1")
+
+        def monthly(size):
+            prices = next(item for item in pricing["server_types"] if item["id"] == size["id"])["prices"]
+            return Decimal(next(item for item in prices if item["location"] == "fsn1")["price_monthly"]["net"])
+
+        # Seed's workspace quote: the cheapest x86 size with exactly 8 GiB and >= 2 vCPU in the seed location.
+        quote = [size for size in types if size["architecture"] == "x86" and size["memory"] == 8
+                 and size["cores"] >= 2 and available(size)]
+        self.assertEqual(["cx33"], [size["name"] for size in sorted(quote, key=monthly)][:1])
+        self.assertGreater(monthly(quote[0]), 0)
+        self.assertGreater(Decimal(pricing["volume"]["price_per_gb_month"]["net"]), 0)
+        arm = [size for size in types if size["architecture"] == "arm" and size["memory"] >= 8
+               and size["cores"] >= 2 and available(size)]
+        self.assertEqual(["cax21"], [size["name"] for size in arm])
+        image = self.list_all("/v1/images?type=system&architecture=arm", "images")
+        self.assertEqual([(1002, "ubuntu", "24.04")], [(i["id"], i["os_flavor"], i["os_version"]) for i in image])
+        self.assertGreaterEqual(arm[0]["disk"], image[0]["disk_size"])
+        self.server_create("arm-workspace", server_type="cax21", image=1002)
+        request = self.driver.inspect_request(1)
+        self.assertEqual(("arm", 4, 8192, 40), (request.architecture, request.cpus, request.memory_mib,
+                                                request.disk_gib))
+
+    def test_worker_server_create_records_firewalls_and_server_delete_updates_applied_to(self):
+        firewall = self.firewall()["firewall"]
+        self.assertEqual(workspace_rules()[0]["source_ips"], firewall["rules"][0]["source_ips"])
+        self.assertEqual(([], []), (firewall["rules"][0]["destination_ips"], firewall["rules"][1]["source_ips"]))
+        for firewalls, status, code in (([{"firewall": 99}], 404, "not_found"),
+                                        ([{"firewall": "1"}], 400, "invalid_input"),
+                                        ([{"firewall": 1}, {"firewall": 1}], 400, "invalid_input"),
+                                        ([{"firewall": 1, "x": 1}], 501, "unsupported_operation")):
+            with self.subTest(firewalls=firewalls):
+                self.assert_error("POST", "/v1/servers", status, code,
+                                  body=create_payload("bad", firewalls=firewalls))
+        self.assertEqual([], self.request("GET", "/v1/servers")[1]["servers"])
+        created = self.workspace_server("ws-1", firewall["id"])
+        self.assertEqual(([{"id": firewall["id"], "status": "pending"}], {"id": 1001}),
+                         (created["server"]["public_net"]["firewalls"],
+                          {"id": created["server"]["image"]["id"]}))
+        self.settle()
+        server = self.request("GET", "/v1/servers/1")[1]["server"]
+        self.assertEqual([{"id": firewall["id"], "status": "applied"}], server["public_net"]["firewalls"])
+        applied = self.request("GET", "/v1/firewalls/{}".format(firewall["id"]))[1]["firewall"]["applied_to"]
+        self.assertEqual([{"type": "server", "server": {"id": 1}}], applied)
+        self.assert_error("DELETE", "/v1/firewalls/{}".format(firewall["id"]), 422, "resource_in_use")
+        action = self.request("DELETE", "/v1/servers/1")[1]["action"]
+        self.assertEqual(200, self.request("GET", "/v1/servers/actions/{}".format(action["id"]))[0])
+        self.assertEqual([], self.request("GET", "/v1/firewalls/{}".format(firewall["id"]))[1]["firewall"]["applied_to"])
+        self.assertEqual((204, None), self.request("DELETE", "/v1/firewalls/{}".format(firewall["id"])))
+        self.assert_error("GET", "/v1/firewalls/{}".format(firewall["id"]), 404, "not_found")
+
+    def test_failed_create_releases_its_firewall(self):
+        class Fails(FakeVmDriver):
+            def create(self, request):
+                raise DriverError("create_failed")
+
+        self.server.simulator.driver = Fails()
+        firewall = self.firewall()["firewall"]
+        self.workspace_server("doomed", firewall["id"])
+        self.settle()
+        self.assertEqual([], self.request("GET", "/v1/firewalls/1")[1]["firewall"]["applied_to"])
+        self.assertEqual(204, self.request("DELETE", "/v1/firewalls/1")[0])
+
+    def test_firewall_inventory_label_selectors_validation_and_set_rules(self):
+        first = self.firewall("fw-a")
+        self.assertEqual(["set_firewall_rules"], [action["command"] for action in first["actions"]])
+        self.firewall("fw-b", labels={"managed-by": "municode", "kind": "secondary"})
+        self.firewall("fw-c", labels={}, rules=[])
+        self.assertEqual(["fw-a"], [item["name"] for item in self.request(
+            "GET", "/v1/firewalls?" + selector(OWNER))[1]["firewalls"]])
+        self.assertEqual(["fw-a", "fw-b"], [item["name"] for item in self.list_all(
+            "/v1/firewalls?label_selector=managed-by%3Dmunicode", "firewalls")])
+        self.assertEqual(["fw-c"], [item["name"] for item in self.request(
+            "GET", "/v1/firewalls?label_selector=%21managed-by")[1]["firewalls"]])
+        self.assertEqual(["fw-b"], [item["name"] for item in self.request(
+            "GET", "/v1/firewalls?name=fw-b")[1]["firewalls"]])
+        self.assert_error("POST", "/v1/firewalls", 409, "uniqueness_error", body={"name": "fw-a"})
+        bad_rules = (
+            [{"direction": "in", "protocol": "tcp", "port": "22", "source_ips": ["192.0.2.10"]}],
+            [{"direction": "in", "protocol": "tcp", "port": "22", "source_ips": ["192.0.2.10/24"]}],
+            [{"direction": "in", "protocol": "tcp", "port": "70000", "source_ips": MANAGEMENT}],
+            [{"direction": "in", "protocol": "tcp", "port": "90-80", "source_ips": MANAGEMENT}],
+            [{"direction": "in", "protocol": "tcp", "source_ips": MANAGEMENT}],
+            [{"direction": "in", "protocol": "icmp", "port": "1", "source_ips": MANAGEMENT}],
+            [{"direction": "out", "protocol": "tcp", "port": "80", "source_ips": ANYWHERE}],
+            [{"direction": "sideways", "protocol": "tcp", "port": "80", "destination_ips": ANYWHERE}],
+        )
+        for rules in bad_rules:
+            with self.subTest(rules=rules):
+                self.assert_error("POST", "/v1/firewalls", 400, "invalid_input", body={"name": "bad", "rules": rules})
+        self.assert_error("POST", "/v1/firewalls", 501, "unsupported_operation",
+                          body={"name": "bad", "apply_to": [{"type": "server", "server": {"id": 1}}]})
+        self.assertEqual(3, len(self.list_all("/v1/firewalls", "firewalls")))
+
+        status, result = self.request("POST", "/v1/firewalls/1/actions/set_rules",
+                                      {"rules": [{"direction": "in", "protocol": "icmp", "source_ips": ANYWHERE}]})
+        self.assertEqual(201, status)
+        [action] = result["actions"]
+        self.assertEqual(("set_firewall_rules", "success", [{"id": 1, "type": "firewall"}]),
+                         (action["command"], action["status"], action["resources"]))
+        self.assertEqual(200, self.request("GET", "/v1/firewalls/actions/{}".format(action["id"]))[0])
+        self.assertEqual(200, self.request("GET", "/v1/actions/{}".format(action["id"]))[0])
+        self.assert_error("GET", "/v1/servers/actions/{}".format(action["id"]), 404, "not_found")
+        self.assert_error("GET", "/v1/volumes/actions/{}".format(action["id"]), 404, "not_found")
+        rules = self.request("GET", "/v1/firewalls/1")[1]["firewall"]["rules"]
+        self.assertEqual([("in", "icmp", None)], [(r["direction"], r["protocol"], r["port"]) for r in rules])
+        self.assert_error("POST", "/v1/firewalls/1/actions/set_rules", 400, "invalid_input", body={})
+        self.assert_error("POST", "/v1/firewalls/9/actions/set_rules", 404, "not_found", body={"rules": []})
+
+    def test_primary_ip_labels_are_updated_returned_and_filterable(self):
+        self.server_create("labelled")
+        self.server_create("other")
+        self.assertEqual({}, self.request("GET", "/v1/primary_ips/1")[1]["primary_ip"]["labels"])
+        status, body = self.request("PUT", "/v1/primary_ips/1", {"auto_delete": True, "labels": OWNER})
+        self.assertEqual((200, OWNER, True), (status, body["primary_ip"]["labels"], body["primary_ip"]["auto_delete"]))
+        self.assertEqual(OWNER, self.request("GET", "/v1/primary_ips/1")[1]["primary_ip"]["labels"])
+        self.assertEqual([1], [ip["id"] for ip in self.request("GET", "/v1/primary_ips?" + selector(OWNER))[1]["primary_ips"]])
+        self.assertEqual([1, 2], [ip["id"] for ip in self.list_all("/v1/primary_ips", "primary_ips")])
+        self.assert_error("PUT", "/v1/primary_ips/1", 400, "invalid_input", body={"labels": {"bad key": "x"}})
+        self.assert_error("PUT", "/v1/primary_ips/1", 501, "unsupported_operation", body={"name": "renamed"})
+        self.assertEqual(OWNER, self.request("GET", "/v1/primary_ips/1")[1]["primary_ip"]["labels"])
+        assign = self.request("POST", "/v1/primary_ips/1/actions/assign", {"assignee_id": 1})[1]["action"]
+        self.assertEqual(200, self.request("GET", "/v1/primary_ips/actions/{}".format(assign["id"]))[0])
+        self.assert_error("GET", "/v1/firewalls/actions/{}".format(assign["id"]), 404, "not_found")
+
+    def test_volume_lifecycle_with_the_in_memory_fake_driver(self):
+        created = self.volume()
+        volume = created["volume"]
+        self.assertEqual(("vol", 10, "fsn1", None, "ext4", "/dev/disk/by-id/scsi-0HC_Volume_1", OWNER),
+                         (volume["name"], volume["size"], volume["location"]["name"], volume["server"],
+                          volume["format"], volume["linux_device"], volume["labels"]))
+        self.assertEqual(("create_volume", "success", []), (created["action"]["command"], created["action"]["status"],
+                                                             created["next_actions"]))
+        self.assertEqual(200, self.request("GET", "/v1/volumes/actions/{}".format(created["action"]["id"]))[0])
+        self.volume("other", labels={"managed-by": "municode"}, location="nbg1")
+        self.assertEqual(["vol"], [item["name"] for item in self.request(
+            "GET", "/v1/volumes?" + selector(OWNER))[1]["volumes"]])
+        self.assertEqual(2, len(self.list_all("/v1/volumes", "volumes")))
+        self.assert_error("POST", "/v1/volumes", 409, "uniqueness_error",
+                          body={"name": "vol", "size": 10, "location": "fsn1"})
+        for payload, status, code in (
+                ({"name": "v", "size": 9, "location": "fsn1"}, 400, "invalid_input"),
+                ({"name": "v", "size": 10, "location": "nowhere"}, 400, "invalid_input"),
+                ({"name": "v", "size": 10, "location": "fsn1", "format": "btrfs"}, 400, "invalid_input"),
+                ({"name": "v", "size": 10, "location": "fsn1", "automount": True}, 501, "unsupported_operation"),
+                ({"name": "v", "size": 10, "server": 1}, 501, "unsupported_operation")):
+            with self.subTest(payload=payload):
+                self.assert_error("POST", "/v1/volumes", status, code, body=payload)
+
+        attach = "/v1/volumes/1/actions/attach"
+        self.assert_error("POST", attach, 404, "not_found", body={"server": 9, "automount": False})
+        self.server_create("writer", labels=OWNER)
+        self.assertEqual(201, self.request("POST", "/v1/servers/1/actions/poweroff")[0])
+        self.settle()
+        self.assertEqual("off", self.request("GET", "/v1/servers/1")[1]["server"]["status"])
+        # Like Hetzner, a volume attaches to a powered-off server.
+        status, result = self.request("POST", attach, {"server": 1, "automount": False})
+        self.assertEqual(201, status, result)
+        self.assertEqual(("attach_volume", "success"), (result["action"]["command"], result["action"]["status"]))
+        self.assertEqual(200, self.request("GET", "/v1/volumes/actions/{}".format(result["action"]["id"]))[0])
+        self.assertEqual((1,), self.driver.inspect_volumes(1))
+        self.assertEqual(1, self.request("GET", "/v1/volumes/1")[1]["volume"]["server"])
+        self.assertEqual([1], self.request("GET", "/v1/servers/1")[1]["server"]["volumes"])
+        self.assert_error("POST", attach, 409, "conflict", body={"server": 1})
+        self.assert_error("POST", "/v1/volumes/2/actions/attach", 400, "invalid_input", body={"server": 1})
+        self.assert_error("DELETE", "/v1/volumes/1", 422, "resource_in_use")
+        detached = self.request("POST", "/v1/volumes/1/actions/detach", {})
+        self.assertEqual((201, "detach_volume"), (detached[0], detached[1]["action"]["command"]))
+        self.assertEqual((None, ()), (self.request("GET", "/v1/volumes/1")[1]["volume"]["server"],
+                                      self.driver.inspect_volumes(1)))
+        self.assert_error("POST", "/v1/volumes/1/actions/detach", 409, "conflict", body={})
+        self.assertEqual(201, self.request("POST", attach, {"server": 1})[0])
+        self.assertEqual(200, self.request("DELETE", "/v1/servers/1")[0])
+        self.assertIsNone(self.request("GET", "/v1/volumes/1")[1]["volume"]["server"])
+        self.assertEqual((204, None), self.request("DELETE", "/v1/volumes/1"))
+        self.assert_error("GET", "/v1/volumes/1", 404, "not_found")
+
+        class NoVolumes(FakeVmDriver):
+            volume_attach = None
+
+        self.server.simulator.driver = NoVolumes()
+        self.server_create("plain")
+        self.assert_error("POST", "/v1/volumes/2/actions/attach", 400, "invalid_input", body={"server": 2})
+        self.volume("near")
+        self.assert_error("POST", "/v1/volumes/3/actions/attach", 501, "unsupported_operation", body={"server": 2})
+
+    def test_resources_are_locked_while_their_actions_run(self):
+        self.server_create("writer")
+        self.volume()
+        self.faults({"method": "POST", "path": "/v1/volumes/*/actions/attach", "kind": "action_running", "polls": 2},
+                    {"method": "POST", "path": "/v1/firewalls/*/actions/set_rules", "kind": "action_running",
+                     "polls": 1})
+        status, result = self.request("POST", "/v1/volumes/1/actions/attach", {"server": 1})
+        self.assertEqual((201, "running"), (status, result["action"]["status"]))
+        for method, path, body in (("POST", "/v1/volumes/1/actions/detach", {}), ("DELETE", "/v1/volumes/1", None),
+                                   ("POST", "/v1/servers/1/actions/poweroff", None),
+                                   ("DELETE", "/v1/servers/1", None)):
+            with self.subTest(method=method, path=path):
+                self.assert_error(method, path, 423, "locked", body=body)
+        poll = "/v1/volumes/actions/{}".format(result["action"]["id"])
+        self.assertEqual("running", self.request("GET", poll)[1]["action"]["status"])
+        self.assertIsNone(self.request("GET", "/v1/volumes/1")[1]["volume"]["server"])
+        self.assertEqual("success", self.request("GET", poll)[1]["action"]["status"])
+        self.assertEqual(1, self.request("GET", "/v1/volumes/1")[1]["volume"]["server"])
+
+        self.firewall()
+        running = self.request("POST", "/v1/firewalls/1/actions/set_rules", {"rules": []})[1]["actions"][0]
+        self.assertEqual("running", running["status"])
+        self.assert_error("DELETE", "/v1/firewalls/1", 423, "locked")
+        self.assert_error("POST", "/v1/firewalls/1/actions/set_rules", 423, "locked", body={"rules": []})
+        self.assert_error("POST", "/v1/servers", 423, "locked", body=create_payload("fw", firewalls=[{"firewall": 1}]))
+        self.assertEqual("success", self.request("GET", "/v1/firewalls/actions/{}".format(running["id"]))[1]["action"]["status"])
+        self.assertEqual([], self.request("GET", "/v1/firewalls/1")[1]["firewall"]["rules"])
+        self.assertEqual((204, None), self.request("DELETE", "/v1/firewalls/1"))
+
+    def test_fault_rules_match_the_new_paths(self):
+        self.server_create("writer")
+        self.volume()
+        self.firewall()
+        for rule in ({"method": "POST", "path": "/v1/volumes", "kind": "action_error"},
+                     {"method": "GET", "path": "/v1/firewalls/*", "kind": "action_running"}):
+            with self.subTest(rule=rule):
+                self.assert_error("POST", "/__vps-sim/faults", 400, "invalid_input", body={"faults": [rule]})
+        self.faults({"method": "GET", "path": "/v1/firewalls/*", "kind": "http", "status": 503},
+                    {"method": "GET", "path": "/v1/volumes", "kind": "http", "status": 429},
+                    {"method": "GET", "path": "/v1/primary_ips/*", "kind": "http", "status": 500},
+                    {"method": "POST", "path": "/v1/volumes/*/actions/attach", "kind": "action_error",
+                     "code": "server_error"},
+                    {"method": "POST", "path": "/v1/firewalls/*/actions/set_rules", "kind": "action_error"},
+                    {"method": "DELETE", "path": "/v1/firewalls/*", "kind": "outcome_unknown"})
+        self.assert_error("GET", "/v1/firewalls/1", 503, "unavailable")
+        self.assert_error("GET", "/v1/volumes", 429, "rate_limit_exceeded")
+        self.assert_error("GET", "/v1/primary_ips/1", 500, "service_error")
+        failed = self.request("POST", "/v1/volumes/1/actions/attach", {"server": 1})[1]["action"]
+        self.assertEqual(("error", "server_error"), (failed["status"], failed["error"]["code"]))
+        self.assertIsNone(self.request("GET", "/v1/volumes/1")[1]["volume"]["server"])
+        failed = self.request("POST", "/v1/firewalls/1/actions/set_rules", {"rules": []})[1]["actions"][0]
+        self.assertEqual(("error", "action_failed"), (failed["status"], failed["error"]["code"]))
+        self.assertEqual(8, len(self.request("GET", "/v1/firewalls/1")[1]["firewall"]["rules"]))
+        self.assert_error("DELETE", "/v1/firewalls/1", 504, "timeout")
+        self.assert_error("GET", "/v1/firewalls/1", 404, "not_found")
+        self.assertEqual(6, len(self.request("GET", "/__vps-sim/faults")[1]["fired"]))
+
+    def test_supervised_state_round_trip_includes_firewalls_and_volumes(self):
+        import secrets
+        import tempfile
+        import emulator_service as service
+
+        parent = Path(__file__).resolve().parents[3] / ".local" / "artifacts" / "vps-sim" / "test-tmp"
+        parent.mkdir(parents=True, exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(dir=str(parent))
+        self.addCleanup(scratch.cleanup)
+        directory = os.path.join(scratch.name, service.DIRECTORY)
+        os.mkdir(directory, 0o700)
+        supervised = service.Service(directory, "abc123", "0" * 32, secrets.token_bytes(32), "fake")
+        server = service.SupervisedServer(supervised, FakeVmDriver())
+        supervised.server, supervised.status = server, service.READY
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(3)
+
+        self.addCleanup(stop)
+        self.port = server.server_address[1]
+        key = public_key(42)
+        self.request("POST", "/v1/ssh_keys", {"name": "k", "public_key": key})
+        self.firewall()
+        self.volume()
+        status, _ = self.request("POST", "/v1/servers", dict(create_payload(
+            "ws", firewalls=[{"firewall": 1}], user_data="#cloud-config\n# marker-363\n"), ssh_keys=[1]))
+        self.assertEqual(201, status)
+        server.simulator.wait_for_creates(5)
+        self.assertEqual(201, self.request("POST", "/v1/volumes/1/actions/attach", {"server": 1})[0])
+        self.request("PUT", "/v1/primary_ips/1", {"labels": OWNER})
+        path = os.path.join(directory, service.STATE)
+        text = service.read_private(path).decode()
+        self.assertNotIn(key.split()[1], text)
+        self.assertNotIn("marker-363", text)
+        document = service.read_private_json(path)
+        self.assertEqual(supervised.generation, document["generation"])
+        state = document["state"]
+        self.assertEqual(server.simulator.export_state(), state)
+        self.assertEqual(json.loads(json.dumps(state)), state)
+        self.assertEqual(([{"type": "server", "server": {"id": 1}}], 8),
+                         (state["firewalls"][0]["applied_to"], len(state["firewalls"][0]["rules"])))
+        self.assertEqual((1, "/dev/disk/by-id/scsi-0HC_Volume_1"),
+                         (state["volumes"][0]["server"], state["volumes"][0]["linux_device"]))
+        self.assertEqual(([1], OWNER), (state["servers"][0]["firewalls"], state["primary_ips"][0]["labels"]))
+        self.assertEqual((2, 2), (state["counters"]["next_firewall"], state["counters"]["next_volume"]))
+        self.assertFalse(any(state["unsettled"].values()))
 
 
 if __name__ == "__main__":
