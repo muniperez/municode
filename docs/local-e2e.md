@@ -114,8 +114,9 @@ Lima gives first-time VM creation up to 15 minutes to fetch and verify its
 image. On Lima create/start failure, owner-only raw `ha.stderr.log`, tails from
 `serial*.log` files and the corresponding `limactl create` or `limactl start`
 stderr are kept separately in the run artifact directory. If post-start guest
-inspection fails, the bounded raw cloud-init status JSON is also kept there.
-These files can contain host or guest details; inspect them locally only.
+inspection fails, the bounded raw cloud-init status JSON and schema diagnostic
+are also kept there. These files can contain host or guest details; inspect
+them locally only.
 Scenario reports and issue/PR comments contain only fixed, allowlisted failure
 categories and never copy raw logs. A Lima start failure to query host CPU
 features is classified as `cpu_features_unavailable`; this points to the local

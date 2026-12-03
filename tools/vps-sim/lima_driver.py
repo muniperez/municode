@@ -968,6 +968,14 @@ class LimaRun:
                 data, truncated = status_result
                 _write_new(diagnostic_dir / "cloud-init-status.json", data)
                 captured["cloud-init-status.json"] = {"truncated": truncated}
+            try:
+                schema_result = _read_log_tail(state / "cloud-init-schema.txt", MAX_CLOUD_INIT_STATUS_BYTES)
+            except OSError:
+                schema_result = None
+            if schema_result is not None:
+                data, truncated = schema_result
+                _write_new(diagnostic_dir / "cloud-init-schema.txt", data)
+                captured["cloud-init-schema.txt"] = {"truncated": truncated}
 
             if captured:
                 metadata = {"files": captured}
@@ -1471,6 +1479,14 @@ class LimaRun:
             lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status-invalid")
             raise DriverError("Cloud-init status was invalid") from exc
         if status.get("status") != "done" or status.get("errors") or status.get("recoverable_errors"):
+            if status.get("recoverable_errors"):
+                try:
+                    schema = self._ssh(instance, ["cloud-init", "schema", "--system", "--annotate"],
+                                       allowed=(0, 1), timeout=30)
+                except DriverError:
+                    schema = b"schema diagnostic unavailable\n"
+                if len(schema) <= MAX_CLOUD_INIT_STATUS_BYTES:
+                    lima_seed.atomic_write(state / "cloud-init-schema.txt", schema)
             lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-reported-errors")
             raise DriverError("Cloud-init did not finish cleanly")
         lima_seed.atomic_write(state / "inspection-stage", b"guest-ipv4")
