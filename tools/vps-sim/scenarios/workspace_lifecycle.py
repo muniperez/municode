@@ -707,11 +707,12 @@ def step_stop_start(state: WorkspaceLifecycleState) -> Dict[str, Any]:
             "same_server_id": True, "same_ipv4": True}
 
 
-def _delete_workspace(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, Any]:
+def _delete_workspace(state: WorkspaceLifecycleState, workspace_id: str, *, force: bool = False) -> Dict[str, Any]:
+    query = {"organizationId": state.facts["organization_id"], "confirmPermanentDeletion": "true"}
+    if force:
+        query["force"] = "true"
     path = "/api/development-workspaces/{}?{}".format(
-        urllib.parse.quote(workspace_id, safe=""),
-        urllib.parse.urlencode({"organizationId": state.facts["organization_id"],
-                                "confirmPermanentDeletion": "true"}))
+        urllib.parse.quote(workspace_id, safe=""), urllib.parse.urlencode(query))
     response = _api(state, "DELETE", path, expected=(200, 202))
     return response if isinstance(response, dict) else {}
 
@@ -757,16 +758,22 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     created = _create_workspace(state, name="Simulator unknown create outcome")
     workspace_id = created["id"]
     state.facts["unknown_workspace_id"] = workspace_id
-    workspace = _wait_workspace(state, workspace_id, phase="ready", desired="running")
-    vm = _vm(state, workspace)
-    server_id = str(vm.get("providerServerId") or "")
+    deadline = time.monotonic() + WORKSPACE_TIMEOUT
+    while True:
+        workspace = _get_workspace(state, workspace_id)
+        if workspace.get("phase") == "blocked" and workspace.get("errorCode") == "workspace_reconciliation_required":
+            break
+        if workspace.get("errorCode") and workspace.get("phase") not in ("starting", "provisioning"):
+            raise StepFailed("uncertain create ended in an unexpected workspace state")
+        if time.monotonic() >= deadline:
+            raise StepFailed("uncertain create did not reach fail-closed reconciliation")
+        state.sleep(5)
+
     matches = _owned(_emulator_resources(state, "servers"), state.facts["organization_id"], workspace_id)
     fired = _fault_state(state)
-    if (not server_id or len(matches) != 1 or str(matches[0].get("id")) != server_id
-            or len((fired or {}).get("fired", [])) != 1):
-        raise StepFailed("worker did not reconcile the uncertain server create exactly once")
-    _stop_workspace(state, workspace_id)
-    _delete_workspace(state, workspace_id)
+    if len(matches) != 1 or len((fired or {}).get("fired", [])) != 1:
+        raise StepFailed("uncertain server create did not leave exactly one owned provider server")
+    _delete_workspace(state, workspace_id, force=True)
     deadline = time.monotonic() + WORKSPACE_TIMEOUT
     while _get_workspace(state, workspace_id).get("phase") != "deleted":
         if time.monotonic() >= deadline:
@@ -774,7 +781,7 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
         state.sleep(5)
     _assert_provider_resources_removed(state, workspace_id)
     return {"outcome_unknown_injected": True, "fault_fired": True, "server_creates": len(matches),
-            "reconciled_ready": True, "cleanup": "complete"}
+            "fail_closed": True, "workspace_deleted": True, "cleanup": "complete"}
 
 
 def step_emulator_loss_recovery(state: WorkspaceLifecycleState) -> Dict[str, Any]:

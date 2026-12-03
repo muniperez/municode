@@ -204,6 +204,18 @@ class WorkspaceLifecycleTests(unittest.TestCase):
             state, "workspace_1", phase="stopped", desired="stopped", timeout=900)
         self.assertEqual("stopped", result["phase"])
 
+    def test_force_delete_keeps_permanent_confirmation_and_organization_scope(self):
+        state = make_state(self.root)
+        state.facts.update(organization_id="org_1")
+        state.runner = ApiRunner({"status": 202, "body": {"phase": "deleting"}})
+        result = lifecycle._delete_workspace(state, "workspace_1", force=True)
+        self.assertEqual({"phase": "deleting"}, result)
+        script, _, _ = state.runner.calls[0]
+        self.assertIn("DELETE", script)
+        self.assertIn("confirmPermanentDeletion=true", script)
+        self.assertIn("force=true", script)
+        self.assertIn("organizationId=org_1", script)
+
     def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
         state = make_state(self.root)
         old = mock.Mock(url="http://127.0.0.1:41000/v1/")
