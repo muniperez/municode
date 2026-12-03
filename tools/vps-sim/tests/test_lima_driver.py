@@ -113,6 +113,9 @@ class FakeRunner:
                                             stderr=b"failed to download image")
             if self.fail == "create-fail-absent":
                 raise driver.DriverError("create failed")
+            if self.fail == "create-process-fail-absent":
+                raise driver.ProcessFailed(
+                    "limactl_create", 1, "invalid_configuration", b"synthetic secret config error")
             (home / instance).mkdir()
             config = json.loads(Path(args[-1]).read_text())
             source = config["images"][0]["location"]
@@ -1061,6 +1064,22 @@ class LimaDriverTests(unittest.TestCase):
         self.runner.fail = None
         (run.home / ".operation.json").unlink()
         adapter.delete(4)
+
+    def test_failed_lima_create_before_instance_directory_preserves_private_stderr(self):
+        context, _ = self.harness_context()
+        run = driver.LimaRun.from_context(
+            context, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        self.runner.fail = "create-process-fail-absent"
+        with self.assertRaises(driver.DriverError) as raised:
+            run.create("workspace")
+        self.assertNotIn("secret config error", str(raised.exception))
+        diagnostic_dirs = list((Path(context.run_dir) / "lima-failure").glob("*"))
+        diagnostic_dir, = diagnostic_dirs
+        self.assertEqual(
+            b"synthetic secret config error",
+            (diagnostic_dir / "limactl-create.stderr").read_bytes(),
+        )
+        self.assertEqual(0o700, diagnostic_dir.stat().st_mode & 0o777)
 
     def test_failure_classifier_covers_likely_lima_start_causes(self):
         cases = (

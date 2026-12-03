@@ -892,7 +892,7 @@ class LimaRun:
             if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
                 return
             instance_dir = self.home / instance
-            if instance_dir.is_symlink() or not instance_dir.is_dir():
+            if instance_dir.is_symlink() or (instance_dir.exists() and not instance_dir.is_dir()):
                 return
 
             artifacts = self.root / ".local" / "artifacts"
@@ -920,31 +920,28 @@ class LimaRun:
             _private_directory(diagnostic_dir)
 
             captured = {}
-            for output_name, source, limit in (
-                ("ha.stderr.log", instance_dir / "ha.stderr.log", MAX_AGENT_LOG_BYTES),
-            ):
+            if instance_dir.is_dir():
                 try:
-                    result = _read_log_tail(source, limit)
+                    result = _read_log_tail(instance_dir / "ha.stderr.log", MAX_AGENT_LOG_BYTES)
                 except OSError:
-                    continue
-                if result is None:
-                    continue
-                data, truncated = result
-                _write_new(diagnostic_dir / output_name, data)
-                captured[output_name] = {"truncated": truncated}
-            for source in sorted(instance_dir.glob("serial*.log"))[:16]:
-                if not re.fullmatch(r"serial[A-Za-z0-9._-]{0,80}\.log", source.name):
-                    continue
-                try:
-                    result = _read_log_tail(source, SERIAL_LOG_TAIL_BYTES)
-                except OSError:
-                    continue
-                if result is None:
-                    continue
-                data, truncated = result
-                output_name = source.name + ".tail"
-                _write_new(diagnostic_dir / output_name, data)
-                captured[output_name] = {"truncated": truncated}
+                    result = None
+                if result is not None:
+                    data, truncated = result
+                    _write_new(diagnostic_dir / "ha.stderr.log", data)
+                    captured["ha.stderr.log"] = {"truncated": truncated}
+                for source in sorted(instance_dir.glob("serial*.log"))[:16]:
+                    if not re.fullmatch(r"serial[A-Za-z0-9._-]{0,80}\.log", source.name):
+                        continue
+                    try:
+                        result = _read_log_tail(source, SERIAL_LOG_TAIL_BYTES)
+                    except OSError:
+                        continue
+                    if result is None:
+                        continue
+                    data, truncated = result
+                    output_name = source.name + ".tail"
+                    _write_new(diagnostic_dir / output_name, data)
+                    captured[output_name] = {"truncated": truncated}
 
             current = error
             process_failure = None
