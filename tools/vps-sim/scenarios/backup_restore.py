@@ -263,7 +263,8 @@ def step_interrupted_restore(state: State):
         raise StepFailed("interrupted restore was not fenced, stopped, and reconciled safely")
     state.deploy["rollback_report"] = report
     return {"open_at_used": open_at, "provider_reconciliation_acknowledged":
-            host.get("workerResumed") is True, "unit_stopped": True,
+            host.get("workerResumed") is True, "interrupted_client": report["interrupted_client"],
+            "unit_stopped": report["unit_stopped"],
             "teardown_exit": evidence["down_exit"], "receipt": report["receipt"]}
 
 

@@ -182,6 +182,7 @@ class BackupRestoreTests(unittest.TestCase):
         self.assertEqual(guarded.call_args.kwargs["expected_action"], "rollback")
         self.assertEqual(guarded.call_args.kwargs["mode"], "interrupt")
         self.assertTrue(guarded.call_args.kwargs["stop_unit"])
+        self.assertTrue(evidence["interrupted_client"])
         self.assertTrue(evidence["unit_stopped"])
         self.assertEqual(evidence["teardown_exit"], 4)
 
