@@ -78,6 +78,10 @@ unavailable. The emulator is not restarted over empty state; normal run teardown
 removes the run-owned Lima instances after verifying the emulator process exited.
 This tests local failure handling only, not provider qualification.
 
+The T3 probe verifies TLS and transport using the runner's installed CA store.
+Failures report only an allowlisted category such as DNS, certificate, timeout,
+connection-refused, or generic transport failure; exception text is excluded.
+
 If workspace reconciliation fails, the scenario emits only fixed worker failure
 sites, allowlisted provider action codes, and categorized Lima failure types.
 Operation/resource identifiers, exception messages, user-data, and raw container

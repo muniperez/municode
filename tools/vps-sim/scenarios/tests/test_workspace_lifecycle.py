@@ -2,8 +2,11 @@
 import io
 import json
 import os
+import socket
+import ssl
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -61,6 +64,35 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         with mock.patch.object(seed_deploy, "step_lima_driver", return_value={"network": "n"}):
             evidence = step(state)
         self.assertEqual(scaling, evidence["local-e2e resource scaling"])
+
+    def test_t3_probe_reports_only_allowlisted_transport_categories(self):
+        cases = (
+            (urllib.error.URLError(ssl.SSLCertVerificationError(1, "private certificate detail")),
+             "tls_certificate_verification_failed"),
+            (urllib.error.URLError(socket.gaierror(-2, "private hostname detail")),
+             "dns_resolution_failed"),
+            (urllib.error.URLError(TimeoutError("private timeout detail")), "request_timeout"),
+            (urllib.error.URLError("private transport detail"), "transport_error"),
+        )
+        for error, expected in cases:
+            with self.subTest(category=expected):
+                output = io.StringIO()
+                with mock.patch.object(sys, "stdin", io.StringIO("https://safe.invalid/")), \
+                        mock.patch.object(sys, "stdout", output), \
+                        mock.patch("urllib.request.urlopen", side_effect=error):
+                    exec(lifecycle._T3_PROBE, {})
+                result = json.loads(output.getvalue())
+                self.assertEqual(expected, result["failure"])
+                self.assertIsNone(result["status"])
+                self.assertNotIn("private", output.getvalue())
+
+        output = io.StringIO()
+        http_error = urllib.error.HTTPError("https://safe.invalid/", 503, "unavailable", None, None)
+        with mock.patch.object(sys, "stdin", io.StringIO("https://safe.invalid/")), \
+                mock.patch.object(sys, "stdout", output), \
+                mock.patch("urllib.request.urlopen", side_effect=http_error):
+            exec(lifecycle._T3_PROBE, {})
+        self.assertEqual({"failure": None, "status": 503}, json.loads(output.getvalue()))
 
     def test_api_calls_keep_the_owner_token_out_of_command_and_capture_body_on_stdin(self):
         state = make_state(self.root)

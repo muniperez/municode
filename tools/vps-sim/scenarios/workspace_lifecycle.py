@@ -58,6 +58,32 @@ except (ValueError, UnicodeError):
 print(json.dumps({"status": status, "body": value}, separators=(",", ":")))
 """
 
+_T3_PROBE = r"""
+import json, socket, ssl, sys, urllib.error, urllib.request
+url = sys.stdin.read()
+failure = None
+try:
+    with urllib.request.urlopen(url, timeout=90) as response:
+        status = response.status
+except urllib.error.HTTPError as error:
+    status = error.code
+except (urllib.error.URLError, OSError) as error:
+    reason = getattr(error, "reason", error)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        failure = "tls_certificate_verification_failed"
+    elif isinstance(reason, ssl.SSLError):
+        failure = "tls_handshake_failed"
+    elif isinstance(reason, socket.gaierror):
+        failure = "dns_resolution_failed"
+    elif isinstance(reason, (TimeoutError, socket.timeout)):
+        failure = "request_timeout"
+    elif isinstance(reason, ConnectionRefusedError):
+        failure = "connection_refused"
+    else:
+        failure = "transport_error"
+print(json.dumps({"failure": failure, "status": None if failure else status}))
+"""
+
 
 def _api(state: WorkspaceLifecycleState, method: str, path: str, body: Optional[Dict[str, Any]] = None,
          expected: Iterable[int] = (200,)) -> Any:
@@ -635,24 +661,21 @@ def step_t3(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     url = launch.get("url") if isinstance(launch, dict) else None
     if not isinstance(url, str) or not url.startswith("https://"):
         raise StepFailed("gateway did not issue an HTTPS T3 launch URL")
-    probe = r"""
-import json, sys, urllib.error, urllib.request
-url = sys.stdin.read()
-try:
-    response = urllib.request.urlopen(url, timeout=90)
-    status = response.status
-except urllib.error.HTTPError as error:
-    status = error.code
-print(json.dumps({"status": status}))
-"""
-    result = state.runner.sh("python3 -c {}".format(shlex.quote(probe)), timeout=120,
+    result = state.runner.sh("python3 -c {}".format(shlex.quote(_T3_PROBE)), timeout=120,
                              input_bytes=url.encode("utf-8"))
     if result.returncode:
-        raise StepFailed("T3 gateway request failed TLS or transport validation")
+        raise StepFailed("T3 gateway request probe failed")
     try:
-        status = json.loads(result.output).get("status")
+        probe_result = json.loads(result.output)
     except (ValueError, AttributeError):
-        status = None
+        probe_result = {}
+    failure = probe_result.get("failure")
+    if failure in {
+        "tls_certificate_verification_failed", "tls_handshake_failed",
+        "dns_resolution_failed", "request_timeout", "connection_refused", "transport_error",
+    }:
+        raise StepFailed("T3 gateway request failed ({})".format(failure))
+    status = probe_result.get("status")
     if status != 200:
         raise StepFailed("T3 gateway returned HTTP {}".format(status))
     from urllib.parse import urlsplit
