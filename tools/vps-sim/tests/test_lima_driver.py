@@ -2248,6 +2248,7 @@ class LimaSeedTests(unittest.TestCase):
         self.assertEqual("root", executed[executed.index("-l") + 1])
         wait_final.assert_called_once_with(self.base, self.instance_id, state, timeout=160)
         self.assertEqual("root", (state / "driver-login-user").read_text())
+        self.assertEqual("connect", (state / "ssh-wrapper-stage").read_text())
 
     def test_proof_is_bound_to_run_instance_and_key(self):
         first = lima_seed.proof(self.secret, self.run_id, self.instance_id, public_key(1))

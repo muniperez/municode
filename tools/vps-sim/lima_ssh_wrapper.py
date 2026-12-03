@@ -14,9 +14,11 @@ def main():
     instance = os.environ["MUNICODE_LIMA_INSTANCE"]
     state = home / ".s" / instance
     if sys.argv[-1:] == ["-V"]:
+        lima_seed.atomic_write(state / "ssh-wrapper-stage", b"version")
         lima_seed.prepare_iso(home, instance, state, int(os.environ["MUNICODE_LIMA_PORT"]), os.environ.copy())
         argv = ["/usr/bin/ssh"] + sys.argv[1:]
     else:
+        lima_seed.atomic_write(state / "ssh-wrapper-stage", b"connect")
         lima_seed.wait_for_authenticated_pin(home, instance, state)
         login_user = lima_seed.driver_user((state / "user-data").read_bytes())
         lima_seed.atomic_write(state / "driver-login-user", login_user.encode("ascii"))

@@ -967,6 +967,12 @@ class LimaRun:
                     login_user = None
                 if login_user in ("root", lima_seed.USER):
                     metadata["lima_login_user"] = login_user
+                try:
+                    wrapper_stage = (state / "ssh-wrapper-stage").read_text(encoding="ascii")
+                except (OSError, UnicodeError):
+                    wrapper_stage = None
+                if wrapper_stage in ("version", "connect"):
+                    metadata["ssh_wrapper_stage"] = wrapper_stage
                 metadata["final_enrollment_received"] = (state / "final").is_file()
                 _write_json(diagnostic_dir / "capture.json", metadata)
         except (OSError, OwnershipError, ValueError):
