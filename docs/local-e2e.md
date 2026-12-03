@@ -111,12 +111,16 @@ qualification**. Do not put credentials, setup tokens, private keys or
 bearer URLs in evidence.
 
 Lima gives first-time VM creation up to 15 minutes to fetch and verify its
-image. On Lima create/start failure, owner-only raw `ha.stderr.log`, a
-serial-log tail and the corresponding `limactl create` or `limactl start`
+image. On Lima create/start failure, owner-only raw `ha.stderr.log`, tails from
+`serial*.log` files and the corresponding `limactl create` or `limactl start`
 stderr are kept separately in the run artifact directory. These files can
 contain host or guest details; inspect them locally only. Scenario reports and
 issue/PR comments contain only fixed, allowlisted failure categories and never
-copy raw logs.
+copy raw logs. A Lima start failure to query host CPU features is classified as
+`cpu_features_unavailable`; this points to the local virtualization host rather
+than guest memory or provider capacity. Lima's "did not receive running status"
+or explicit SSH-connection failure is classified as `ssh_readiness_failed`;
+check the guest's allowed SSH users and authentication policy.
 
 If seed host preparation fails, the CLI reports a `MUNICODE_SEED_PREP_FAILURE`
 step name, exit code and allowlisted error detail. URLs and common

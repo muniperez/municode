@@ -158,6 +158,17 @@ def _failure_category(stderr, stage):
         signature in text for signature in ("timed out", "timeout", "context deadline exceeded")
     ):
         return "startup_timeout"
+    if stage == "limactl_start" and re.search(
+        r"(?:failed|unable|cannot|could not).{0,80}(?:cpu features|cpu feature|features available)"
+        r"|(?:cpu features|cpu feature).{0,80}(?:unavailable|not available|query failed)",
+        text,
+    ):
+        return "cpu_features_unavailable"
+    if stage == "limactl_start" and (
+        re.search(r"did not receive an event with the .running. status", text)
+        or ("ssh connection" in text and any(word in text for word in ("failed", "timeout", "timed out")))
+    ):
+        return "ssh_readiness_failed"
     if re.search(r"\bvm\s*type\b.{0,40}\bnot supported\b", text):
         return "unsupported_vm_type"
     categories = (
@@ -911,15 +922,27 @@ class LimaRun:
             captured = {}
             for output_name, source, limit in (
                 ("ha.stderr.log", instance_dir / "ha.stderr.log", MAX_AGENT_LOG_BYTES),
-                ("serial.log.tail", instance_dir / "serial.log", SERIAL_LOG_TAIL_BYTES),
             ):
                 try:
                     result = _read_log_tail(source, limit)
-                except FileNotFoundError:
+                except OSError:
                     continue
                 if result is None:
                     continue
                 data, truncated = result
+                _write_new(diagnostic_dir / output_name, data)
+                captured[output_name] = {"truncated": truncated}
+            for source in sorted(instance_dir.glob("serial*.log"))[:16]:
+                if not re.fullmatch(r"serial[A-Za-z0-9._-]{0,80}\.log", source.name):
+                    continue
+                try:
+                    result = _read_log_tail(source, SERIAL_LOG_TAIL_BYTES)
+                except OSError:
+                    continue
+                if result is None:
+                    continue
+                data, truncated = result
+                output_name = source.name + ".tail"
                 _write_new(diagnostic_dir / output_name, data)
                 captured[output_name] = {"truncated": truncated}
 
@@ -1087,6 +1110,8 @@ class LimaRun:
                 if self.test_ca is not None:
                     _write_new(state / "test-ca.pem", self.test_ca)
                 _write_new(state / "enrollment", secrets.token_bytes(32))
+                lima_user = lima_seed.driver_user(data)
+                user_home = "/root" if lima_user == "root" else "/home/" + lima_user
                 config = {
                     "vmType": "vz", "arch": "aarch64", "cpus": cpus,
                     "memory": "{}MiB".format(memory_mib), "disk": "{}GiB".format(disk_gib),
@@ -1096,8 +1121,8 @@ class LimaRun:
                     "ssh": {"localPort": 0, "loadDotSSHPubKeys": False, "forwardAgent": False,
                             "forwardX11": False, "forwardX11Trusted": False},
                     "propagateProxyEnv": False,
-                    "user": {"name": lima_seed.USER, "comment": "Municode simulator",
-                             "uid": lima_seed.UID, "home": "/home/" + lima_seed.USER,
+                    "user": {"name": lima_user, "comment": "Municode simulator",
+                             "uid": 0 if lima_user == "root" else lima_seed.UID, "home": user_home,
                              "shell": "/bin/bash", "passwordlessSudo": False},
                     "networks": [{"lima": self.network}],
                 }

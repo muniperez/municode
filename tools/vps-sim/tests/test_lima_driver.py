@@ -134,6 +134,7 @@ class FakeRunner:
             if self.fail == "start-process":
                 (home / instance / "ha.stderr.log").write_bytes(b"synthetic host agent diagnostics\n")
                 (home / instance / "serial.log").write_bytes(b"serial-prefix\nserial-tail\n")
+                (home / instance / "serial-guest.log").write_bytes(b"guest-prefix\nguest-tail\n")
                 raise driver.ProcessFailed(
                     "limactl_start", 1, "vz_error", b"synthetic limactl stderr with secret payload")
             if self.fail == "start-interrupt":
@@ -304,6 +305,28 @@ class LimaDriverTests(unittest.TestCase):
         self.assertEqual(5, len(info["id"]))
         driver.check_socket_paths.assert_called_once_with(run.home, run.network, run.network + "0000")
         run.delete(info["id"])
+        run.close()
+
+    def test_workspace_root_only_ssh_policy_uses_root_for_lima_host_access(self):
+        run = self.new()
+        policy = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        data = "#cloud-config\n" + json.dumps(policy)
+        request = vm_contract.VmCreateRequest(
+            38, "workspace-38", "cax21", "fsn1", "ubuntu-24.04", "arm", 4, 8192, 40,
+            (public_key(9),), data,
+        )
+        driver.LimaVmDriver(run, workspace_memory_mib=4096).create(request)
+        state, = (run.home / ".s").iterdir()
+        config = json.loads((state / "lima.yaml").read_text())
+        self.assertEqual(("root", 0, "/root"),
+                         (config["user"]["name"], config["user"]["uid"], config["user"]["home"]))
+        self.assertEqual(data.encode(), (state / "user-data").read_bytes())
         run.close()
 
     def test_test_resolver_applies_only_to_later_vms_and_stays_in_run_subnet(self):
@@ -1006,6 +1029,8 @@ class LimaDriverTests(unittest.TestCase):
                          (diagnostic_dir / "ha.stderr.log").read_bytes())
         self.assertEqual(b"serial-prefix\nserial-tail\n",
                          (diagnostic_dir / "serial.log.tail").read_bytes())
+        self.assertEqual(b"guest-prefix\nguest-tail\n",
+                         (diagnostic_dir / "serial-guest.log.tail").read_bytes())
         self.assertEqual(b"synthetic limactl stderr with secret payload",
                          (diagnostic_dir / "limactl-start.stderr").read_bytes())
         for path in diagnostic_dir.iterdir():
@@ -1041,6 +1066,8 @@ class LimaDriverTests(unittest.TestCase):
         cases = (
             (b"not enough memory to start", "insufficient_memory"),
             (b"insufficient CPU resources", "insufficient_cpu"),
+            (b"failed to determine which CPU features are available: secret", "cpu_features_unavailable"),
+            (b"did not receive an event with the `running` status", "ssh_readiness_failed"),
             (b"VZErrorDomain Code=1", "vz_error"),
             (b"failed to download image", "image_download_failed"),
             (b"image verification failed: checksum mismatch", "image_verification_failed"),
@@ -1987,6 +2014,34 @@ class LimaSeedTests(unittest.TestCase):
         self.assertNotIn("insecure", hook.lower())
         with self.assertRaises(lima_seed.SeedError):
             lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1), test_ca=b"x")
+
+    def test_driver_login_uses_root_only_for_the_hardened_workspace_policy(self):
+        config = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        data = b"#cloud-config\n" + json.dumps(config).encode()
+        self.assertEqual("root", lima_seed.driver_user(data))
+
+        config["write_files"][0]["content"] = "PasswordAuthentication no\nAllowUsers root simops\n"
+        self.assertEqual(lima_seed.USER, lima_seed.driver_user(
+            b"#cloud-config\n" + json.dumps(config).encode()))
+        self.assertEqual(lima_seed.USER, lima_seed.driver_user(b"#cloud-config\nusers: []\n"))
+
+    def test_root_login_vendor_data_adds_only_the_lima_key_after_cloud_final(self):
+        key = public_key(1)
+        vendor = lima_seed.vendor_data(
+            self.run_id, self.instance_id, 1234, self.secret, key, login_user="root").decode()
+        hook = base64.b64decode(vendor.split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
+        boot = hook.split("<<'MUNICODE_BOOT_EOF'\n", 1)[1].split("MUNICODE_BOOT_EOF", 1)[0]
+        encoded_key = base64.b64encode(key.encode("ascii")).decode("ascii")
+        self.assertIn(encoded_key, boot)
+        self.assertIn("--property=Requires=cloud-final.service", boot)
+        self.assertIn("/root/.ssh/authorized_keys", boot)
+        self.assertIn("/home/{}/.ssh/authorized_keys".format(lima_seed.USER), hook)
 
     def test_prepare_iso_passes_the_recorded_test_root_into_vendor_data(self):
         home = self.base / "home"

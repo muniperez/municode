@@ -59,6 +59,12 @@ tentative pin before any driver SSH. Lima's host-agent SSH is also routed
 through a private wrapper that forces the authenticated pin and strict host
 verification. This does not rely on an unauthenticated key scan alone.
 
+When JSON cloud-config explicitly permits key-only root SSH while restricting
+`AllowUsers` to root, Lima's host agent also logs in as root. The private Lima
+public key is appended to root's authorized keys after `cloud-final`; the
+provided user-data and sshd policy remain unchanged. Other cloud-config keeps
+the reserved `simops` login.
+
 User-data runs after that early enrollment and may replace the host key, for
 example when cloud-init restores a snapshot with a new identity. On every
 boot the guest therefore reports its key again after `cloud-final`, with an
