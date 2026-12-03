@@ -210,8 +210,9 @@ credential are in use.
   SHA256, per-step timings, unsupported behavior and the label
   "local-e2e, not provider qualification".
 - Worker failure evidence uses allowlisted provider categories and, for Lima
-  subprocess failures, a fixed command stage and numeric exit status; it never
-  includes raw subprocess output or exception messages.
+  subprocess failures, a fixed command stage, numeric exit status and a
+  recognized error category; it never includes raw subprocess output or
+  exception messages.
 - Default CLI builds and signed installs refuse every simulator input; existing
   seed plans and approval digests are unchanged.
 - CI runs the unit and contract tiers without VMs and asserts release builds

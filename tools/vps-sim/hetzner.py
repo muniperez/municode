@@ -656,7 +656,10 @@ class HetznerSimulator:
             self._create_threads = [thread for thread in self._create_threads
                                     if thread.is_alive()] + [started]
 
-    def _finish(self, action, error=None, failure_type=None, failure_stage=None, failure_exit_code=None):
+    def _finish(
+        self, action, error=None, failure_type=None, failure_stage=None, failure_exit_code=None,
+        failure_category=None,
+    ):
         action["finished"] = self._now()
         action["progress"] = 100
         if error is None:
@@ -672,6 +675,9 @@ class HetznerSimulator:
                 action["error"]["failure_stage"] = safe_stage
             if type(failure_exit_code) is int and -255 <= failure_exit_code <= 255:
                 action["error"]["failure_exit_code"] = failure_exit_code
+            safe_category = failure_category if failure_category in DriverError.FAILURE_CATEGORIES else None
+            if safe_category is not None:
+                action["error"]["failure_category"] = safe_category
 
     def _advance(self, action_id):
         pending = self._pending.get(action_id)
@@ -902,12 +908,13 @@ class HetznerSimulator:
     def _complete_create(self, record, request, action):
         """Runs the driver create outside the API lock and settles the create action."""
         outcome, code, info, failure_type = "unresolved", "action_failed", None, None
-        failure_stage, failure_exit_code = None, None
+        failure_stage, failure_exit_code, failure_category = None, None, None
         try:
             info = self._checked_info(record.id, self.driver.create(request))
         except DriverError as error:
             failure_type = safe_failure_type(error)
             failure_stage, failure_exit_code = error.failure_stage, error.failure_exit_code
+            failure_category = error.failure_category
             if not error.outcome_unknown:
                 outcome = "failed"
                 if error.code in ("unsupported", "snapshot_unavailable", "address_unavailable"):
@@ -930,7 +937,8 @@ class HetznerSimulator:
                 return
             self._finish(
                 action, error=code, failure_type=failure_type,
-                failure_stage=failure_stage, failure_exit_code=failure_exit_code)
+                failure_stage=failure_stage, failure_exit_code=failure_exit_code,
+                failure_category=failure_category)
             action["error"]["message"] = "The VM driver could not create the server."
             if outcome == "failed":
                 del self._servers[record.id]

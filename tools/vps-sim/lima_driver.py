@@ -52,10 +52,11 @@ class ProcessTimeout(DriverError):
 
 
 class ProcessFailed(DriverError):
-    def __init__(self, stage, exit_code):
+    def __init__(self, stage, exit_code, failure_category):
         super().__init__("Lima process failed")
         self.stage = stage
         self.exit_code = exit_code
+        self.failure_category = failure_category
 
 
 class ProcessStartFailed(DriverError):
@@ -118,9 +119,32 @@ def _create_failure_details(error):
     current = error
     while current is not None:
         if isinstance(current, ProcessFailed):
-            return {"failure_stage": current.stage, "failure_exit_code": current.exit_code}
+            return {
+                "failure_stage": current.stage, "failure_exit_code": current.exit_code,
+                "failure_category": current.failure_category,
+            }
         current = current.__cause__
-    return {"failure_stage": None, "failure_exit_code": None}
+    return {"failure_stage": None, "failure_exit_code": None, "failure_category": None}
+
+
+def _failure_category(stderr):
+    text = stderr.decode("utf-8", errors="ignore").lower()
+    categories = (
+        ("disk_full", ("no space left on device", "disk full")),
+        ("memory_pressure", ("out of memory", "cannot allocate memory")),
+        ("host_permission_denied", ("operation not permitted", "permission denied")),
+        ("port_conflict", ("address already in use",)),
+        ("network_failure", (
+            "network is unreachable", "connection refused", "temporary failure in name resolution",
+            "failed to download",
+        )),
+        ("virtualization_unavailable", ("virtualization is not available", "hypervisor is not available")),
+        ("invalid_configuration", ("unknown field", "cannot unmarshal", "invalid configuration")),
+        ("image_unavailable", ("image not found", "no matching image")),
+        ("dependency_missing", ("no such file or directory",)),
+    )
+    return next((category for category, signatures in categories
+                 if any(signature in text for signature in signatures)), None)
 
 
 class ProcessRunner:
@@ -143,7 +167,7 @@ class ProcessRunner:
         except OSError as exc:
             raise ProcessStartFailed("{} could not be started".format(operation)) from exc
         if result.returncode not in allowed:
-            raise ProcessFailed(stage, result.returncode)
+            raise ProcessFailed(stage, result.returncode, _failure_category(result.stderr))
         return result.stdout
 
 

@@ -43,10 +43,16 @@ class DriverError(Exception):
         "limactl_create", "limactl_start", "limactl_stop", "limactl_delete", "limactl_list",
         "limactl_info", "limactl_shell", "limactl_copy", "lima_other",
     })
+    FAILURE_CATEGORIES = frozenset({
+        "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
+        "network_failure", "virtualization_unavailable", "invalid_configuration",
+        "image_unavailable", "dependency_missing",
+    })
 
     def __init__(
         self, code: str, *, outcome_unknown: bool = False, failure_type: Optional[str] = None,
         failure_stage: Optional[str] = None, failure_exit_code: Optional[int] = None,
+        failure_category: Optional[str] = None,
     ):
         super().__init__(code)
         self.code = code
@@ -55,6 +61,10 @@ class DriverError(Exception):
         self.failure_stage = failure_stage if failure_stage in self.FAILURE_STAGES else None
         self.failure_exit_code = (
             failure_exit_code if type(failure_exit_code) is int and -255 <= failure_exit_code <= 255 else None
+        )
+        self.failure_category = (
+            failure_category if isinstance(failure_category, str)
+            and failure_category in self.FAILURE_CATEGORIES else None
         )
 
 

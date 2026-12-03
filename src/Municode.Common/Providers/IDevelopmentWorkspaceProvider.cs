@@ -2,7 +2,7 @@ namespace Municode.Common.Providers;
 
 public sealed record WorkspaceCloudAction(
     string Resource, string Id, string Status, string? ErrorCode = null, string? FailureType = null,
-    string? FailureStage = null, int? FailureExitCode = null);
+    string? FailureStage = null, int? FailureExitCode = null, string? FailureCategory = null);
 
 public static class WorkspaceProviderDiagnostics
 {
@@ -25,6 +25,13 @@ public static class WorkspaceProviderDiagnostics
         "limactl_info", "limactl_shell", "limactl_copy", "lima_other"
     };
 
+    private static readonly HashSet<string> FailureCategories = new(StringComparer.Ordinal)
+    {
+        "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
+        "network_failure", "virtualization_unavailable", "invalid_configuration",
+        "image_unavailable", "dependency_missing"
+    };
+
     public static string? SafeActionErrorCode(string? code) =>
         code is null ? null : ActionErrorCodes.Contains(code) ? code : "other";
 
@@ -36,6 +43,9 @@ public static class WorkspaceProviderDiagnostics
 
     public static int? SafeFailureExitCode(int? exitCode) =>
         exitCode is >= -255 and <= 255 ? exitCode : null;
+
+    public static string? SafeFailureCategory(string? category) =>
+        category is null ? null : FailureCategories.Contains(category) ? category : "other";
 }
 
 public sealed record WorkspaceCloudServer(

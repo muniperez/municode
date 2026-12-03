@@ -158,6 +158,7 @@ class WorkspaceLifecycleTests(unittest.TestCase):
             "failure_site": "provider_action_failed", "provider_action_status": "error",
             "provider_action_error_code": "action_failed", "provider_failure_type": "lima_process_timeout",
             "provider_failure_stage": "limactl_create", "provider_failure_exit_code": 1,
+            "provider_failure_category": "host_permission_denied",
             "token": "must-not-appear",
         }
         with mock.patch.object(lifecycle, "_target_ssh", return_value=json.dumps(summary)) as ssh:
@@ -166,7 +167,7 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         self.assertEqual(
             "worker start step allocate: HttpRequestException (provider_action_failed); "
             "provider action error action_failed (lima_process_timeout); Lima stage limactl_create "
-            "exit 1 (HTTP 502)", result)
+            "exit 1; Lima category host_permission_denied (HTTP 502)", result)
         self.assertNotIn("must-not-appear", result)
         self.assertIn('"docker", "logs"', ssh.call_args.args[1])
 
@@ -178,6 +179,7 @@ class WorkspaceLifecycleTests(unittest.TestCase):
             "failure_site": "provider_action_failed", "provider_action_status": "error",
             "provider_action_error_code": "secret-provider-code", "provider_failure_type": "secret-lima-type",
             "provider_failure_stage": "secret-command", "provider_failure_exit_code": 9000,
+            "provider_failure_category": "secret-diagnostic",
         }
         with mock.patch.object(lifecycle, "_target_ssh", return_value=json.dumps(summary)):
             self.assertEqual("worker failure details unavailable",
@@ -194,13 +196,15 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                     "provider action status {ProviderActionStatus}; provider action error code "
                     "{ProviderActionErrorCode}; provider failure type {ProviderFailureType}; "
                     "provider failure stage {ProviderFailureStage}; provider failure exit code "
-                    "{ProviderFailureExitCode}. Reconciliation is required."
+                    "{ProviderFailureExitCode}; provider failure category {ProviderFailureCategory}. "
+                    "Reconciliation is required."
                 ),
                 "OperationId": "op_secret", "OperationKind": "start", "Step": "server-ready",
                 "ExceptionType": "HttpRequestException", "HttpStatusCode": 502,
                 "FailureSite": "provider_action_failed", "ProviderActionStatus": "error",
                 "ProviderActionErrorCode": "action_failed", "ProviderFailureType": "lima_process_timeout",
                 "ProviderFailureStage": "limactl_create", "ProviderFailureExitCode": 1,
+                "ProviderFailureCategory": "host_permission_denied",
                 "credential": "never-print", "userData": "secret",
             },
         })
@@ -221,6 +225,7 @@ class WorkspaceLifecycleTests(unittest.TestCase):
             "failure_site": "provider_action_failed", "provider_action_status": "error",
             "provider_action_error_code": "action_failed", "provider_failure_type": "lima_process_timeout",
             "provider_failure_stage": "limactl_create", "provider_failure_exit_code": 1,
+            "provider_failure_category": "host_permission_denied",
         }, result)
         self.assertNotIn("op_secret", output.getvalue())
         self.assertNotIn("credential", output.getvalue())
@@ -237,13 +242,15 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                     "provider action status {ProviderActionStatus}; provider action error code "
                     "{ProviderActionErrorCode}; provider failure type {ProviderFailureType}; "
                     "provider failure stage {ProviderFailureStage}; provider failure exit code "
-                    "{ProviderFailureExitCode}. Reconciliation is required."
+                    "{ProviderFailureExitCode}; provider failure category {ProviderFailureCategory}. "
+                    "Reconciliation is required."
                 ),
                 "OperationKind": "start", "Step": "server-ready",
                 "ExceptionType": "WorkspaceOperationFailureException", "HttpStatusCode": None,
                 "FailureSite": "server_absent", "ProviderActionStatus": "error",
                 "ProviderActionErrorCode": "private-token", "ProviderFailureType": "private-key",
                 "ProviderFailureStage": "private-command", "ProviderFailureExitCode": 1,
+                "ProviderFailureCategory": "private-diagnostic",
             },
         })
         calls = [

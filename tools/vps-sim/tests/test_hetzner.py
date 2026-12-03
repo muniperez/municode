@@ -529,7 +529,7 @@ class HetznerHttpTests(HttpTestCase):
                     raise DriverError(
                         request.user_data + request.ssh_public_keys[0] + TOKEN,
                         failure_type="lima_process_failed", failure_stage="limactl_create",
-                        failure_exit_code=1)
+                        failure_exit_code=1, failure_category="host_permission_denied")
                 return super().create(request)
 
         driver = FailOnce()
@@ -541,9 +541,9 @@ class HetznerHttpTests(HttpTestCase):
             self.assert_error("GET", "/v1/servers", 401, "unauthorized", token="other-credential")
             server_id, result = self.create_action("retry-safe", ssh_keys=[key["id"]], user_data=data)
         self.assertEqual(("error", "action_failed"), (result["status"], result["error"]["code"]))
-        self.assertEqual(("lima_process_failed", "limactl_create", 1),
+        self.assertEqual(("lima_process_failed", "limactl_create", 1, "host_permission_denied"),
                          (result["error"]["failure_type"], result["error"]["failure_stage"],
-                          result["error"]["failure_exit_code"]))
+                          result["error"]["failure_exit_code"], result["error"]["failure_category"]))
         self.assert_error("GET", "/v1/servers/{}".format(server_id), 404, "not_found")
         for sensitive in (data, public_key(12), TOKEN, "other-credential"):
             self.assertFalse(sensitive in json.dumps(result) + output.getvalue() + errors.getvalue(),

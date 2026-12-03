@@ -188,7 +188,8 @@ template = (
     "exception type {ExceptionType}; HTTP status {HttpStatusCode}; failure site {FailureSite}; "
     "provider action status {ProviderActionStatus}; provider action error code {ProviderActionErrorCode}; "
     "provider failure type {ProviderFailureType}; provider failure stage {ProviderFailureStage}; "
-    "provider failure exit code {ProviderFailureExitCode}. Reconciliation is required."
+    "provider failure exit code {ProviderFailureExitCode}; "
+    "provider failure category {ProviderFailureCategory}. Reconciliation is required."
 )
 pattern = re.compile(
     r"Workspace operation \((start|stop|resume-local)\) failed at step "
@@ -198,7 +199,8 @@ pattern = re.compile(
     r"provider action error code ([A-Za-z0-9_-]+|<null>|\(null\)|null); "
     r"provider failure type ([A-Za-z0-9_-]+|<null>|\(null\)|null); "
     r"provider failure stage ([A-Za-z0-9_-]+|<null>|\(null\)|null); "
-    r"provider failure exit code (-?[0-9]{1,3}|<null>|\(null\)|null)\. Reconciliation is required\."
+    r"provider failure exit code (-?[0-9]{1,3}|<null>|\(null\)|null); "
+    r"provider failure category ([A-Za-z0-9_-]+|<null>|\(null\)|null)\. Reconciliation is required\."
 )
 allowed_kinds = {"start", "stop", "resume-local"}
 allowed_exception_types = {
@@ -224,9 +226,14 @@ allowed_failure_stages = {
     "limactl_create", "limactl_start", "limactl_stop", "limactl_delete", "limactl_list",
     "limactl_info", "limactl_shell", "limactl_copy", "lima_other", "other",
 }
+allowed_failure_categories = {
+    "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
+    "network_failure", "virtualization_unavailable", "invalid_configuration",
+    "image_unavailable", "dependency_missing", "other",
+}
 
 def summary(kind, step, exception_type, http_status, failure_site, action_status, action_error_code,
-            failure_type, failure_stage, failure_exit_code):
+            failure_type, failure_stage, failure_exit_code, failure_category):
     if (not isinstance(kind, str) or kind not in allowed_kinds
             or not isinstance(step, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", step)):
         return None
@@ -256,6 +263,10 @@ def summary(kind, step, exception_type, http_status, failure_site, action_status
             return None
         if not -255 <= failure_exit_code <= 255:
             return None
+    if failure_category is not None and (
+        not isinstance(failure_category, str) or failure_category not in allowed_failure_categories
+    ):
+        return None
     return {
         "available": True, "operation_kind": kind, "step": step,
         "exception_type": exception_type,
@@ -263,6 +274,7 @@ def summary(kind, step, exception_type, http_status, failure_site, action_status
         "failure_site": failure_site, "provider_action_status": action_status,
         "provider_action_error_code": action_error_code, "provider_failure_type": failure_type,
         "provider_failure_stage": failure_stage, "provider_failure_exit_code": failure_exit_code,
+        "provider_failure_category": failure_category,
     }
 
 def nullable(value):
@@ -308,6 +320,7 @@ for service_id in service_ids:
                     nullable(properties.get("ProviderFailureType")),
                     nullable(properties.get("ProviderFailureStage")),
                     nullable(properties.get("ProviderFailureExitCode")),
+                    nullable(properties.get("ProviderFailureCategory")),
                 )
                 if details:
                     print(json.dumps(details, separators=(",", ":")))
@@ -320,10 +333,11 @@ for service_id in service_ids:
             match = pattern.search(message)
             if match:
                 (kind, step, exception_type, http_status, failure_site, action_status,
-                 action_error_code, failure_type, failure_stage, failure_exit_code) = match.groups()
+                 action_error_code, failure_type, failure_stage, failure_exit_code,
+                 failure_category) = match.groups()
                 details = summary(kind, step, exception_type, http_status, failure_site,
                                   nullable(action_status), nullable(action_error_code), nullable(failure_type),
-                                  nullable(failure_stage), nullable(failure_exit_code))
+                                  nullable(failure_stage), nullable(failure_exit_code), nullable(failure_category))
                 if details:
                     print(json.dumps(details, separators=(",", ":")))
                     raise SystemExit(0)
@@ -387,6 +401,7 @@ def _worker_failure_diagnostic(state: WorkspaceLifecycleState) -> str:
     failure_type = summary.get("provider_failure_type")
     failure_stage = summary.get("provider_failure_stage")
     failure_exit_code = summary.get("provider_failure_exit_code")
+    failure_category = summary.get("provider_failure_category")
     if action_status is not None and (not isinstance(action_status, str)
                                       or action_status not in ("error", "running", "success")):
         return "worker failure details unavailable"
@@ -411,6 +426,12 @@ def _worker_failure_diagnostic(state: WorkspaceLifecycleState) -> str:
         type(failure_exit_code) is not int or not -255 <= failure_exit_code <= 255
     ):
         return "worker failure details unavailable"
+    if failure_category is not None and failure_category not in {
+        "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
+        "network_failure", "virtualization_unavailable", "invalid_configuration",
+        "image_unavailable", "dependency_missing", "other",
+    }:
+        return "worker failure details unavailable"
     detail = "worker {} step {}: {} ({})".format(kind, step, exception_type, failure_site)
     if action_status == "error":
         detail += "; provider action error {}".format(action_error_code or "unknown")
@@ -420,6 +441,8 @@ def _worker_failure_diagnostic(state: WorkspaceLifecycleState) -> str:
             detail += "; Lima stage {}".format(failure_stage)
         if failure_exit_code is not None:
             detail += " exit {}".format(failure_exit_code)
+        if failure_category is not None:
+            detail += "; Lima category {}".format(failure_category)
     http = " (HTTP {})".format(status) if status is not None else ""
     return detail + http
 
