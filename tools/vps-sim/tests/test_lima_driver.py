@@ -203,7 +203,15 @@ class FakeRunner:
                 if "schema" in args:
                     if self.fail == "cloud-init-schema-warning":
                         return b"ssh_genkeytypes: []\t\t# E1\n# E1: [] is too short\n"
-                    return b"sensitive synthetic schema detail"
+                    return (
+                        b"ssh_keys:\n"
+                        b"    rsa_private: |\n"
+                        b"      -----BEGIN RSA PRIVATE KEY-----\n"
+                        b"      very-sensitive-private-key-material\n"
+                        b"      -----END RSA PRIVATE KEY-----\n"
+                        b"ssh_genkeytypes: [] # E1\n"
+                        b"# E1: [] is too short\n"
+                    )
                 if self.fail == "cloud-init-error":
                     return b'{"status":"error","errors":["sensitive synthetic detail"],"recoverable_errors":{"WARNING":["schema warning"]}}'
                 if self.fail == "cloud-init-schema-warning":
@@ -1085,15 +1093,19 @@ class LimaDriverTests(unittest.TestCase):
         ).glob("*")
         status = diagnostic_dir / "cloud-init-status.json"
         schema = diagnostic_dir / "cloud-init-schema.txt"
-        self.assertEqual(
-            b'{"status":"error","errors":["sensitive synthetic detail"],"recoverable_errors":{"WARNING":["schema warning"]}}',
-            status.read_bytes(),
-        )
-        self.assertEqual(b"sensitive synthetic schema detail", schema.read_bytes())
+        self.assertEqual({
+            "error_count": 1,
+            "recoverable_error_count": 1,
+            "recoverable_error_keys": ["WARNING"],
+            "status": "error",
+        }, json.loads(status.read_text()))
+        self.assertEqual(b"E1: ssh_genkeytypes: value_too_short\n", schema.read_bytes())
         self.assertEqual(0o600, status.stat().st_mode & 0o777)
         metadata = (diagnostic_dir / "capture.json").read_text()
         self.assertNotIn("sensitive synthetic detail", metadata)
-        self.assertNotIn("sensitive synthetic schema detail", metadata)
+        self.assertNotIn("PRIVATE KEY", schema.read_text())
+        self.assertNotIn("very-sensitive-private-key-material", schema.read_text())
+        self.assertNotIn("very-sensitive-private-key-material", metadata)
         self.assertIn('"guest_inspection_stage": "cloud-init-reported-errors"', metadata)
         self.assertEqual("cloud-init-reported-errors", json.loads(metadata)["guest_inspection_stage"])
         run.close()

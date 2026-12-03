@@ -237,6 +237,73 @@ def _known_workspace_schema_warning(user_data, status, schema):
     return field is not None and errors == [(field.group(1), "[] is too short")]
 
 
+def _cloud_init_status_summary(status):
+    errors = status.get("errors")
+    recoverable = status.get("recoverable_errors")
+    status_value = status.get("status")
+    return json.dumps({
+        "status": status_value if status_value in ("done", "error", "running", "not run") else "unknown",
+        "error_count": len(errors) if isinstance(errors, (list, dict)) else None,
+        "recoverable_error_count": sum(
+            len(value) if isinstance(value, (list, dict)) else 1
+            for value in recoverable.values()
+        ) if isinstance(recoverable, dict) else None,
+        "recoverable_error_keys": sorted(
+            key for key in recoverable if isinstance(key, str) and re.fullmatch(r"[A-Z_]{1,32}", key)
+        ) if isinstance(recoverable, dict) else [],
+    }, sort_keys=True).encode("utf-8")
+
+
+def _sanitize_cloud_init_schema(schema):
+    text = schema.decode("utf-8", errors="replace")
+    paths = {}
+    stack = []
+    for line in text.splitlines():
+        key_line = re.match(r"^(\s*)([A-Za-z0-9_-]+):(?:\s*(.*))?$", line)
+        if key_line:
+            indent = len(key_line.group(1))
+            key, remainder = key_line.group(2), key_line.group(3) or ""
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            path = ".".join([item[1] for item in stack] + [key])
+            mark = re.search(r"#\s*(E\d+)\s*$", remainder)
+            if mark:
+                paths[mark.group(1)] = path
+            elif not remainder or remainder.strip() in ("|", ">", "|-", ">-"):
+                stack.append((indent, key))
+        else:
+            mark = re.match(r"^\s*#\s*(E\d+)\s*$", line)
+            if mark and stack:
+                paths.setdefault(mark.group(1), ".".join(item[1] for item in stack))
+
+    errors = {}
+    for error_id, detail in re.findall(r"(?m)^# (E\d+): ([^\r\n]+)$", text):
+        lowered = detail.lower()
+        if "too short" in lowered:
+            category = "value_too_short"
+        elif "too long" in lowered:
+            category = "value_too_long"
+        elif "required" in lowered or "missing" in lowered:
+            category = "required_value_missing"
+        elif "type" in lowered or "expected" in lowered or "must be" in lowered:
+            category = "value_type_mismatch"
+        elif "unknown" in lowered or "not allowed" in lowered:
+            category = "unsupported_value"
+        else:
+            category = "schema_constraint"
+        errors[error_id] = category
+    if not errors:
+        return b"schema diagnostic unavailable\n"
+    return "".join(
+        "{}: {}: {}\n".format(
+            error_id,
+            paths.get(error_id, "unknown"),
+            category,
+        )
+        for error_id, category in sorted(errors.items())
+    ).encode("ascii")
+
+
 class ProcessRunner:
     def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
         operation = Path(str(argv[0])).name
@@ -1487,13 +1554,15 @@ class LimaRun:
         state, meta = self._state(instance)
         lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status")
         output = self._ssh(instance, ["cloud-init", "status", "--wait", "--format", "json"], allowed=(0, 2))
-        if len(output) <= MAX_CLOUD_INIT_STATUS_BYTES:
-            lima_seed.atomic_write(state / "cloud-init-status.json", output)
         try:
             status = json.loads(output)
         except (ValueError, TypeError, AttributeError) as exc:
             lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status-invalid")
             raise DriverError("Cloud-init status was invalid") from exc
+        if not isinstance(status, dict):
+            lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status-invalid")
+            raise DriverError("Cloud-init status was invalid")
+        lima_seed.atomic_write(state / "cloud-init-status.json", _cloud_init_status_summary(status))
         if status.get("status") != "done" or status.get("errors") or status.get("recoverable_errors"):
             schema = b""
             if status.get("recoverable_errors"):
@@ -1502,8 +1571,7 @@ class LimaRun:
                                        allowed=(0, 1), timeout=30)
                 except DriverError:
                     schema = b"schema diagnostic unavailable\n"
-                if len(schema) <= MAX_CLOUD_INIT_STATUS_BYTES:
-                    lima_seed.atomic_write(state / "cloud-init-schema.txt", schema)
+                lima_seed.atomic_write(state / "cloud-init-schema.txt", _sanitize_cloud_init_schema(schema))
             if _known_workspace_schema_warning((state / "user-data").read_bytes(), status, schema):
                 lima_seed.atomic_write(state / "cloud-init-warning", b"empty_ssh_genkeytypes\n")
             else:
