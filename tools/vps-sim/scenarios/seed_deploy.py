@@ -517,14 +517,15 @@ def step_host_key_pin(state: SeedDeployState) -> Dict[str, Any]:
 def step_dns_records(state: SeedDeployState) -> Dict[str, Any]:
     """Publish the seed's A records in the test zone and check them from `r` (the seed CLI's resolver)."""
     ip = state.target["ipv4"]
-    names = [DASHBOARD, API, GATEWAY_PROBE]
-    state.dns.set_records({name: ip for name in names})
-    for name in names:
+    records = {DASHBOARD: ip, API: ip, "*." + GATEWAY: ip}
+    probes = [DASHBOARD, API, GATEWAY_PROBE]
+    state.dns.set_records(records)
+    for name in probes:
         answer = state.runner.check("getent ahostsv4 {} | awk 'NR==1{{print $1}}'".format(name),
                                     what="resolve " + name)
         if answer.strip() != ip:
             raise StepFailed("{} does not resolve to the target through the test DNS".format(name))
-    return {"records": names, "ipv4": ip, "wildcard": "*.{} probed as {}".format(GATEWAY, GATEWAY_PROBE)}
+    return {"records": list(records), "ipv4": ip, "wildcard": "*.{} probed as {}".format(GATEWAY, GATEWAY_PROBE)}
 
 
 def step_seed_resume(state: SeedDeployState) -> Dict[str, Any]:

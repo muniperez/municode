@@ -33,6 +33,19 @@ class DnsTests(unittest.TestCase):
         self.assertTrue(flags & 0x0400)
         self.assertEqual(bytes([192, 168, 64, 10]), response[-4:])
 
+    def test_wildcard_a_answers_match_one_label_and_exact_records_take_precedence(self):
+        wildcard = "*.apps.vps-sim.example.com"
+        exact = "specific.apps.vps-sim.example.com"
+        records = {wildcard: "192.168.64.10", exact: "192.168.64.11"}
+        response = dns.answer(query("new.apps.vps-sim.example.com"), records, "vps-sim.example.com")
+        self.assertEqual(0, struct.unpack("!H", response[2:4])[0] & 0x000F)
+        self.assertEqual(bytes([192, 168, 64, 10]), response[-4:])
+
+        response = dns.answer(query(exact), records, "vps-sim.example.com")
+        self.assertEqual(bytes([192, 168, 64, 11]), response[-4:])
+        response = dns.answer(query("nested.new.apps.vps-sim.example.com"), records, "vps-sim.example.com")
+        self.assertEqual(3, struct.unpack("!H", response[2:4])[0] & 0x000F)
+
     def test_aaaa_is_empty_and_unknown_names_are_nxdomain(self):
         aaaa = dns.answer(query("console.vps-sim.example.com", 28), self.records)
         self.assertEqual((0, 0), (struct.unpack("!H", aaaa[2:4])[0] & 0x000F, struct.unpack("!H", aaaa[6:8])[0]))

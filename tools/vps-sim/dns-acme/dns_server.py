@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Authoritative test DNS: exact A answers from a read-only JSON file, NXDOMAIN otherwise.
+"""Authoritative test DNS: exact and one-label wildcard A answers, NXDOMAIN otherwise.
 
 With a zone, names outside it get a non-authoritative REFUSED so stub resolvers
 that list this server next to a public one (Docker copies systemd-resolved's
@@ -38,11 +38,19 @@ def answer(query, records, zone=None):
     name = ".".join(labels)
     if zone is not None and name != zone and not name.endswith("." + zone):
         return struct.pack("!6H", transaction, 0x8000 | (flags & 0x0100) | 5, 1, 0, 0, 0) + query[12:cursor + 4]
+    record_name = name if name in records else None
+    if record_name is None:
+        for candidate in records:
+            if candidate.startswith("*."):
+                suffix = candidate[2:]
+                if name.endswith("." + suffix) and name.count(".") == suffix.count(".") + 1:
+                    record_name = candidate
+                    break
     values = []
-    if name in records and record_class == IN and record_type == A:
-        values = [ipaddress.IPv4Address(records[name]).packed]
+    if record_name is not None and record_class == IN and record_type == A:
+        values = [ipaddress.IPv4Address(records[record_name]).packed]
     # Authoritative answer without recursion: no other resolver is consulted.
-    header = struct.pack("!6H", transaction, 0x8400 | (flags & 0x0100) | (0 if name in records else 3),
+    header = struct.pack("!6H", transaction, 0x8400 | (flags & 0x0100) | (0 if record_name else 3),
                          1, len(values), 0, 0)
     body = b"".join(b"\xc0\x0c" + struct.pack("!HHIH", A, IN, 5, 4) + value for value in values)
     return header + query[12:cursor + 4] + body

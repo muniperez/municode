@@ -273,7 +273,7 @@ class SeedDeployTests(unittest.TestCase):
         seed_deploy.step_dns_records(state)
         state.dns.set_records.assert_called_once_with({name: "192.168.170.9" for name in (
             "cloud.vps-sim.example.com", "api.cloud.vps-sim.example.com",
-            "municode-seed-probe.apps.vps-sim.example.com")})
+            "*.apps.vps-sim.example.com")})
         state.runner.responses["getent"] = CommandResult(returncode=0, output="10.0.0.1")
         with self.assertRaisesRegex(StepFailed, "does not resolve"):
             seed_deploy.step_dns_records(state)
