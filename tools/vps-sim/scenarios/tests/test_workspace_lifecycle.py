@@ -224,6 +224,20 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         self.assertEqual("workspace_unenrolled_delete_required", stopped["errorCode"])
         self.assertEqual(calls, api.call_args_list)
 
+    def test_uncertain_create_stop_wait_has_a_classified_deadline(self):
+        state = make_state(self.root)
+        state.facts.update(organization_id="org_1")
+        with mock.patch.object(lifecycle, "_vm", return_value={"id": "vm_1", "generation": 1}), \
+                mock.patch.object(lifecycle, "_api", return_value=None), \
+                mock.patch.object(lifecycle, "_get_workspace", return_value={
+                    "phase": "draining", "desiredState": "stopped"}), \
+                mock.patch.object(lifecycle.time, "monotonic", side_effect=[0, 0, 301]):
+            with self.assertRaisesRegex(
+                    lifecycle.StepFailed,
+                    "uncertain create stop timed out before the local-data deletion fence \\(stop_pending\\)"):
+                lifecycle._stop_unenrolled_uncertain_create(
+                    state, "workspace_1", {"id": "workspace_1", "primaryVmId": "vm_1"})
+
     def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
         state = make_state(self.root)
         old = mock.Mock(url="http://127.0.0.1:41000/v1/")

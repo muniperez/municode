@@ -25,6 +25,7 @@ PLAN_NAME = "vps-sim-arm64"
 SERVER_TYPE = "cax21"
 REGION = "fsn1"
 WORKSPACE_TIMEOUT = 1800
+UNCERTAIN_CREATE_TIMEOUT = 300
 OUTCOME_UNKNOWN_FAULT = {"method": "POST", "path": "/v1/servers", "kind": "outcome_unknown"}
 IN_FLIGHT_FAULT = {"method": "POST", "path": "/v1/servers", "kind": "delay", "seconds": 30}
 
@@ -747,7 +748,7 @@ def _stop_unenrolled_uncertain_create(state: WorkspaceLifecycleState, workspace_
                 raise StepFailed("uncertain create reconciliation did not release its worker lease") from error
             state.sleep(2)
 
-    deadline = time.monotonic() + WORKSPACE_TIMEOUT
+    deadline = time.monotonic() + UNCERTAIN_CREATE_TIMEOUT
     while True:
         stopped = _get_workspace(state, workspace_id)
         if (stopped.get("phase") == "blocked" and stopped.get("desiredState") == "stopped"
@@ -756,7 +757,10 @@ def _stop_unenrolled_uncertain_create(state: WorkspaceLifecycleState, workspace_
         if stopped.get("errorCode") and stopped.get("phase") not in ("draining", "stopping"):
             raise StepFailed("uncertain create stop ended in an unexpected workspace state")
         if time.monotonic() >= deadline:
-            raise StepFailed("uncertain create stop did not reach the local-data deletion fence")
+            phase = stopped.get("phase")
+            category = "stop_pending" if phase in ("draining", "stopping") else "unexpected_state"
+            raise StepFailed("uncertain create stop timed out before the local-data deletion fence ({})".format(
+                category))
         state.sleep(5)
 
 
@@ -793,7 +797,7 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     created = _create_workspace(state, name="Simulator unknown create outcome")
     workspace_id = created["id"]
     state.facts["unknown_workspace_id"] = workspace_id
-    deadline = time.monotonic() + WORKSPACE_TIMEOUT
+    deadline = time.monotonic() + UNCERTAIN_CREATE_TIMEOUT
     while True:
         workspace = _get_workspace(state, workspace_id)
         if workspace.get("phase") == "blocked" and workspace.get("errorCode") == "workspace_reconciliation_required":
@@ -801,7 +805,7 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
         if workspace.get("errorCode") and workspace.get("phase") not in ("starting", "provisioning"):
             raise StepFailed("uncertain create ended in an unexpected workspace state")
         if time.monotonic() >= deadline:
-            raise StepFailed("uncertain create did not reach fail-closed reconciliation")
+            raise StepFailed("uncertain create timed out before fail-closed reconciliation (start_pending)")
         state.sleep(5)
 
     matches = _owned(_emulator_resources(state, "servers"), state.facts["organization_id"], workspace_id)
@@ -810,10 +814,14 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
         raise StepFailed("uncertain server create did not leave exactly one owned provider server")
     _stop_unenrolled_uncertain_create(state, workspace_id, workspace)
     _delete_workspace(state, workspace_id)
-    deadline = time.monotonic() + WORKSPACE_TIMEOUT
-    while _get_workspace(state, workspace_id).get("phase") != "deleted":
+    deadline = time.monotonic() + UNCERTAIN_CREATE_TIMEOUT
+    while True:
+        current = _get_workspace(state, workspace_id)
+        if current.get("phase") == "deleted":
+            break
         if time.monotonic() >= deadline:
-            raise StepFailed("reconciled workspace deletion did not complete")
+            category = "deletion_pending" if current.get("phase") == "deleting" else "unexpected_state"
+            raise StepFailed("uncertain workspace cleanup timed out ({})".format(category))
         state.sleep(5)
     _assert_provider_resources_removed(state, workspace_id)
     return {"outcome_unknown_injected": True, "fault_fired": True, "server_creates": len(matches),
