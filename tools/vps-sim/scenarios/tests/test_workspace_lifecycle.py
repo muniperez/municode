@@ -238,6 +238,14 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                 lifecycle._stop_unenrolled_uncertain_create(
                     state, "workspace_1", {"id": "workspace_1", "primaryVmId": "vm_1"})
 
+    def test_workspace_deletion_stops_immediately_on_a_classified_blocker(self):
+        state = make_state(self.root)
+        with mock.patch.object(lifecycle, "_get_workspace", return_value={
+            "phase": "blocked", "errorCode": "workspace_delete_compute_unverified"}):
+            with self.assertRaisesRegex(
+                    lifecycle.StepFailed, "workspace deletion blocked \\(delete_compute_unverified\\)"):
+                lifecycle._wait_workspace_deleted(state, "workspace_1", timeout=300)
+
     def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
         state = make_state(self.root)
         old = mock.Mock(url="http://127.0.0.1:41000/v1/")

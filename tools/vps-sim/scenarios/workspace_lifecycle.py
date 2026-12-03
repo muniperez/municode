@@ -87,6 +87,17 @@ except (urllib.error.URLError, OSError) as error:
 print(json.dumps({"failure": failure, "status": None if failure else status}))
 """
 
+_WORKSPACE_STATE_CATEGORIES = {
+    "workspace_delete_compute_unverified": "delete_compute_unverified",
+    "workspace_delete_confirmation_missing": "delete_confirmation_missing",
+    "workspace_delete_identity_mismatch": "delete_identity_mismatch",
+    "workspace_delete_intent_missing": "delete_intent_missing",
+    "workspace_delete_quiescence_missing": "delete_quiescence_missing",
+    "workspace_delete_reconciliation_required": "delete_reconciliation_required",
+    "workspace_unenrolled_data_unconfirmed": "unenrolled_data_unconfirmed",
+    "workspace_unenrolled_delete_required": "unenrolled_delete_required",
+}
+
 
 def _api(state: WorkspaceLifecycleState, method: str, path: str, body: Optional[Dict[str, Any]] = None,
          expected: Iterable[int] = (200,)) -> Any:
@@ -582,6 +593,33 @@ def _wait_workspace(state: WorkspaceLifecycleState, workspace_id: str, *, phase:
         state.sleep(5)
 
 
+def _workspace_state_category(workspace: Dict[str, Any]) -> str:
+    error = workspace.get("errorCode")
+    if isinstance(error, str) and error in _WORKSPACE_STATE_CATEGORIES:
+        return _WORKSPACE_STATE_CATEGORIES[error]
+    return {
+        "blocked": "worker_blocked",
+        "deleting": "deletion_pending",
+        "draining": "stop_pending",
+        "provisioning": "start_pending",
+        "starting": "start_pending",
+        "stopping": "stop_pending",
+    }.get(workspace.get("phase"), "unexpected_state")
+
+
+def _wait_workspace_deleted(state: WorkspaceLifecycleState, workspace_id: str, *, timeout: int) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        current = _get_workspace(state, workspace_id)
+        if current.get("phase") == "deleted":
+            return current
+        if current.get("phase") == "blocked" or current.get("errorCode"):
+            raise StepFailed("workspace deletion blocked ({})".format(_workspace_state_category(current)))
+        if time.monotonic() >= deadline:
+            raise StepFailed("workspace deletion timed out ({})".format(_workspace_state_category(current)))
+        state.sleep(5)
+
+
 def _create_workspace(state: WorkspaceLifecycleState, *, name: str) -> Dict[str, Any]:
     created = _api(state, "POST", "/api/development-workspaces", {
         "organizationId": state.facts["organization_id"], "name": name, "imageId": IMAGE_ID,
@@ -755,12 +793,11 @@ def _stop_unenrolled_uncertain_create(state: WorkspaceLifecycleState, workspace_
                 and stopped.get("errorCode") == "workspace_unenrolled_delete_required"):
             return stopped
         if stopped.get("errorCode") and stopped.get("phase") not in ("draining", "stopping"):
-            raise StepFailed("uncertain create stop ended in an unexpected workspace state")
+            raise StepFailed("uncertain create stop ended in an unexpected workspace state ({})".format(
+                _workspace_state_category(stopped)))
         if time.monotonic() >= deadline:
-            phase = stopped.get("phase")
-            category = "stop_pending" if phase in ("draining", "stopping") else "unexpected_state"
             raise StepFailed("uncertain create stop timed out before the local-data deletion fence ({})".format(
-                category))
+                _workspace_state_category(stopped)))
         state.sleep(5)
 
 
@@ -780,14 +817,7 @@ def step_delete(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     workspace_id = state.facts["workspace_id"]
     _stop_workspace(state, workspace_id)
     _delete_workspace(state, workspace_id)
-    deadline = time.monotonic() + WORKSPACE_TIMEOUT
-    while True:
-        current = _get_workspace(state, workspace_id)
-        if current.get("phase") == "deleted":
-            break
-        if time.monotonic() >= deadline:
-            raise StepFailed("workspace deletion did not complete")
-        state.sleep(5)
+    _wait_workspace_deleted(state, workspace_id, timeout=WORKSPACE_TIMEOUT)
     removed = _assert_provider_resources_removed(state, workspace_id)
     return {"phase": "deleted", "resources_remaining": removed}
 
@@ -814,15 +844,7 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
         raise StepFailed("uncertain server create did not leave exactly one owned provider server")
     _stop_unenrolled_uncertain_create(state, workspace_id, workspace)
     _delete_workspace(state, workspace_id)
-    deadline = time.monotonic() + UNCERTAIN_CREATE_TIMEOUT
-    while True:
-        current = _get_workspace(state, workspace_id)
-        if current.get("phase") == "deleted":
-            break
-        if time.monotonic() >= deadline:
-            category = "deletion_pending" if current.get("phase") == "deleting" else "unexpected_state"
-            raise StepFailed("uncertain workspace cleanup timed out ({})".format(category))
-        state.sleep(5)
+    _wait_workspace_deleted(state, workspace_id, timeout=UNCERTAIN_CREATE_TIMEOUT)
     _assert_provider_resources_removed(state, workspace_id)
     return {"outcome_unknown_injected": True, "fault_fired": True, "server_creates": len(matches),
             "fail_closed": True, "workspace_deleted": True, "cleanup": "complete"}
