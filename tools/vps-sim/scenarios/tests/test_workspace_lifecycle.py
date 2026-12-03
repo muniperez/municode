@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0
 import io
+import http.server
 import json
 import os
 import socket
 import ssl
+import subprocess
 import sys
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -79,7 +82,8 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                 output = io.StringIO()
                 with mock.patch.object(sys, "stdin", io.StringIO("https://safe.invalid/")), \
                         mock.patch.object(sys, "stdout", output), \
-                        mock.patch("urllib.request.urlopen", side_effect=error):
+                        mock.patch("urllib.request.build_opener", return_value=SimpleNamespace(
+                            open=mock.Mock(side_effect=error))):
                     exec(lifecycle._T3_PROBE, {})
                 result = json.loads(output.getvalue())
                 self.assertEqual(expected, result["failure"])
@@ -90,9 +94,39 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         http_error = urllib.error.HTTPError("https://safe.invalid/", 503, "unavailable", None, None)
         with mock.patch.object(sys, "stdin", io.StringIO("https://safe.invalid/")), \
                 mock.patch.object(sys, "stdout", output), \
-                mock.patch("urllib.request.urlopen", side_effect=http_error):
+                mock.patch("urllib.request.build_opener", return_value=SimpleNamespace(
+                    open=mock.Mock(side_effect=http_error))):
             exec(lifecycle._T3_PROBE, {})
         self.assertEqual({"failure": None, "status": 503}, json.loads(output.getvalue()))
+
+    def test_t3_probe_redeems_launch_redirect_with_its_session_cookie(self):
+        class Gateway(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith("/__municode/launch?code="):
+                    self.send_response(302)
+                    self.send_header("Location", "/")
+                    self.send_header("Set-Cookie", "municode-workspace=session; Path=/; HttpOnly")
+                    self.end_headers()
+                elif self.path == "/" and self.headers.get("Cookie") == "municode-workspace=session":
+                    self.send_response(200)
+                    self.end_headers()
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:{}/__municode/launch?code={}".format(
+            server.server_address[1], "a" * 64)
+        result = subprocess.run([sys.executable, "-c", lifecycle._T3_PROBE], input=url.encode(),
+                                capture_output=True, timeout=10, check=True)
+        self.assertEqual({"failure": None, "status": 200}, json.loads(result.stdout))
 
     def test_api_calls_keep_the_owner_token_out_of_command_and_capture_body_on_stdin(self):
         state = make_state(self.root)

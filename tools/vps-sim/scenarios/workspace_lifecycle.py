@@ -59,11 +59,13 @@ print(json.dumps({"status": status, "body": value}, separators=(",", ":")))
 """
 
 _T3_PROBE = r"""
-import json, socket, ssl, sys, urllib.error, urllib.request
+import http.cookiejar, json, socket, ssl, sys, urllib.error, urllib.request
 url = sys.stdin.read()
 failure = None
 try:
-    with urllib.request.urlopen(url, timeout=90) as response:
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    with opener.open(url, timeout=90) as response:
         status = response.status
 except urllib.error.HTTPError as error:
     status = error.code
