@@ -604,12 +604,12 @@ def _wait_workspace(state: WorkspaceLifecycleState, workspace_id: str, *, phase:
 
 
 def _workspace_state_category(workspace: Dict[str, Any]) -> str:
-    error = workspace.get("errorCode")
-    if isinstance(error, str) and error in _WORKSPACE_STATE_CATEGORIES:
-        return _WORKSPACE_STATE_CATEGORIES[error]
     message = workspace.get("errorMessage")
     if isinstance(message, str) and message in _WORKSPACE_MESSAGE_CATEGORIES:
         return _WORKSPACE_MESSAGE_CATEGORIES[message]
+    error = workspace.get("errorCode")
+    if isinstance(error, str) and error in _WORKSPACE_STATE_CATEGORIES:
+        return _WORKSPACE_STATE_CATEGORIES[error]
     return {
         "blocked": "worker_blocked",
         "deleting": "deletion_pending",
