@@ -207,6 +207,18 @@ class HttpTestCase(unittest.TestCase):
     def settle(self):
         self.server.simulator.wait_for_creates(5)
 
+    def test_arm_catalog_sizes_map_requested_resources_to_the_lima_driver(self):
+        for server_type, expected in (
+            ("cax11", ("arm", 2, 4096, 40)),
+            ("cax21", ("arm", 4, 8192, 40)),
+        ):
+            with self.subTest(server_type=server_type):
+                result = self.server_create(
+                    "size-" + server_type, server_type=server_type, image=1002)
+                request = self.driver.inspect_request(result["server"]["id"])
+                self.assertEqual(expected, (
+                    request.architecture, request.cpus, request.memory_mib, request.disk_gib))
+
     def create_action(self, name, **changes):
         """Dispatches a create, waits for the driver, and returns the settled create action."""
         status, body = self.request("POST", "/v1/servers", create_payload(name, **changes))

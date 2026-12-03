@@ -52,6 +52,11 @@ Use Python 3.13 for the documented test commands below. The host needs at least
 45 GiB free for each catalog VM. Do not run live scenarios concurrently on
 the same Mac.
 
+Before each Lima VM is created, the driver checks `vm_stat` and requires the
+requested guest memory plus a 2 GiB host reserve. A workspace create that does
+not meet this threshold fails before invoking Lima with the sanitized
+`insufficient_memory` category.
+
 The owning checkout's `.local/artifacts/` path must be no more than 69 bytes
 for Lima's Unix-socket limit. Check before starting:
 
@@ -95,6 +100,12 @@ Reports should identify the source SHA, bundle SHA-256, Lima version, guest
 image SHA-256, unsupported behavior, and the label **local-e2e, not provider
 qualification**. Do not put credentials, setup tokens, private keys or
 bearer URLs in evidence.
+
+On Lima VM startup failure, owner-only raw `ha.stderr.log`, a serial-log tail
+and `limactl start` stderr are kept separately in the run artifact directory
+before the failed instance is removed. These files can contain host or guest
+details; inspect them locally only. Scenario reports and issue/PR comments
+contain only fixed, allowlisted failure categories and never copy raw logs.
 
 Successful scenarios tear down their run-owned resources. For a retained run
 whose guest state is known to be quiescent, remove only that run:

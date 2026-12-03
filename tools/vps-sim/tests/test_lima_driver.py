@@ -61,11 +61,16 @@ class FakeRunner:
         self.foreign = []
         self.bad_ip = False
         self.statuses = {}
+        self.available_memory_gib = 12
         # With leases set, guest IPv4s follow the instance name, which Lima hashes into the MAC.
         self.leases = None
 
     def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
         args = [str(x) for x in argv]
+        if args[0] == "/usr/bin/vm_stat":
+            pages = self.available_memory_gib * driver.GIB // 16384
+            return ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                    "Pages free: {}\nPages inactive: 0\nPages speculative: 0\n".format(pages)).encode()
         self.calls.append((args, dict(env)))
         if args[-1:] == ["--version"]:
             return b"limactl version 2.3.0\n"
@@ -124,6 +129,11 @@ class FakeRunner:
             state = home / ".s" / instance
             if self.fail == "start-timeout":
                 raise driver.ProcessTimeout("start timed out")
+            if self.fail == "start-process":
+                (home / instance / "ha.stderr.log").write_bytes(b"synthetic host agent diagnostics\n")
+                (home / instance / "serial.log").write_bytes(b"serial-prefix\nserial-tail\n")
+                raise driver.ProcessFailed(
+                    "limactl_start", 1, "vz_error", b"synthetic limactl stderr with secret payload")
             if self.fail == "start-interrupt":
                 raise KeyboardInterrupt()
             if self.fail in ("start", "start-delete"):
@@ -280,6 +290,19 @@ class LimaDriverTests(unittest.TestCase):
         home = run.home
         run.close()
         self.assertFalse(home.exists())
+
+    def test_long_provider_name_does_not_extend_the_lima_socket_path(self):
+        run = self.new()
+        driver.check_socket_paths.reset_mock()
+        long_name = "a" * 63
+        info = run.create(long_name, cpus=4, memory_mib=8192, disk_gib=40)
+
+        self.assertEqual(long_name, info["name"])
+        self.assertTrue(driver.INSTANCE.fullmatch(info["id"]))
+        self.assertEqual(5, len(info["id"]))
+        driver.check_socket_paths.assert_called_once_with(run.home, run.network, run.network + "0000")
+        run.delete(info["id"])
+        run.close()
 
     def test_test_resolver_applies_only_to_later_vms_and_stays_in_run_subnet(self):
         run = self.new()
@@ -946,11 +969,81 @@ class LimaDriverTests(unittest.TestCase):
         adapter.delete(4)
         run.close()
 
+    def test_failed_workspace_start_preserves_owner_only_raw_diagnostics(self):
+        context, _ = self.harness_context()
+        run = driver.LimaRun.from_context(
+            context, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        self.runner.fail = "start-process"
+
+        with self.assertRaises(driver.DriverError) as raised:
+            run.create("workspace", server_id=4, cpus=4, memory_mib=8192, disk_gib=40)
+
+        self.assertNotIn("secret payload", str(raised.exception))
+        diagnostic_dirs = list((Path(context.run_dir) / "lima-failure").glob("*"))
+        diagnostic_dir, = diagnostic_dirs
+        self.assertEqual(0o700, diagnostic_dir.stat().st_mode & 0o777)
+        self.assertEqual(b"synthetic host agent diagnostics\n",
+                         (diagnostic_dir / "ha.stderr.log").read_bytes())
+        self.assertEqual(b"serial-prefix\nserial-tail\n",
+                         (diagnostic_dir / "serial.log.tail").read_bytes())
+        self.assertEqual(b"synthetic limactl stderr with secret payload",
+                         (diagnostic_dir / "limactl-start.stderr").read_bytes())
+        for path in diagnostic_dir.iterdir():
+            self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        instance = diagnostic_dir.name[:5]
+        self.assertFalse((run.home / instance).exists())
+        self.assertFalse((run.home / ".s" / instance).exists())
+
+    def test_failure_classifier_covers_likely_lima_start_causes(self):
+        cases = (
+            (b"not enough memory to start", "insufficient_memory"),
+            (b"insufficient CPU resources", "insufficient_cpu"),
+            (b"VZErrorDomain Code=1", "vz_error"),
+            (b"failed to download image", "image_download_failed"),
+            (b"image verification failed: checksum mismatch", "image_verification_failed"),
+            (b"socket path too long", "socket_path_too_long"),
+            (b"instance name already exists", "instance_name_collision"),
+            (b"start timed out", "startup_timeout"),
+            (b"unsupported architecture: arm64", "unsupported_architecture"),
+            (b"vmType vz is not supported", "unsupported_vm_type"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(expected, driver._failure_category(stderr, "limactl_start"))
+
+    def test_workspace_memory_preflight_reports_safe_insufficient_memory_category(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax21", "fsn1", "ubuntu-24.04", "arm", 4, 8192, 40, (), None,
+        )
+        self.runner.available_memory_gib = 8
+        with self.assertRaises(vm_contract.DriverError) as raised:
+            adapter.create(request)
+        self.assertEqual(("insufficient_memory", "limactl_start", None),
+                         (raised.exception.failure_category, raised.exception.failure_stage,
+                          raised.exception.failure_exit_code))
+        self.assertEqual(("lima_driver_error",), (raised.exception.failure_type,))
+        self.assertFalse(any(args[1:2] == ["create"] for args, _ in self.runner.calls))
+        run.close()
+
+    def test_vm_stat_memory_parser_and_reserve_threshold(self):
+        output = (b"Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                  b"Pages free: 100\nPages inactive: 200\nPages speculative: 50\n")
+        self.assertEqual(350 * 16384, driver._available_memory_bytes(output))
+        driver._require_host_memory(8192, 10 * driver.GIB)
+        with self.assertRaises(driver.MemoryPressure):
+            driver._require_host_memory(8192, 10 * driver.GIB - 1)
+
     def test_process_timeout_is_distinct_from_a_completed_failure(self):
+        timeout = driver.subprocess.TimeoutExpired("limactl", 1, stderr=b"operation timed out: secret")
         with mock.patch.object(driver.subprocess, "run",
-                               side_effect=driver.subprocess.TimeoutExpired("limactl", 1)):
-            with self.assertRaises(driver.ProcessTimeout):
+                               side_effect=timeout):
+            with self.assertRaises(driver.ProcessTimeout) as raised:
                 driver.ProcessRunner().run(["/fake/limactl", "create"], env={})
+        self.assertEqual(("limactl_create", b"operation timed out: secret"),
+                         (raised.exception.stage, raised.exception.stderr))
+        self.assertNotIn("secret", str(raised.exception))
 
     def test_create_failure_carries_only_allowlisted_process_stage_and_exit_code(self):
         run = self.new()

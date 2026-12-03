@@ -33,7 +33,12 @@ IMAGE_URL = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubu
 IMAGE_SHA256 = "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
 SOCKET_LIMIT = 104
 GIB = 1024 ** 3
+MIB = 1024 ** 2
+HOST_MEMORY_RESERVE_MIB = 2048
 FINAL_ENROLLMENT_TIMEOUT = 600
+MAX_AGENT_LOG_BYTES = 8 * 1024 * 1024
+SERIAL_LOG_TAIL_BYTES = 256 * 1024
+MAX_LIMA_STDERR_BYTES = 4 * 1024 * 1024
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 INSTANCE = re.compile(r"[a-z][0-9a-f]{4}\Z")
 RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -48,15 +53,19 @@ class DriverError(RuntimeError):
 
 
 class ProcessTimeout(DriverError):
-    pass
+    def __init__(self, message, *, stage=None, stderr=None):
+        super().__init__(message)
+        self.stage = stage
+        self.stderr = stderr
 
 
 class ProcessFailed(DriverError):
-    def __init__(self, stage, exit_code, failure_category):
+    def __init__(self, stage, exit_code, failure_category, stderr=b""):
         super().__init__("Lima process failed")
         self.stage = stage
         self.exit_code = exit_code
         self.failure_category = failure_category
+        self.stderr = stderr
 
 
 class ProcessStartFailed(DriverError):
@@ -72,6 +81,10 @@ class UnsupportedFeature(DriverError):
 
 
 class CleanupRequired(DriverError):
+    pass
+
+
+class MemoryPressure(DriverError):
     pass
 
 
@@ -118,10 +131,21 @@ def _create_failure_type(error):
 def _create_failure_details(error):
     current = error
     while current is not None:
+        if isinstance(current, MemoryPressure):
+            return {
+                "failure_stage": "limactl_start", "failure_exit_code": None,
+                "failure_category": "insufficient_memory",
+            }
         if isinstance(current, ProcessFailed):
             return {
                 "failure_stage": current.stage, "failure_exit_code": current.exit_code,
                 "failure_category": current.failure_category,
+            }
+        if isinstance(current, ProcessTimeout):
+            return {
+                "failure_stage": current.stage, "failure_exit_code": None,
+                "failure_category": _failure_category(current.stderr, current.stage)
+                if isinstance(current.stderr, bytes) and current.stage else None,
             }
         current = current.__cause__
     return {"failure_stage": None, "failure_exit_code": None, "failure_category": None}
@@ -133,14 +157,47 @@ def _failure_category(stderr, stage):
         signature in text for signature in ("timed out", "timeout", "context deadline exceeded")
     ):
         return "startup_timeout"
+    if re.search(r"\bvm\s*type\b.{0,40}\bnot supported\b", text):
+        return "unsupported_vm_type"
     categories = (
+        ("insufficient_memory", (
+            "out of memory", "cannot allocate memory", "not enough memory", "insufficient memory",
+            "memory allocation failed",
+        )),
+        ("insufficient_cpu", (
+            "not enough cpu", "insufficient cpu", "cpu allocation failed", "too many cpus",
+            "unsupported cpu count",
+        )),
+        ("vz_error", ("vzerrordomain", "vz error", "virtualization.framework", "failed to create virtual machine")),
+        ("image_download_failed", (
+            "failed to download image", "failed to fetch image", "error downloading image",
+            "cannot download image",
+        )),
+        ("image_verification_failed", (
+            "checksum mismatch", "sha256 mismatch", "digest mismatch", "failed to verify image",
+            "image verification failed", "integrity check failed",
+        )),
+        ("socket_path_too_long", (
+            "socket path too long", "unix domain socket path too long", "filename too long",
+            "sockaddr_un",
+        )),
+        ("instance_name_collision", (
+            "instance already exists", "instance name is already in use", "name already exists",
+            "duplicate instance name",
+        )),
+        ("unsupported_vm_type", (
+            "unsupported vmtype", "unsupported vm type", "vmtype is not supported",
+            "vm type is not supported",
+        )),
+        ("unsupported_architecture", (
+            "unsupported architecture", "architecture is not supported", "architecture mismatch",
+            "arm64 is not supported", "aarch64 is not supported", "image architecture does not match",
+        )),
         ("disk_full", ("no space left on device", "disk full")),
-        ("memory_pressure", ("out of memory", "cannot allocate memory")),
         ("host_permission_denied", ("operation not permitted", "permission denied")),
         ("port_conflict", ("address already in use",)),
         ("network_failure", (
             "network is unreachable", "connection refused", "temporary failure in name resolution",
-            "failed to download",
         )),
         ("virtualization_unavailable", ("virtualization is not available", "hypervisor is not available")),
         ("invalid_configuration", ("unknown field", "cannot unmarshal", "invalid configuration")),
@@ -167,11 +224,13 @@ class ProcessRunner:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ProcessTimeout("{} timed out".format(operation)) from exc
+            raise ProcessTimeout(
+                "{} timed out".format(operation), stage=stage, stderr=exc.stderr) from exc
         except OSError as exc:
             raise ProcessStartFailed("{} could not be started".format(operation)) from exc
         if result.returncode not in allowed:
-            raise ProcessFailed(stage, result.returncode, _failure_category(result.stderr, stage))
+            raise ProcessFailed(
+                stage, result.returncode, _failure_category(result.stderr, stage), result.stderr)
         return result.stdout
 
 
@@ -204,6 +263,31 @@ def _private_directory(path):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise OwnershipError("Run directory is not private and owned by this user")
+
+
+def _ensure_private_directory(path):
+    try:
+        os.mkdir(str(path), 0o700)
+    except FileExistsError:
+        pass
+    _private_directory(path)
+
+
+def _read_log_tail(path, limit):
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        start = max(0, info.st_size - limit)
+        if start:
+            stream.seek(start)
+        data = stream.read(limit)
+        return data, start > 0
+
+
+def _tail_bytes(data, limit):
+    return (data[-limit:], len(data) > limit)
 
 
 def _initialize_home(home, owner, python):
@@ -302,6 +386,28 @@ def _resources(cpus, memory_mib, disk_gib):
         raise DriverError("Resources must use whole numbers")
     if not (1 <= cpus <= 4 and 2048 <= memory_mib <= 8192 and 8 <= disk_gib <= 40):
         raise UnsupportedFeature("Requested resources exceed the fresh-VM bounds")
+
+
+def _available_memory_bytes(vm_stat_output):
+    if not isinstance(vm_stat_output, bytes):
+        raise DriverError("Host memory availability could not be measured")
+    text = vm_stat_output.decode("ascii", errors="strict")
+    page = re.search(r"page size of (\d+) bytes", text)
+    if page is None:
+        raise DriverError("Host memory availability could not be measured")
+    pages = []
+    for key in ("Pages free", "Pages inactive", "Pages speculative"):
+        match = re.search(re.escape(key) + r":\s*([\d,]+)\.?", text)
+        if match is None:
+            raise DriverError("Host memory availability could not be measured")
+        pages.append(int(match.group(1).replace(",", "")))
+    return sum(pages) * int(page.group(1))
+
+
+def _require_host_memory(memory_mib, available_bytes):
+    required = (memory_mib + HOST_MEMORY_RESERVE_MIB) * MIB
+    if available_bytes < required:
+        raise MemoryPressure("Insufficient available host memory for Lima VM")
 
 
 def _host_tools_available():
@@ -765,6 +871,74 @@ class LimaRun:
             raise OwnershipError("Unsafe instance directory")
         return state, meta
 
+    def _preserve_failure_diagnostics(self, instance, state, error):
+        try:
+            owned_state, meta = self._state(instance)
+            if owned_state != state or meta.get("phase") not in ("creating", "starting", "running", "stopping"):
+                return
+            generation = meta.get("generation")
+            if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+                return
+            instance_dir = self.home / instance
+            if instance_dir.is_symlink() or not instance_dir.is_dir():
+                return
+
+            artifacts = self.root / ".local" / "artifacts"
+            if artifacts.resolve() != artifacts or not artifacts.is_dir():
+                return
+            harness_run_id = self.owner.get("harness_run_id")
+            if self.owner.get("manager") == "harness":
+                if not isinstance(harness_run_id, str) or not HARNESS_RUN_ID.fullmatch(harness_run_id):
+                    return
+                run_dir = artifacts / "vps-sim" / harness_run_id
+                if run_dir.resolve() != run_dir:
+                    return
+                _private_directory(run_dir)
+            else:
+                vps_dir = artifacts / "vps-sim"
+                failure_root = vps_dir / "driver-failures"
+                run_dir = failure_root / self.run_id
+                for directory in (vps_dir, failure_root, run_dir):
+                    _ensure_private_directory(directory)
+
+            failure_root = run_dir / "lima-failure"
+            _ensure_private_directory(failure_root)
+            diagnostic_dir = failure_root / (instance + "-" + generation[:8])
+            os.mkdir(str(diagnostic_dir), 0o700)
+            _private_directory(diagnostic_dir)
+
+            captured = {}
+            for output_name, source, limit in (
+                ("ha.stderr.log", instance_dir / "ha.stderr.log", MAX_AGENT_LOG_BYTES),
+                ("serial.log.tail", instance_dir / "serial.log", SERIAL_LOG_TAIL_BYTES),
+            ):
+                try:
+                    result = _read_log_tail(source, limit)
+                except FileNotFoundError:
+                    continue
+                if result is None:
+                    continue
+                data, truncated = result
+                _write_new(diagnostic_dir / output_name, data)
+                captured[output_name] = {"truncated": truncated}
+
+            current = error
+            process_failure = None
+            while current is not None:
+                if isinstance(current, (ProcessFailed, ProcessTimeout)) and current.stage == "limactl_start":
+                    process_failure = current
+                    break
+                current = current.__cause__
+            if process_failure is not None and isinstance(process_failure.stderr, bytes):
+                data, truncated = _tail_bytes(process_failure.stderr, MAX_LIMA_STDERR_BYTES)
+                _write_new(diagnostic_dir / "limactl-start.stderr", data)
+                captured["limactl-start.stderr"] = {"truncated": truncated}
+
+            if captured:
+                _write_json(diagnostic_dir / "capture.json", {"files": captured})
+        except (OSError, OwnershipError, ValueError):
+            return
+
     def _inventory(self):
         return _parse_inventory(self._lima(["list", "--json"]))
 
@@ -878,6 +1052,11 @@ class LimaRun:
             raise OwnershipError("Only a harness-owned run can create the reserved runner")
         data, keys = _user_data(user_data), _public_keys(ssh_public_keys)
         _resources(cpus, memory_mib, disk_gib)
+        try:
+            memory = self.runner.run(["/usr/bin/vm_stat"], env=self._env(), timeout=10)
+        except (OSError, ProcessTimeout, ProcessStartFailed) as exc:
+            raise DriverError("Host memory availability could not be measured") from exc
+        _require_host_memory(memory_mib, _available_memory_bytes(memory))
         with self._locked():
             states = self._states()
             if server_id is not None and any(meta.get("server_id") == server_id for _, _, meta in states):
@@ -949,10 +1128,13 @@ class LimaRun:
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
                 return info
             except ProcessTimeout as exc:
+                self._preserve_failure_diagnostics(instance, state, exc)
                 raise CleanupRequired("VM creation timed out; preserve its owned state for reconciliation") from exc
-            except CleanupRequired:
+            except CleanupRequired as exc:
+                self._preserve_failure_diagnostics(instance, state, exc)
                 raise
             except Exception as exc:
+                self._preserve_failure_diagnostics(instance, state, exc)
                 try:
                     self._delete(instance, allow_missing=True, allow_creating_missing=create_finished)
                 except Exception as cleanup:

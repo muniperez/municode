@@ -75,7 +75,10 @@ release. Live-provider validation
   (`acme_ca`, `acme_ca_root`), for the control-plane names and the gateway's
   on-demand workspace names.
 - Artifacts live under `.local/artifacts/vps-sim/`. Credentials, enrollment
-  material and setup tokens never appear in reports or logs.
+  material and setup tokens never appear in reports or sanitized logs. Failed
+  Lima VM startup may preserve raw host-agent, serial-tail and `limactl start`
+  stderr files separately in owner-only run artifacts; reports and issues use
+  only fixed classified categories, never those raw files.
 
 ### Checkout constraints
 

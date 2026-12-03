@@ -227,9 +227,11 @@ allowed_failure_stages = {
     "limactl_info", "limactl_shell", "limactl_copy", "lima_other", "other",
 }
 allowed_failure_categories = {
-    "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
-    "network_failure", "virtualization_unavailable", "invalid_configuration",
-    "image_unavailable", "dependency_missing", "startup_timeout", "other",
+    "disk_full", "memory_pressure", "insufficient_memory", "insufficient_cpu",
+    "host_permission_denied", "port_conflict", "network_failure", "virtualization_unavailable",
+    "vz_error", "image_download_failed", "image_verification_failed", "image_unavailable",
+    "dependency_missing", "socket_path_too_long", "instance_name_collision",
+    "unsupported_architecture", "unsupported_vm_type", "invalid_configuration", "startup_timeout", "other",
 }
 
 def summary(kind, step, exception_type, http_status, failure_site, action_status, action_error_code,
@@ -427,9 +429,12 @@ def _worker_failure_diagnostic(state: WorkspaceLifecycleState) -> str:
     ):
         return "worker failure details unavailable"
     if failure_category is not None and failure_category not in {
-        "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
-        "network_failure", "virtualization_unavailable", "invalid_configuration",
-        "image_unavailable", "dependency_missing", "startup_timeout", "other",
+        "disk_full", "memory_pressure", "insufficient_memory", "insufficient_cpu",
+        "host_permission_denied", "port_conflict", "network_failure", "virtualization_unavailable",
+        "vz_error", "image_download_failed", "image_verification_failed", "image_unavailable",
+        "dependency_missing", "socket_path_too_long", "instance_name_collision",
+        "unsupported_architecture", "unsupported_vm_type", "invalid_configuration",
+        "startup_timeout", "other",
     }:
         return "worker failure details unavailable"
     detail = "worker {} step {}: {} ({})".format(kind, step, exception_type, failure_site)

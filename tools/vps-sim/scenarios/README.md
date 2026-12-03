@@ -81,7 +81,9 @@ This tests local failure handling only, not provider qualification.
 If workspace reconciliation fails, the scenario emits only fixed worker failure
 sites, allowlisted provider action codes, and categorized Lima failure types.
 Operation/resource identifiers, exception messages, user-data, and raw container
-logs are never included in the report.
+logs are never included in the report. Raw Lima host-agent logs, the serial-log
+tail and `limactl start` stderr are retained separately in the owner-only run
+artifact directory for local diagnosis; do not attach them to issues or PRs.
 
 ## backup-restore (#368)
 

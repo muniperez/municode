@@ -44,9 +44,11 @@ class DriverError(Exception):
         "limactl_info", "limactl_shell", "limactl_copy", "lima_other",
     })
     FAILURE_CATEGORIES = frozenset({
-        "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
-        "network_failure", "virtualization_unavailable", "invalid_configuration",
-        "image_unavailable", "dependency_missing", "startup_timeout",
+        "disk_full", "memory_pressure", "insufficient_memory", "insufficient_cpu",
+        "host_permission_denied", "port_conflict", "network_failure", "virtualization_unavailable",
+        "vz_error", "image_download_failed", "image_verification_failed", "image_unavailable",
+        "dependency_missing", "socket_path_too_long", "instance_name_collision",
+        "unsupported_architecture", "unsupported_vm_type", "invalid_configuration", "startup_timeout",
     })
 
     def __init__(
