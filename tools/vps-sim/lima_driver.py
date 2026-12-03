@@ -1386,10 +1386,8 @@ class LimaRun:
             raise DriverError("The running NoCloud seed was not prepared by this driver")
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
 
-    def ssh_argv(self, instance, *, user=lima_seed.USER, identity=None, options=()):
+    def ssh_argv(self, instance, *, user=None, identity=None, options=()):
         """Build a strict, authenticated SSH command for this owned instance."""
-        if not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
-            raise DriverError("Unsafe SSH user")
         if not isinstance(options, (list, tuple)) or not all(isinstance(value, str) for value in options):
             raise DriverError("Invalid SSH options")
         index = 0
@@ -1412,6 +1410,13 @@ class LimaRun:
                     continue
             raise DriverError("Unsupported or unsafe SSH option")
         state, _ = self._state(instance)
+        if user is None:
+            try:
+                user = lima_seed.driver_user((state / "user-data").read_bytes())
+            except OSError:
+                user = lima_seed.USER
+        if not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+            raise DriverError("Unsafe SSH user")
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
         item = self._instance_inventory(instance)
         port = item.get("sshLocalPort")
@@ -1429,7 +1434,7 @@ class LimaRun:
             "-i", str(key), "-p", str(port),
         ] + list(options) + [user + "@127.0.0.1"]
 
-    def _ssh(self, instance, command, *, user=lima_seed.USER, identity=None, allowed=(0,), timeout=180,
+    def _ssh(self, instance, command, *, user=None, identity=None, allowed=(0,), timeout=180,
              input_bytes=None):
         argv = self.ssh_argv(instance, user=user, identity=identity) + list(command)
         return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed,

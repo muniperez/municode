@@ -338,6 +338,7 @@ class LimaDriverTests(unittest.TestCase):
         self.assertEqual((lima_seed.USER, lima_seed.UID, "/home/" + lima_seed.USER),
                          (config["user"]["name"], config["user"]["uid"], config["user"]["home"]))
         self.assertEqual(data.encode(), (state / "user-data").read_bytes())
+        self.assertEqual("root@127.0.0.1", run.ssh_argv(state.name)[-1])
         run.close()
 
     def test_test_resolver_applies_only_to_later_vms_and_stays_in_run_subnet(self):
