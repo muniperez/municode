@@ -201,9 +201,17 @@ class FakeRunner:
         if args[0] == "/usr/bin/ssh":
             if "cloud-init" in args:
                 if "schema" in args:
+                    if self.fail == "cloud-init-schema-warning":
+                        return b"ssh_genkeytypes: []\t\t# E1\n# E1: [] is too short\n"
                     return b"sensitive synthetic schema detail"
                 if self.fail == "cloud-init-error":
                     return b'{"status":"error","errors":["sensitive synthetic detail"],"recoverable_errors":{"WARNING":["schema warning"]}}'
+                if self.fail == "cloud-init-schema-warning":
+                    return json.dumps({
+                        "status": "done",
+                        "errors": [],
+                        "recoverable_errors": {"WARNING": [driver.CLOUD_INIT_SCHEMA_WARNING]},
+                    }).encode()
                 return b'{"status":"done","errors":[],"recoverable_errors":{}}'
             third = 160 + driver.SLOTS.index(home.name)
             ip = "10.0.0.8" if self.bad_ip else "192.168.{}.8".format(third)
@@ -1088,6 +1096,27 @@ class LimaDriverTests(unittest.TestCase):
         self.assertNotIn("sensitive synthetic schema detail", metadata)
         self.assertIn('"guest_inspection_stage": "cloud-init-reported-errors"', metadata)
         self.assertEqual("cloud-init-reported-errors", json.loads(metadata)["guest_inspection_stage"])
+        run.close()
+
+    def test_workspace_ignores_only_the_known_empty_ssh_key_schema_warning(self):
+        run = self.new()
+        self.runner.fail = "cloud-init-schema-warning"
+        policy = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        data = b"#cloud-config\n" + json.dumps(policy).encode()
+
+        info = run.create("workspace", user_data=data)
+
+        state = run.home / ".s" / info["id"]
+        self.assertEqual("root", lima_seed.driver_user((state / "user-data").read_bytes()))
+        self.assertEqual(b"empty_ssh_genkeytypes\n", (state / "cloud-init-warning").read_bytes())
+        self.assertEqual("complete", (state / "inspection-stage").read_text())
+        run.delete(info["id"])
         run.close()
 
     def test_failed_lima_create_preserves_private_stderr_and_uses_long_download_timeout(self):

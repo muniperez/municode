@@ -41,6 +41,10 @@ MAX_AGENT_LOG_BYTES = 8 * 1024 * 1024
 SERIAL_LOG_TAIL_BYTES = 256 * 1024
 MAX_LIMA_STDERR_BYTES = 4 * 1024 * 1024
 MAX_CLOUD_INIT_STATUS_BYTES = 256 * 1024
+CLOUD_INIT_SCHEMA_WARNING = (
+    "cloud-config failed schema validation! You may run 'sudo cloud-init schema --system' "
+    "to check the details."
+)
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 INSTANCE = re.compile(r"[a-z][0-9a-f]{4}\Z")
 RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -219,6 +223,18 @@ def _failure_category(stderr, stage):
     )
     return next((category for category, signatures in categories
                  if any(signature in text for signature in signatures)), None)
+
+
+def _known_workspace_schema_warning(user_data, status, schema):
+    if (lima_seed.driver_user(user_data) != "root" or status.get("status") != "done"
+            or status.get("errors") or status.get("recoverable_errors") != {
+                "WARNING": [CLOUD_INIT_SCHEMA_WARNING],
+            }):
+        return False
+    text = schema.decode("utf-8", errors="replace")
+    field = re.search(r"(?m)^\s*ssh_genkeytypes:\s*\[\]\s+# (E\d+)\s*$", text)
+    errors = re.findall(r"(?m)^# (E\d+): ([^\r\n]+)$", text)
+    return field is not None and errors == [(field.group(1), "[] is too short")]
 
 
 class ProcessRunner:
@@ -1479,6 +1495,7 @@ class LimaRun:
             lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status-invalid")
             raise DriverError("Cloud-init status was invalid") from exc
         if status.get("status") != "done" or status.get("errors") or status.get("recoverable_errors"):
+            schema = b""
             if status.get("recoverable_errors"):
                 try:
                     schema = self._ssh(instance, ["cloud-init", "schema", "--system", "--annotate"],
@@ -1487,8 +1504,11 @@ class LimaRun:
                     schema = b"schema diagnostic unavailable\n"
                 if len(schema) <= MAX_CLOUD_INIT_STATUS_BYTES:
                     lima_seed.atomic_write(state / "cloud-init-schema.txt", schema)
-            lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-reported-errors")
-            raise DriverError("Cloud-init did not finish cleanly")
+            if _known_workspace_schema_warning((state / "user-data").read_bytes(), status, schema):
+                lima_seed.atomic_write(state / "cloud-init-warning", b"empty_ssh_genkeytypes\n")
+            else:
+                lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-reported-errors")
+                raise DriverError("Cloud-init did not finish cleanly")
         lima_seed.atomic_write(state / "inspection-stage", b"guest-ipv4")
         try:
             addresses = json.loads(self._ssh(instance, ["ip", "-j", "-4", "addr", "show"]))

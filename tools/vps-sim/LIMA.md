@@ -51,6 +51,9 @@ other formats fail explicitly. A private vendor-data boothook creates the
 reserved `simops` service user, supplies Lima's run-local SSH key, and runs
 Lima's boot script. Payloads must not depend on controlling that reserved
 user or the `/var/lib/municode-vps-sim` path. Cloud-init errors fail creation.
+For the exact root-only workspace policy only, a completed cloud-init with no
+errors and the sole schema finding `ssh_genkeytypes: [] is too short` is
+accepted; the supplied user-data is not modified.
 
 Each VM receives a random secret via its private seed. An early guest helper
 uses it to HMAC the actual SSH host public key and the run/instance IDs
