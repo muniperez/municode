@@ -76,29 +76,50 @@ def digest(path):
     return result.hexdigest()
 
 
-def ed25519_key(text):
+def host_key(text):
     if not isinstance(text, str):
         raise SeedError("Invalid host public key")
     fields = text.strip().split()
-    if len(fields) < 2 or fields[0] != "ssh-ed25519":
-        raise SeedError("An Ed25519 host public key is required")
+    if len(fields) < 2 or fields[0] not in ("ssh-ed25519", "ssh-rsa"):
+        raise SeedError("Unsupported host public key")
     try:
         blob = base64.b64decode(fields[1], validate=True)
-    except (ValueError, TypeError) as exc:
+        position = 0
+
+        def read_field():
+            nonlocal position
+            if position + 4 > len(blob):
+                raise ValueError()
+            length = int.from_bytes(blob[position:position + 4], "big")
+            position += 4
+            if length > len(blob) - position:
+                raise ValueError()
+            value = blob[position:position + length]
+            position += length
+            return value
+
+        if read_field().decode("ascii") != fields[0]:
+            raise ValueError()
+        if fields[0] == "ssh-ed25519":
+            if len(read_field()) != 32:
+                raise ValueError()
+        elif not read_field() or not read_field():
+            raise ValueError()
+        if position != len(blob):
+            raise ValueError()
+    except (ValueError, TypeError, UnicodeDecodeError) as exc:
         raise SeedError("Invalid host public key") from exc
-    if len(blob) != 4 + 11 + 4 + 32 or blob[:15] != b"\0\0\0\x0bssh-ed25519" or blob[15:19] != b"\0\0\0 ":
-        raise SeedError("Invalid host public key")
-    return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
+    return fields[0] + " " + base64.b64encode(blob).decode("ascii")
 
 
 def proof(secret, run_id, instance, public_key):
-    message = "\n".join((PROTOCOL, run_id, instance, ed25519_key(public_key))).encode("ascii")
+    message = "\n".join((PROTOCOL, run_id, instance, host_key(public_key))).encode("ascii")
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
 def final_proof(secret, run_id, instance, port, public_key):
     """Binds the post-cloud-final key report to this start's enrollment port."""
-    message = "\n".join((PROTOCOL + "-final", run_id, instance, str(port), ed25519_key(public_key))).encode("ascii")
+    message = "\n".join((PROTOCOL + "-final", run_id, instance, str(port), host_key(public_key))).encode("ascii")
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
@@ -148,7 +169,7 @@ def known_key(path):
         if fields and not fields[0].startswith("#"):
             if len(fields) < 3:
                 raise SeedError("Invalid Lima host-key pin")
-            keys.append(ed25519_key(" ".join(fields[1:3])))
+            keys.append(host_key(" ".join(fields[1:3])))
     if len(keys) > 1:
         raise SeedError("Ambiguous Lima host-key pin")
     return keys[0] if keys else None
@@ -165,7 +186,7 @@ def accept_proof(state, instance_dir, message, port=None):
         return _accept_final(state, instance_dir, metadata, secret, port, message)
     if set(message) != {"key", "proof"}:
         raise SeedError("Invalid enrollment proof")
-    candidate = ed25519_key(message["key"])
+    candidate = host_key(message["key"])
     supplied = message["proof"]
     expected = proof(secret, metadata["run_id"], metadata["instance"], candidate)
     if not isinstance(supplied, str) or not hmac.compare_digest(supplied, expected):
@@ -173,10 +194,14 @@ def accept_proof(state, instance_dir, message, port=None):
 
     lima_hosts = instance_dir / "ssh.known_hosts"
     existing = known_key(lima_hosts)
-    if existing is not None and existing != candidate:
+    try:
+        root_login = driver_user((state / "user-data").read_bytes()) == "root"
+    except OSError:
+        root_login = False
+    if existing is not None and existing != candidate and not root_login:
         raise SeedError("Lima's tentative host key does not match authenticated enrollment")
     line = ("lima-" + metadata["instance"] + " " + candidate + "\n").encode("ascii")
-    if existing is None:
+    if existing != candidate:
         atomic_write(lima_hosts, line)
     atomic_write(state / "known_hosts", line)
     atomic_write(state / "verified", b"verified\n")
@@ -187,7 +212,7 @@ def _accept_final(state, instance_dir, metadata, secret, port, message):
 
     Only an HMAC proof bound to this start's port can move the pin, and only after
     this create's authenticated enrollment; the key is never learned from the network."""
-    candidate = ed25519_key(message["key"])
+    candidate = host_key(message["key"])
     supplied = message["proof"]
     expected = final_proof(secret, metadata["run_id"], metadata["instance"], port, candidate)
     if not isinstance(supplied, str) or not hmac.compare_digest(supplied, expected):
@@ -227,6 +252,8 @@ def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None, 
     if login_user not in (USER, "root"):
         raise SeedError("Invalid Lima login user")
     public_key = base64.b64encode(lima_public_key.encode("ascii")).decode("ascii")
+    host_key_path = ("/etc/ssh/ssh_host_rsa_key.pub" if login_user == "root"
+                     else "/etc/ssh/ssh_host_ed25519_key.pub")
     enrollment = """\
 import hashlib, hmac, json, pathlib, socket, sys, time
 
@@ -234,7 +261,7 @@ final = sys.argv[1:] == ["final"]
 # Scoped to this create so a disk restored from a snapshot enrolls its new host key.
 done = pathlib.Path("/var/lib/municode-vps-sim/enrolled-" + {tag!r})
 if final or not done.exists():
-    key = " ".join(pathlib.Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2])
+    key = " ".join(pathlib.Path({host_key_path!r}).read_text().split()[:2])
     if final:
         # Sent every boot after cloud-final: user-data (a product wake) may rotate the key.
         message = "\\n".join(({protocol!r} + "-final", {run_id!r}, {instance!r}, str({port}), key))
@@ -266,7 +293,8 @@ if final or not done.exists():
     else:
         raise SystemExit(1)
 """.format(protocol=PROTOCOL, run_id=run_id, instance=instance, secret=secret.hex(), port=port,
-           tag=create_tag(secret), root_access_enabled=login_user == "root")
+           tag=create_tag(secret), root_access_enabled=login_user == "root",
+           host_key_path=host_key_path)
     root_access = ""
     if login_user == "root":
         root_access = """\

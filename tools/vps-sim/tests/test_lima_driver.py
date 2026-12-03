@@ -54,6 +54,14 @@ def public_key(byte):
     return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
 
 
+def rsa_public_key(byte):
+    def field(value):
+        return len(value).to_bytes(4, "big") + value
+
+    blob = field(b"ssh-rsa") + field(b"\x01\x00\x01") + field(b"\x00" + bytes([byte]) * 128)
+    return "ssh-rsa " + base64.b64encode(blob).decode("ascii")
+
+
 class FakeRunner:
     def __init__(self):
         self.calls = []
@@ -2072,7 +2080,32 @@ class LimaSeedTests(unittest.TestCase):
         self.assertIn("root-ssh-key-ready", boot)
         enrollment = hook.split("<<'MUNICODE_ENROLL_EOF'\n", 1)[1].split("MUNICODE_ENROLL_EOF", 1)[0]
         self.assertIn("if final and True:", enrollment)
+        self.assertIn("/etc/ssh/ssh_host_rsa_key.pub", enrollment)
         self.assertIn("/home/{}/.ssh/authorized_keys".format(lima_seed.USER), hook)
+
+    def test_workspace_rsa_host_key_can_replace_only_its_authenticated_early_pin(self):
+        config = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        (self.state / "user-data").write_bytes(b"#cloud-config\n" + json.dumps(config).encode())
+        early_key, cloud_init_key, final_key = public_key(1), rsa_public_key(2), rsa_public_key(3)
+        (self.instance / "ssh.known_hosts").write_text("lima-test " + early_key + "\n")
+
+        message = {"key": cloud_init_key,
+                   "proof": lima_seed.proof(self.secret, self.run_id, self.instance_id, cloud_init_key)}
+        lima_seed.accept_proof(self.state, self.instance, message)
+        self.assertEqual(cloud_init_key, lima_seed.known_key(self.state / "known_hosts"))
+        self.assertEqual(cloud_init_key, lima_seed.known_key(self.instance / "ssh.known_hosts"))
+
+        final = {"key": final_key, "phase": "final",
+                 "proof": lima_seed.final_proof(self.secret, self.run_id, self.instance_id, 1234, final_key)}
+        lima_seed.accept_proof(self.state, self.instance, final, port=1234)
+        self.assertEqual(final_key, lima_seed.known_key(self.state / "known_hosts"))
+        self.assertEqual(final_key, lima_seed.known_key(self.instance / "ssh.known_hosts"))
 
     def test_prepare_iso_passes_the_recorded_test_root_into_vendor_data(self):
         home = self.base / "home"
