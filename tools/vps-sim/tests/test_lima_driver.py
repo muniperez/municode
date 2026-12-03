@@ -200,6 +200,8 @@ class FakeRunner:
             }).encode() for name in names)
         if args[0] == "/usr/bin/ssh":
             if "cloud-init" in args:
+                if self.fail == "cloud-init-error":
+                    return b'{"status":"error","errors":["sensitive synthetic detail"],"recoverable_errors":{}}'
                 return b'{"status":"done","errors":[],"recoverable_errors":{}}'
             third = 160 + driver.SLOTS.index(home.name)
             ip = "10.0.0.8" if self.bad_ip else "192.168.{}.8".format(third)
@@ -1059,6 +1061,29 @@ class LimaDriverTests(unittest.TestCase):
         instance = diagnostic_dir.name[:5]
         self.assertFalse((run.home / instance).exists())
         self.assertFalse((run.home / ".s" / instance).exists())
+
+    def test_cloud_init_failure_capture_keeps_raw_details_private(self):
+        run = self.new()
+        self.runner.fail = "cloud-init-error"
+
+        with self.assertRaises(driver.DriverError) as raised:
+            run.create("workspace")
+
+        self.assertNotIn("sensitive synthetic detail", str(raised.exception))
+        diagnostic_dir, = (
+            run.root / ".local" / "artifacts" / "vps-sim" / "driver-failures" / run.run_id / "lima-failure"
+        ).glob("*")
+        status = diagnostic_dir / "cloud-init-status.json"
+        self.assertEqual(
+            b'{"status":"error","errors":["sensitive synthetic detail"],"recoverable_errors":{}}',
+            status.read_bytes(),
+        )
+        self.assertEqual(0o600, status.stat().st_mode & 0o777)
+        metadata = (diagnostic_dir / "capture.json").read_text()
+        self.assertNotIn("sensitive synthetic detail", metadata)
+        self.assertIn('"guest_inspection_stage": "cloud-init-reported-errors"', metadata)
+        self.assertEqual("cloud-init-reported-errors", json.loads(metadata)["guest_inspection_stage"])
+        run.close()
 
     def test_failed_lima_create_preserves_private_stderr_and_uses_long_download_timeout(self):
         context, _ = self.harness_context()

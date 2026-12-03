@@ -40,6 +40,7 @@ LIMA_CREATE_TIMEOUT = 900
 MAX_AGENT_LOG_BYTES = 8 * 1024 * 1024
 SERIAL_LOG_TAIL_BYTES = 256 * 1024
 MAX_LIMA_STDERR_BYTES = 4 * 1024 * 1024
+MAX_CLOUD_INIT_STATUS_BYTES = 256 * 1024
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 INSTANCE = re.compile(r"[a-z][0-9a-f]{4}\Z")
 RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -959,6 +960,15 @@ class LimaRun:
                 _write_new(diagnostic_dir / filename, data)
                 captured[filename] = {"truncated": truncated}
 
+            try:
+                status_result = _read_log_tail(state / "cloud-init-status.json", MAX_CLOUD_INIT_STATUS_BYTES)
+            except OSError:
+                status_result = None
+            if status_result is not None:
+                data, truncated = status_result
+                _write_new(diagnostic_dir / "cloud-init-status.json", data)
+                captured["cloud-init-status.json"] = {"truncated": truncated}
+
             if captured:
                 metadata = {"files": captured}
                 try:
@@ -973,6 +983,15 @@ class LimaRun:
                     wrapper_stage = None
                 if wrapper_stage in ("version", "connect"):
                     metadata["ssh_wrapper_stage"] = wrapper_stage
+                try:
+                    inspection_stage = (state / "inspection-stage").read_text(encoding="ascii")
+                except (OSError, UnicodeError):
+                    inspection_stage = None
+                if inspection_stage in (
+                    "cloud-init-status", "cloud-init-status-invalid", "cloud-init-reported-errors",
+                    "guest-ipv4", "guest-ipv4-invalid", "guest-ipv4-ambiguous", "complete",
+                ):
+                    metadata["guest_inspection_stage"] = inspection_stage
                 metadata["final_enrollment_received"] = (state / "final").is_file()
                 _write_json(diagnostic_dir / "capture.json", metadata)
         except (OSError, OwnershipError, ValueError):
@@ -1442,11 +1461,20 @@ class LimaRun:
 
     def _inspect(self, instance):
         state, meta = self._state(instance)
+        lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status")
         output = self._ssh(instance, ["cloud-init", "status", "--wait", "--format", "json"], allowed=(0, 2))
+        if len(output) <= MAX_CLOUD_INIT_STATUS_BYTES:
+            lima_seed.atomic_write(state / "cloud-init-status.json", output)
         try:
             status = json.loads(output)
-            if status.get("status") != "done" or status.get("errors") or status.get("recoverable_errors"):
-                raise ValueError()
+        except (ValueError, TypeError, AttributeError) as exc:
+            lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status-invalid")
+            raise DriverError("Cloud-init status was invalid") from exc
+        if status.get("status") != "done" or status.get("errors") or status.get("recoverable_errors"):
+            lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-reported-errors")
+            raise DriverError("Cloud-init did not finish cleanly")
+        lima_seed.atomic_write(state / "inspection-stage", b"guest-ipv4")
+        try:
             addresses = json.loads(self._ssh(instance, ["ip", "-j", "-4", "addr", "show"]))
             found = []
             for interface in addresses:
@@ -1454,10 +1482,13 @@ class LimaRun:
                     ip = ipaddress.ip_address(address.get("local", ""))
                     if ip.version == 4 and ip in self.subnet and address.get("scope") == "global":
                         found.append(str(ip))
-            if len(found) != 1:
-                raise ValueError()
         except (ValueError, TypeError, AttributeError) as exc:
-            raise DriverError("Cloud-init did not finish cleanly or guest IPv4 is ambiguous") from exc
+            lima_seed.atomic_write(state / "inspection-stage", b"guest-ipv4-invalid")
+            raise DriverError("Guest IPv4 inspection was invalid") from exc
+        if len(found) != 1:
+            lima_seed.atomic_write(state / "inspection-stage", b"guest-ipv4-ambiguous")
+            raise DriverError("Guest IPv4 was ambiguous")
+        lima_seed.atomic_write(state / "inspection-stage", b"complete")
         return {"id": instance, "name": meta["name"], "ipv4": found[0], "status": "running",
                 "ssh_host_key": lima_seed.known_key(state / "known_hosts")}
 

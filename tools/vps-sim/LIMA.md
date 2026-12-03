@@ -53,7 +53,7 @@ Lima's boot script. Payloads must not depend on controlling that reserved
 user or the `/var/lib/municode-vps-sim` path. Cloud-init errors fail creation.
 
 Each VM receives a random secret via its private seed. An early guest helper
-uses it to HMAC the actual Ed25519 host public key and the run/instance IDs
+uses it to HMAC the actual SSH host public key and the run/instance IDs
 to a short-lived host-loopback listener. The host checks the proof and Lima's
 tentative pin before any driver SSH. Lima's host-agent SSH is also routed
 through a private wrapper that forces the authenticated pin and strict host
