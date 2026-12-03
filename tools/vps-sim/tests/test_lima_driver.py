@@ -327,7 +327,7 @@ class LimaDriverTests(unittest.TestCase):
         driver.LimaVmDriver(run, workspace_memory_mib=4096).create(request)
         state, = (run.home / ".s").iterdir()
         config = json.loads((state / "lima.yaml").read_text())
-        self.assertEqual(("root", 0, "/root"),
+        self.assertEqual((lima_seed.USER, lima_seed.UID, "/home/" + lima_seed.USER),
                          (config["user"]["name"], config["user"]["uid"], config["user"]["home"]))
         self.assertEqual(data.encode(), (state / "user-data").read_bytes())
         run.close()
@@ -2196,6 +2196,9 @@ class LimaSeedTests(unittest.TestCase):
     def test_wrapper_pins_authenticated_key_before_lima_options(self):
         env = {"LIMA_HOME": str(self.base), "MUNICODE_LIMA_INSTANCE": self.instance_id,
                "MUNICODE_LIMA_PORT": "1234"}
+        state = self.base / ".s" / self.instance_id
+        state.mkdir(parents=True)
+        (state / "user-data").write_bytes(b"#cloud-config\n")
         argv = ["wrapper", "-o", "StrictHostKeyChecking=no", "127.0.0.1"]
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(sys, "argv", argv), \
@@ -2207,6 +2210,29 @@ class LimaSeedTests(unittest.TestCase):
         self.assertLess(executed.index("StrictHostKeyChecking=yes"), executed.index("StrictHostKeyChecking=no"))
         self.assertIn("UserKnownHostsFile=" + str(self.base / ".s" / self.instance_id / "known_hosts"), executed)
         self.assertIn("IdentityAgent=none", executed)
+        self.assertNotIn("-l", executed)
+
+    def test_wrapper_uses_root_for_the_root_only_workspace_policy(self):
+        state = self.base / ".s" / self.instance_id
+        state.mkdir(parents=True)
+        config = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        (state / "user-data").write_bytes(b"#cloud-config\n" + json.dumps(config).encode())
+        env = {"LIMA_HOME": str(self.base), "MUNICODE_LIMA_INSTANCE": self.instance_id,
+               "MUNICODE_LIMA_PORT": "1234"}
+        argv = ["wrapper", "-F", "/home/lima/ssh.config", "lima-" + self.instance_id]
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(lima_ssh_wrapper.lima_seed, "wait_for_authenticated_pin"), \
+             mock.patch.object(lima_ssh_wrapper.os, "execv") as execute:
+            lima_ssh_wrapper.main()
+        executed = execute.call_args.args[1]
+        self.assertEqual("root", executed[executed.index("-l") + 1])
 
     def test_proof_is_bound_to_run_instance_and_key(self):
         first = lima_seed.proof(self.secret, self.run_id, self.instance_id, public_key(1))

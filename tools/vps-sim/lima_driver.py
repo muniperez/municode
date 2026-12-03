@@ -1107,8 +1107,6 @@ class LimaRun:
                 if self.test_ca is not None:
                     _write_new(state / "test-ca.pem", self.test_ca)
                 _write_new(state / "enrollment", secrets.token_bytes(32))
-                lima_user = lima_seed.driver_user(data)
-                user_home = "/root" if lima_user == "root" else "/home/" + lima_user
                 config = {
                     "vmType": "vz", "arch": "aarch64", "cpus": cpus,
                     "memory": "{}MiB".format(memory_mib), "disk": "{}GiB".format(disk_gib),
@@ -1118,8 +1116,8 @@ class LimaRun:
                     "ssh": {"localPort": 0, "loadDotSSHPubKeys": False, "forwardAgent": False,
                             "forwardX11": False, "forwardX11Trusted": False},
                     "propagateProxyEnv": False,
-                    "user": {"name": lima_user, "comment": "Municode simulator",
-                             "uid": 0 if lima_user == "root" else lima_seed.UID, "home": user_home,
+                    "user": {"name": lima_seed.USER, "comment": "Municode simulator",
+                             "uid": lima_seed.UID, "home": "/home/" + lima_seed.USER,
                              "shell": "/bin/bash", "passwordlessSudo": False},
                     "networks": [{"lima": self.network}],
                 }

@@ -18,12 +18,14 @@ def main():
         argv = ["/usr/bin/ssh"] + sys.argv[1:]
     else:
         lima_seed.wait_for_authenticated_pin(home, instance, state)
+        login_user = lima_seed.driver_user((state / "user-data").read_bytes())
+        login_args = ["-l", login_user] if login_user == "root" else []
         argv = [
             "/usr/bin/ssh", "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=" + str(state / "known_hosts"),
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HostKeyAlias=lima-" + instance,
             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ForwardAgent=no",
-        ] + sys.argv[1:]
+        ] + login_args + sys.argv[1:]
     os.execv("/usr/bin/ssh", argv)
 
 
