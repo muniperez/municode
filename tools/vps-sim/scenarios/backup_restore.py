@@ -57,7 +57,7 @@ def _owner_request(state, action, *, name=None, slug):
 
 
 def step_pre_restore_marker(state: State):
-    slug = "vps-sim-backup-before-" + secrets.token_hex(8)
+    slug = "vps-sim-before-" + secrets.token_hex(8)
     name = "vps-sim backup before " + slug[-16:]
     marker = _owner_request(state, "create-marker", name=name, slug=slug)
     if marker.get("slug") != slug or not marker.get("id"):
@@ -162,7 +162,7 @@ def step_verify_offhost_backup(state: State):
 
 
 def step_state_change(state: State):
-    slug = "vps-sim-backup-after-" + secrets.token_hex(8)
+    slug = "vps-sim-after-" + secrets.token_hex(8)
     name = "vps-sim backup after " + slug[-16:]
     marker = _owner_request(state, "create-marker", name=name, slug=slug)
     if marker.get("slug") != slug or not marker.get("id"):

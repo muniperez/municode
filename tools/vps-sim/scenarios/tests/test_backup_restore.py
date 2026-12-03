@@ -60,6 +60,21 @@ class BackupRestoreTests(unittest.TestCase):
         self.assertIn("--bundle-dir " + seed_deploy.BUNDLE_DIR, command)
         self.assertIn("--trust local-build", command)
 
+    def test_api_marker_slugs_match_owner_helper_contract(self):
+        requests = []
+
+        def create_marker(state, action, *, name=None, slug):
+            requests.append((action, name, slug))
+            return {"id": "org_marker", "slug": slug}
+
+        with mock.patch.object(br, "_owner_request", side_effect=create_marker):
+            br.step_pre_restore_marker(self.state)
+            br.step_state_change(self.state)
+
+        self.assertEqual([request[0] for request in requests], ["create-marker", "create-marker"])
+        self.assertRegex(requests[0][2], r"^vps-sim-before-[a-f0-9]{16}$")
+        self.assertRegex(requests[1][2], r"^vps-sim-after-[a-f0-9]{16}$")
+
     def test_apply_requests_offhost_backup_and_uses_shared_guard(self):
         self.state.deploy["operation_id"] = "deploy-123"
         self.state.deploy["approval"] = "d" * 64
