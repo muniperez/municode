@@ -20,6 +20,8 @@ def main():
         lima_seed.wait_for_authenticated_pin(home, instance, state)
         login_user = lima_seed.driver_user((state / "user-data").read_bytes())
         login_args = ["-l", login_user] if login_user == "root" else []
+        if login_user == "root":
+            lima_seed.wait_for_final_enrollment(home, instance, state, timeout=160)
         argv = [
             "/usr/bin/ssh", "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=" + str(state / "known_hosts"),

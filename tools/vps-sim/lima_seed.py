@@ -245,6 +245,14 @@ if final or not done.exists():
     if final:
         body["phase"] = "final"
     payload = (json.dumps(body) + "\\n").encode("ascii")
+    if final and {root_access_enabled!r}:
+        ready = pathlib.Path("/var/lib/municode-vps-sim/root-ssh-key-ready")
+        for attempt in range(600):
+            if ready.is_file():
+                break
+            time.sleep(1)
+        else:
+            raise SystemExit(1)
     for attempt in range(600 if final else 90):
         try:
             with socket.create_connection(("host.lima.internal", {port}), timeout=2) as connection:
@@ -258,13 +266,13 @@ if final or not done.exists():
     else:
         raise SystemExit(1)
 """.format(protocol=PROTOCOL, run_id=run_id, instance=instance, secret=secret.hex(), port=port,
-           tag=create_tag(secret))
+           tag=create_tag(secret), root_access_enabled=login_user == "root")
     root_access = ""
     if login_user == "root":
         root_access = """\
 systemd-run --quiet --no-block --collect --unit=municode-lima-root-ssh-access \\
     --property=After=cloud-final.service --property=Requires=cloud-final.service \\
-    /bin/sh -c 'key="$(printf %s "{root_key}" | base64 -d)"; install -d -m 700 -o root -g root /root/.ssh; touch /root/.ssh/authorized_keys; grep -Fqx -- "$key" /root/.ssh/authorized_keys || printf "%s\\n" "$key" >> /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys'
+    /bin/sh -c 'key="$(printf %s "{root_key}" | base64 -d)"; install -d -m 700 -o root -g root /root/.ssh; touch /root/.ssh/authorized_keys; grep -Fqx -- "$key" /root/.ssh/authorized_keys || printf "%s\\n" "$key" >> /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys; printf ready > /var/lib/municode-vps-sim/root-ssh-key-ready; chmod 600 /var/lib/municode-vps-sim/root-ssh-key-ready'
 """.format(root_key=public_key)
     boot_script = """\
 #!/bin/sh

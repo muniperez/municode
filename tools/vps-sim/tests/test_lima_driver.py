@@ -2060,6 +2060,9 @@ class LimaSeedTests(unittest.TestCase):
         self.assertIn(encoded_key, boot)
         self.assertIn("--property=Requires=cloud-final.service", boot)
         self.assertIn("/root/.ssh/authorized_keys", boot)
+        self.assertIn("root-ssh-key-ready", boot)
+        enrollment = hook.split("<<'MUNICODE_ENROLL_EOF'\n", 1)[1].split("MUNICODE_ENROLL_EOF", 1)[0]
+        self.assertIn("if final and True:", enrollment)
         self.assertIn("/home/{}/.ssh/authorized_keys".format(lima_seed.USER), hook)
 
     def test_prepare_iso_passes_the_recorded_test_root_into_vendor_data(self):
@@ -2229,10 +2232,12 @@ class LimaSeedTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(sys, "argv", argv), \
              mock.patch.object(lima_ssh_wrapper.lima_seed, "wait_for_authenticated_pin"), \
+             mock.patch.object(lima_ssh_wrapper.lima_seed, "wait_for_final_enrollment") as wait_final, \
              mock.patch.object(lima_ssh_wrapper.os, "execv") as execute:
             lima_ssh_wrapper.main()
         executed = execute.call_args.args[1]
         self.assertEqual("root", executed[executed.index("-l") + 1])
+        wait_final.assert_called_once_with(self.base, self.instance_id, state, timeout=160)
 
     def test_proof_is_bound_to_run_instance_and_key(self):
         first = lima_seed.proof(self.secret, self.run_id, self.instance_id, public_key(1))
