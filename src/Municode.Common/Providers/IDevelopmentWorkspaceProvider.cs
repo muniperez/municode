@@ -1,6 +1,29 @@
 namespace Municode.Common.Providers;
 
-public sealed record WorkspaceCloudAction(string Resource, string Id, string Status);
+public sealed record WorkspaceCloudAction(
+    string Resource, string Id, string Status, string? ErrorCode = null, string? FailureType = null);
+
+public static class WorkspaceProviderDiagnostics
+{
+    private static readonly HashSet<string> ActionErrorCodes = new(StringComparer.Ordinal)
+    {
+        "action_failed", "driver_error", "invalid_input", "locked", "not_found",
+        "resource_in_use", "server_error", "unsupported_operation", "volume_busy"
+    };
+
+    private static readonly HashSet<string> FailureTypes = new(StringComparer.Ordinal)
+    {
+        "driver_error", "lima_address_unavailable", "lima_cleanup_required", "lima_driver_error",
+        "lima_inspect_failed", "lima_ownership", "lima_process_failed", "lima_process_start_failed",
+        "lima_process_timeout", "lima_snapshot_unavailable", "lima_unsupported", "os_error", "unexpected"
+    };
+
+    public static string? SafeActionErrorCode(string? code) =>
+        code is null ? null : ActionErrorCodes.Contains(code) ? code : "other";
+
+    public static string? SafeFailureType(string? type) =>
+        type is null ? null : FailureTypes.Contains(type) ? type : "other";
+}
 
 public sealed record WorkspaceCloudServer(
     string Id, string Name, string Status, string Region, string Sku, string ImageId,

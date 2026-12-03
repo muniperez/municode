@@ -260,8 +260,19 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
     private static Dictionary<string, string> WorkspaceLabels(JsonElement value) =>
         value.TryGetProperty("labels", out var labels) ? labels.Deserialize<Dictionary<string, string>>() ?? [] : [];
 
-    private static WorkspaceCloudAction ReadWorkspaceAction(string resource, JsonElement value) =>
-        new(resource, NumericJsonId(value.GetProperty("id")), value.GetProperty("status").GetString()!);
+    private static WorkspaceCloudAction ReadWorkspaceAction(string resource, JsonElement value)
+    {
+        var status = value.GetProperty("status").GetString()!;
+        string? errorCode = null, failureType = null;
+        if (status == "error" && value.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
+        {
+            errorCode = error.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String
+                ? WorkspaceProviderDiagnostics.SafeActionErrorCode(code.GetString()) : null;
+            failureType = error.TryGetProperty("failure_type", out var type) && type.ValueKind == JsonValueKind.String
+                ? WorkspaceProviderDiagnostics.SafeFailureType(type.GetString()) : null;
+        }
+        return new(resource, NumericJsonId(value.GetProperty("id")), status, errorCode, failureType);
+    }
 
     private static WorkspaceCloudServer ReadWorkspaceServer(JsonElement value)
     {

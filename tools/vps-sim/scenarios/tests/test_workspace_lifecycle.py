@@ -155,12 +155,16 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         summary = {
             "available": True, "operation_kind": "start", "step": "allocate",
             "exception_type": "HttpRequestException", "http_status": "502",
+            "failure_site": "provider_action_failed", "provider_action_status": "error",
+            "provider_action_error_code": "action_failed", "provider_failure_type": "lima_process_timeout",
             "token": "must-not-appear",
         }
         with mock.patch.object(lifecycle, "_target_ssh", return_value=json.dumps(summary)) as ssh:
             result = lifecycle._worker_failure_diagnostic(state)
 
-        self.assertEqual("worker start step allocate: HttpRequestException (HTTP 502)", result)
+        self.assertEqual(
+            "worker start step allocate: HttpRequestException (provider_action_failed); "
+            "provider action error action_failed (lima_process_timeout) (HTTP 502)", result)
         self.assertNotIn("must-not-appear", result)
         self.assertIn('"docker", "logs"', ssh.call_args.args[1])
 
@@ -169,6 +173,8 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         summary = {
             "available": True, "operation_kind": "start", "step": "allocate",
             "exception_type": "HttpRequestException\nsecret", "http_status": "502",
+            "failure_site": "provider_action_failed", "provider_action_status": "error",
+            "provider_action_error_code": "secret-provider-code", "provider_failure_type": "secret-lima-type",
         }
         with mock.patch.object(lifecycle, "_target_ssh", return_value=json.dumps(summary)):
             self.assertEqual("worker failure details unavailable",
@@ -177,15 +183,19 @@ class WorkspaceLifecycleTests(unittest.TestCase):
     def test_worker_log_filter_emits_only_sanitized_failure_fields(self):
         output = io.StringIO()
         log_line = json.dumps({
-            "Message": "Workspace operation op_secret failed; credential=never-print",
+            "Message": "Workspace operation op_secret failed; credential=never-print; user-data=secret",
             "State": {
                 "{OriginalFormat}": (
-                    "Workspace operation {OperationId} ({OperationKind}) failed at step {Step}; "
-                    "exception type {ExceptionType}; HTTP status {HttpStatusCode}. Reconciliation is required."
+                    "Workspace operation ({OperationKind}) failed at step {Step}; "
+                    "exception type {ExceptionType}; HTTP status {HttpStatusCode}; failure site {FailureSite}; "
+                    "provider action status {ProviderActionStatus}; provider action error code "
+                    "{ProviderActionErrorCode}; provider failure type {ProviderFailureType}. Reconciliation is required."
                 ),
-                "OperationId": "op_secret", "OperationKind": "start", "Step": "allocate",
+                "OperationId": "op_secret", "OperationKind": "start", "Step": "server-ready",
                 "ExceptionType": "HttpRequestException", "HttpStatusCode": 502,
-                "credential": "never-print",
+                "FailureSite": "provider_action_failed", "ProviderActionStatus": "error",
+                "ProviderActionErrorCode": "action_failed", "ProviderFailureType": "lima_process_timeout",
+                "credential": "never-print", "userData": "secret",
             },
         })
         calls = [
@@ -200,11 +210,46 @@ class WorkspaceLifecycleTests(unittest.TestCase):
 
         result = json.loads(output.getvalue())
         self.assertEqual({
-            "available": True, "operation_kind": "start", "step": "allocate",
+            "available": True, "operation_kind": "start", "step": "server-ready",
             "exception_type": "HttpRequestException", "http_status": "502",
+            "failure_site": "provider_action_failed", "provider_action_status": "error",
+            "provider_action_error_code": "action_failed", "provider_failure_type": "lima_process_timeout",
         }, result)
         self.assertNotIn("op_secret", output.getvalue())
         self.assertNotIn("credential", output.getvalue())
+        self.assertNotIn("user-data", output.getvalue())
+        self.assertNotIn("secret", output.getvalue())
+
+    def test_worker_log_filter_rejects_unallowlisted_diagnostic_values(self):
+        output = io.StringIO()
+        log_line = json.dumps({
+            "State": {
+                "{OriginalFormat}": (
+                    "Workspace operation ({OperationKind}) failed at step {Step}; "
+                    "exception type {ExceptionType}; HTTP status {HttpStatusCode}; failure site {FailureSite}; "
+                    "provider action status {ProviderActionStatus}; provider action error code "
+                    "{ProviderActionErrorCode}; provider failure type {ProviderFailureType}. Reconciliation is required."
+                ),
+                "OperationKind": "start", "Step": "server-ready",
+                "ExceptionType": "WorkspaceOperationFailureException", "HttpStatusCode": None,
+                "FailureSite": "server_absent", "ProviderActionStatus": "error",
+                "ProviderActionErrorCode": "private-token", "ProviderFailureType": "private-key",
+            },
+        })
+        calls = [
+            SimpleNamespace(returncode=0, stdout="worker-id\n", stderr=""),
+            SimpleNamespace(returncode=0, stdout=log_line + "\n", stderr=""),
+        ]
+        with mock.patch("subprocess.run", side_effect=calls), mock.patch("sys.stdout", output):
+            try:
+                exec(compile(lifecycle._WORKER_FAILURE_LOG, "<worker-log-filter>", "exec"), {})
+            except SystemExit as exit_error:
+                self.assertEqual(0, exit_error.code)
+
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["available"])
+        self.assertNotIn("private-token", output.getvalue())
+        self.assertNotIn("private-key", output.getvalue())
 
 
 if __name__ == "__main__":

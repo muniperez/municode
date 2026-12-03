@@ -51,6 +51,14 @@ class ProcessTimeout(DriverError):
     pass
 
 
+class ProcessFailed(DriverError):
+    pass
+
+
+class ProcessStartFailed(DriverError):
+    pass
+
+
 class OwnershipError(DriverError):
     pass
 
@@ -75,6 +83,34 @@ class SnapshotUnavailable(DriverError):
     pass
 
 
+def _create_failure_type(error):
+    """Return a fixed diagnostic category; never serialize exception text or arbitrary class names."""
+    chain = []
+    current = error
+    while current is not None:
+        chain.append(current)
+        current = current.__cause__
+    if any(isinstance(item, (ProcessTimeout, subprocess.TimeoutExpired)) for item in chain):
+        return "lima_process_timeout"
+    if any(isinstance(item, ProcessFailed) for item in chain):
+        return "lima_process_failed"
+    if any(isinstance(item, ProcessStartFailed) for item in chain):
+        return "lima_process_start_failed"
+    if any(isinstance(item, AddressUnavailable) for item in chain):
+        return "lima_address_unavailable"
+    if any(isinstance(item, SnapshotUnavailable) for item in chain):
+        return "lima_snapshot_unavailable"
+    if any(isinstance(item, OwnershipError) for item in chain):
+        return "lima_ownership"
+    if any(isinstance(item, UnsupportedFeature) for item in chain):
+        return "lima_unsupported"
+    if any(isinstance(item, CleanupRequired) for item in chain):
+        return "lima_cleanup_required"
+    if any(isinstance(item, OSError) for item in chain):
+        return "lima_process_start_failed"
+    return "lima_driver_error" if isinstance(error, DriverError) else "unexpected"
+
+
 class ProcessRunner:
     def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
         operation = Path(str(argv[0])).name
@@ -89,9 +125,9 @@ class ProcessRunner:
         except subprocess.TimeoutExpired as exc:
             raise ProcessTimeout("{} timed out".format(operation)) from exc
         except OSError as exc:
-            raise DriverError("{} could not be started".format(operation)) from exc
+            raise ProcessStartFailed("{} could not be started".format(operation)) from exc
         if result.returncode not in allowed:
-            raise DriverError("{} failed (exit {})".format(operation, result.returncode))
+            raise ProcessFailed("{} failed (exit {})".format(operation, result.returncode))
         return result.stdout
 
 
@@ -1310,27 +1346,33 @@ class LimaVmDriver:
                     snapshot_id=request.snapshot_id, ipv4=request.ipv4,
                 )
             except AddressUnavailable as exc:
-                raise vm_contract.DriverError("address_unavailable") from exc
+                raise vm_contract.DriverError("address_unavailable", failure_type=_create_failure_type(exc)) from exc
             except SnapshotUnavailable as exc:
-                raise vm_contract.DriverError("snapshot_unavailable") from exc
+                raise vm_contract.DriverError("snapshot_unavailable", failure_type=_create_failure_type(exc)) from exc
             except AlreadyExists as exc:
-                raise vm_contract.DriverError("already_exists", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "already_exists", outcome_unknown=True, failure_type=_create_failure_type(exc)) from exc
             except CleanupRequired as exc:
-                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc)) from exc
             except OwnershipError as exc:
-                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc)) from exc
             except UnsupportedFeature as exc:
-                raise vm_contract.DriverError("unsupported") from exc
+                raise vm_contract.DriverError("unsupported", failure_type=_create_failure_type(exc)) from exc
             except (DriverError, UnicodeError) as exc:
-                raise vm_contract.DriverError("create_failed") from exc
+                raise vm_contract.DriverError("create_failed", failure_type=_create_failure_type(exc)) from exc
             except Exception as exc:
-                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc)) from exc
             expected = vm_contract.VmInfo(request.server_id, "running", info["ipv4"])
             try:
                 if self.inspect(request.server_id) != expected:
                     raise DriverError("Created VM is not immediately inspectable")
             except Exception as exc:
-                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "create_unresolved", outcome_unknown=True,
+                    failure_type="lima_inspect_failed") from exc
             return expected
 
     BOOTING = ("allocating", "creating", "starting")

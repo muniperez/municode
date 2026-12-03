@@ -926,12 +926,14 @@ class LimaDriverTests(unittest.TestCase):
         with self.assertRaises(vm_contract.DriverError) as definite:
             adapter.create(request)
         self.assertFalse(definite.exception.outcome_unknown)
+        self.assertEqual("lima_driver_error", definite.exception.failure_type)
         self.assertIsNone(adapter.inspect(4))
 
         self.runner.fail = "create-timeout-absent"
         with self.assertRaises(vm_contract.DriverError) as uncertain:
             adapter.create(request)
         self.assertTrue(uncertain.exception.outcome_unknown)
+        self.assertEqual("lima_process_timeout", uncertain.exception.failure_type)
         with self.assertRaises(vm_contract.DriverError):
             adapter.inspect(4)
         with self.assertRaises(vm_contract.DriverError):

@@ -4,6 +4,7 @@ using System.Text.Json;
 using Municode.Common.Providers;
 using Municode.Common.Providers.Common;
 using Municode.Common.Providers.DigitalOcean;
+using Municode.Common.Providers.Hetzner;
 using Municode.Common.Providers.Vultr;
 
 namespace Municode.Tests;
@@ -28,6 +29,29 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
     private static VultrClient Vultr(TestHttpMessageHandler handler) =>
         new(new HttpClient(handler) { BaseAddress = new Uri("https://api.vultr.com/v2/") },
             new VultrOptions { ApiKey = "provider-secret" });
+
+    [Fact]
+    public async Task HetznerActionFailureOnlyExposesAllowlistedCodes()
+    {
+        var handler = new TestHttpMessageHandler();
+        handler.QueueJsonResponse("""{"action":{"id":701,"status":"error","error":{"code":"action_failed","failure_type":"lima_process_timeout","message":"provider-secret enrollment-secret user-data"}}}""");
+        handler.QueueJsonResponse("""{"action":{"id":702,"status":"error","error":{"code":"provider-secret","failure_type":"enrollment-secret","message":"user-data"}}}""");
+        var client = new HetznerClient(
+            new HttpClient(handler) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") },
+            new HetznerOptions { ApiToken = "provider-secret" });
+
+        var known = await client.GetWorkspaceActionAsync("servers", "701", default);
+        var unknown = await client.GetWorkspaceActionAsync("servers", "702", default);
+
+        Assert.Equal(("error", "action_failed", "lima_process_timeout"),
+            (known.Status, known.ErrorCode, known.FailureType));
+        Assert.Equal(("error", "other", "other"),
+            (unknown.Status, unknown.ErrorCode, unknown.FailureType));
+        var diagnostics = known.ToString() + unknown.ToString();
+        Assert.DoesNotContain("provider-secret", diagnostics);
+        Assert.DoesNotContain("enrollment-secret", diagnostics);
+        Assert.DoesNotContain("user-data", diagnostics);
+    }
 
     private static string Tags(IReadOnlyDictionary<string, string> labels, params string[] extra) =>
         JsonSerializer.Serialize(labels.Select(p => $"muw:{p.Key}:{p.Value}").Concat(extra));

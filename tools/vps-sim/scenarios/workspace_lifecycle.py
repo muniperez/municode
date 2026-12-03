@@ -184,30 +184,67 @@ _WORKER_FAILURE_LOG = r"""
 import json, re, subprocess
 
 template = (
-    "Workspace operation {OperationId} ({OperationKind}) failed at step {Step}; "
-    "exception type {ExceptionType}; HTTP status {HttpStatusCode}. Reconciliation is required."
+    "Workspace operation ({OperationKind}) failed at step {Step}; "
+    "exception type {ExceptionType}; HTTP status {HttpStatusCode}; failure site {FailureSite}; "
+    "provider action status {ProviderActionStatus}; provider action error code {ProviderActionErrorCode}; "
+    "provider failure type {ProviderFailureType}. Reconciliation is required."
 )
 pattern = re.compile(
-    r"Workspace operation [A-Za-z0-9_-]+ \((start|stop|resume-local)\) failed at step "
+    r"Workspace operation \((start|stop|resume-local)\) failed at step "
     r"([A-Za-z0-9_-]+); exception type ([A-Za-z0-9_.+`]+); HTTP status "
-    r"(?:([1-5][0-9]{2})|<null>|\(null\)|null)?\. Reconciliation is required\."
+    r"(?:([1-5][0-9]{2})|<null>|\(null\)|null)?; failure site ([A-Za-z0-9_-]+); "
+    r"provider action status (error|running|success|<null>|\(null\)|null); "
+    r"provider action error code ([A-Za-z0-9_-]+|<null>|\(null\)|null); "
+    r"provider failure type ([A-Za-z0-9_-]+|<null>|\(null\)|null)\. Reconciliation is required\."
 )
 allowed_kinds = {"start", "stop", "resume-local"}
-field_pattern = re.compile(r"[A-Za-z0-9_.+`-]{1,128}")
+allowed_exception_types = {
+    "ArgumentException", "Exception", "HttpRequestException", "InvalidOperationException",
+    "JsonException", "KeyNotFoundException", "TimeoutException", "WorkspaceOperationFailureException",
+}
+allowed_failure_sites = {
+    "primary_ip_invariant", "provider_action_failed", "server_absent",
+    "server_ownership_mismatch", "server_placement_mismatch", "unclassified",
+}
+allowed_action_statuses = {"error", "running", "success"}
+allowed_action_error_codes = {
+    "action_failed", "driver_error", "invalid_input", "locked", "not_found", "other",
+    "resource_in_use", "server_error", "unsupported_operation", "volume_busy",
+}
+allowed_failure_types = {
+    "driver_error", "lima_address_unavailable", "lima_cleanup_required", "lima_driver_error",
+    "lima_inspect_failed", "lima_ownership", "lima_process_failed", "lima_process_start_failed",
+    "lima_process_timeout", "lima_snapshot_unavailable", "lima_unsupported", "os_error",
+    "other", "unexpected",
+}
 
-def summary(kind, step, exception_type, http_status):
-    if kind not in allowed_kinds or not isinstance(step, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", step):
+def summary(kind, step, exception_type, http_status, failure_site, action_status, action_error_code, failure_type):
+    if (not isinstance(kind, str) or kind not in allowed_kinds
+            or not isinstance(step, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", step)):
         return None
-    if not isinstance(exception_type, str) or not field_pattern.fullmatch(exception_type):
+    if (not isinstance(exception_type, str) or exception_type not in allowed_exception_types
+            or not isinstance(failure_site, str) or failure_site not in allowed_failure_sites):
         return None
     if http_status is not None and (not isinstance(http_status, (str, int))
                                     or not re.fullmatch(r"[1-5][0-9]{2}", str(http_status))):
+        return None
+    if action_status is not None and (not isinstance(action_status, str) or action_status not in allowed_action_statuses):
+        return None
+    if (action_error_code is not None
+            and (not isinstance(action_error_code, str) or action_error_code not in allowed_action_error_codes)):
+        return None
+    if failure_type is not None and (not isinstance(failure_type, str) or failure_type not in allowed_failure_types):
         return None
     return {
         "available": True, "operation_kind": kind, "step": step,
         "exception_type": exception_type,
         "http_status": None if http_status is None else str(http_status),
+        "failure_site": failure_site, "provider_action_status": action_status,
+        "provider_action_error_code": action_error_code, "provider_failure_type": failure_type,
     }
+
+def nullable(value):
+    return None if value in (None, "null", "<null>", "(null)") else value
 
 def emit_unavailable(reason):
     print(json.dumps({"available": False, "reason": reason}, separators=(",", ":")))
@@ -244,6 +281,9 @@ for service_id in service_ids:
                 details = summary(
                     properties.get("OperationKind"), properties.get("Step"),
                     properties.get("ExceptionType"), properties.get("HttpStatusCode"),
+                    properties.get("FailureSite"), nullable(properties.get("ProviderActionStatus")),
+                    nullable(properties.get("ProviderActionErrorCode")),
+                    nullable(properties.get("ProviderFailureType")),
                 )
                 if details:
                     print(json.dumps(details, separators=(",", ":")))
@@ -255,8 +295,10 @@ for service_id in service_ids:
         for message in messages:
             match = pattern.search(message)
             if match:
-                kind, step, exception_type, http_status = match.groups()
-                details = summary(kind, step, exception_type, http_status)
+                (kind, step, exception_type, http_status, failure_site, action_status,
+                 action_error_code, failure_type) = match.groups()
+                details = summary(kind, step, exception_type, http_status, failure_site,
+                                  nullable(action_status), nullable(action_error_code), nullable(failure_type))
                 if details:
                     print(json.dumps(details, separators=(",", ":")))
                     raise SystemExit(0)
@@ -299,18 +341,47 @@ def _worker_failure_diagnostic(state: WorkspaceLifecycleState) -> str:
         }
         return ("worker failure details unavailable ({})".format(reason)
                 if reason in allowed_reasons else "worker failure details unavailable")
-    kind, step, exception_type = (summary.get(key) for key in
-                                  ("operation_kind", "step", "exception_type"))
+    kind, step, exception_type, failure_site = (summary.get(key) for key in
+                                                ("operation_kind", "step", "exception_type", "failure_site"))
     if (kind not in ("start", "stop", "resume-local")
             or not isinstance(step, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", step)
-            or not isinstance(exception_type, str)
-            or not re.fullmatch(r"[A-Za-z0-9_.+`]{1,128}", exception_type)):
+            or not isinstance(exception_type, str) or exception_type not in {
+                "ArgumentException", "Exception", "HttpRequestException", "InvalidOperationException",
+                "JsonException", "KeyNotFoundException", "TimeoutException", "WorkspaceOperationFailureException",
+            }
+            or not isinstance(failure_site, str) or failure_site not in {
+                "primary_ip_invariant", "provider_action_failed", "server_absent",
+                "server_ownership_mismatch", "server_placement_mismatch", "unclassified",
+            }):
         return "worker failure details unavailable"
     status = summary.get("http_status")
     if status is not None and (not isinstance(status, str) or not re.fullmatch(r"[1-5][0-9]{2}", status)):
         return "worker failure details unavailable"
+    action_status = summary.get("provider_action_status")
+    action_error_code = summary.get("provider_action_error_code")
+    failure_type = summary.get("provider_failure_type")
+    if action_status is not None and (not isinstance(action_status, str)
+                                      or action_status not in ("error", "running", "success")):
+        return "worker failure details unavailable"
+    if action_error_code is not None and (not isinstance(action_error_code, str) or action_error_code not in {
+        None, "action_failed", "driver_error", "invalid_input", "locked", "not_found", "other",
+        "resource_in_use", "server_error", "unsupported_operation", "volume_busy",
+    }):
+        return "worker failure details unavailable"
+    if failure_type is not None and (not isinstance(failure_type, str) or failure_type not in {
+        None, "driver_error", "lima_address_unavailable", "lima_cleanup_required", "lima_driver_error",
+        "lima_inspect_failed", "lima_ownership", "lima_process_failed", "lima_process_start_failed",
+        "lima_process_timeout", "lima_snapshot_unavailable", "lima_unsupported", "os_error", "other",
+        "unexpected",
+    }):
+        return "worker failure details unavailable"
+    detail = "worker {} step {}: {} ({})".format(kind, step, exception_type, failure_site)
+    if action_status == "error":
+        detail += "; provider action error {}".format(action_error_code or "unknown")
+        if failure_type is not None:
+            detail += " ({})".format(failure_type)
     http = " (HTTP {})".format(status) if status is not None else ""
-    return "worker {} step {}: {}{}".format(kind, step, exception_type, http)
+    return detail + http
 
 
 def step_register_workspace_provider(state: WorkspaceLifecycleState) -> Dict[str, Any]:

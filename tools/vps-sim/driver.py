@@ -34,10 +34,23 @@ class VmInfo:
 
 
 class DriverError(Exception):
-    def __init__(self, code: str, *, outcome_unknown: bool = False):
+    FAILURE_TYPES = frozenset({
+        "driver_error", "lima_address_unavailable", "lima_cleanup_required", "lima_driver_error",
+        "lima_inspect_failed", "lima_ownership", "lima_process_failed", "lima_process_start_failed",
+        "lima_process_timeout", "lima_snapshot_unavailable", "lima_unsupported", "os_error", "unexpected"
+    })
+
+    def __init__(self, code: str, *, outcome_unknown: bool = False, failure_type: Optional[str] = None):
         super().__init__(code)
         self.code = code
         self.outcome_unknown = outcome_unknown
+        self.failure_type = failure_type if failure_type in self.FAILURE_TYPES else None
+
+
+def safe_failure_type(error: BaseException) -> str:
+    if isinstance(error, DriverError):
+        return error.failure_type or "driver_error"
+    return "os_error" if isinstance(error, OSError) else "unexpected"
 
 
 PowerOperation = Literal["shutdown", "poweroff", "poweron", "reboot"]
