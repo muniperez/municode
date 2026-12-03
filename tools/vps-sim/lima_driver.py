@@ -36,6 +36,7 @@ GIB = 1024 ** 3
 MIB = 1024 ** 2
 HOST_MEMORY_RESERVE_MIB = 2048
 FINAL_ENROLLMENT_TIMEOUT = 600
+LIMA_CREATE_TIMEOUT = 900
 MAX_AGENT_LOG_BYTES = 8 * 1024 * 1024
 SERIAL_LOG_TAIL_BYTES = 256 * 1024
 MAX_LIMA_STDERR_BYTES = 4 * 1024 * 1024
@@ -925,14 +926,18 @@ class LimaRun:
             current = error
             process_failure = None
             while current is not None:
-                if isinstance(current, (ProcessFailed, ProcessTimeout)) and current.stage == "limactl_start":
+                if isinstance(current, (ProcessFailed, ProcessTimeout)) and current.stage in (
+                    "limactl_create", "limactl_start",
+                ):
                     process_failure = current
                     break
                 current = current.__cause__
             if process_failure is not None and isinstance(process_failure.stderr, bytes):
                 data, truncated = _tail_bytes(process_failure.stderr, MAX_LIMA_STDERR_BYTES)
-                _write_new(diagnostic_dir / "limactl-start.stderr", data)
-                captured["limactl-start.stderr"] = {"truncated": truncated}
+                filename = "limactl-create.stderr" if process_failure.stage == "limactl_create" \
+                    else "limactl-start.stderr"
+                _write_new(diagnostic_dir / filename, data)
+                captured[filename] = {"truncated": truncated}
 
             if captured:
                 _write_json(diagnostic_dir / "capture.json", {"files": captured})
@@ -1103,7 +1108,8 @@ class LimaRun:
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
                 try:
                     self._mutating_lima(
-                        ["create", "--tty=false", "--name", instance, str(state / "lima.yaml")], timeout=300)
+                        ["create", "--tty=false", "--name", instance, str(state / "lima.yaml")],
+                        timeout=LIMA_CREATE_TIMEOUT)
                     create_finished = True
                 except ProcessTimeout:
                     raise

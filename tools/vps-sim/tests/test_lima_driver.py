@@ -109,7 +109,8 @@ class FakeRunner:
         if args[1] == "create":
             instance = args[args.index("--name") + 1]
             if self.fail == "create-timeout-absent":
-                raise driver.ProcessTimeout("create timed out")
+                raise driver.ProcessTimeout("create timed out", stage="limactl_create",
+                                            stderr=b"failed to download image")
             if self.fail == "create-fail-absent":
                 raise driver.DriverError("create failed")
             (home / instance).mkdir()
@@ -120,7 +121,8 @@ class FakeRunner:
             (home / "_config").mkdir(exist_ok=True)
             (home / "_config" / "user.pub").write_text(public_key(1))
             if self.fail == "create-timeout":
-                raise driver.ProcessTimeout("create timed out")
+                raise driver.ProcessTimeout("create timed out", stage="limactl_create",
+                                            stderr=b"failed to download image")
             if self.fail == "create":
                 raise driver.DriverError("create failed")
             return b""
@@ -1011,6 +1013,29 @@ class LimaDriverTests(unittest.TestCase):
         instance = diagnostic_dir.name[:5]
         self.assertFalse((run.home / instance).exists())
         self.assertFalse((run.home / ".s" / instance).exists())
+
+    def test_failed_lima_create_preserves_private_stderr_and_uses_long_download_timeout(self):
+        context, _ = self.harness_context()
+        run = driver.LimaRun.from_context(
+            context, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        self.runner.fail = "create-timeout"
+        with mock.patch.object(run, "_mutating_lima", wraps=run._mutating_lima) as mutating:
+            with self.assertRaises(vm_contract.DriverError):
+                adapter.create(request)
+        create_call = next(call for call in mutating.call_args_list if call.args[0][0] == "create")
+        self.assertEqual(driver.LIMA_CREATE_TIMEOUT, create_call.kwargs["timeout"])
+        diagnostic_dirs = list((Path(context.run_dir) / "lima-failure").glob("*"))
+        diagnostic_dir, = diagnostic_dirs
+        self.assertEqual(b"failed to download image",
+                         (diagnostic_dir / "limactl-create.stderr").read_bytes())
+        self.assertEqual(0o600, (diagnostic_dir / "limactl-create.stderr").stat().st_mode & 0o777)
+        self.runner.fail = None
+        (run.home / ".operation.json").unlink()
+        adapter.delete(4)
 
     def test_failure_classifier_covers_likely_lima_start_causes(self):
         cases = (

@@ -37,6 +37,8 @@ Its `.local/artifacts/` must be git-ignored; the harness checks this with
 The Lima driver checks available host memory before each VM create and requires
 the requested guest memory plus a 2 GiB reserve for macOS. A low-memory create
 fails before Lima starts and reports only the `insufficient_memory` category.
+The first Lima image download can take several minutes; `limactl create` has a
+15-minute timeout.
 The workspace-lifecycle scenario defaults to a 4096 MiB local Lima cap for
 catalog `cax21` (8192 MiB); override it with `--workspace-memory-mib` or
 `VPS_SIM_WORKSPACE_MEMORY_MIB` (2048-8192). The provider catalog remains
