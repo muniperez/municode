@@ -148,8 +148,15 @@ class UpgradeRollbackTests(unittest.TestCase):
         args = SimpleNamespace(mode="supervise", state_dir=str(state_dir), guard_id="a" * 32,
                                deploy_id="deploy-123", cli=str(cli_path), instance="api.example.com",
                                expected_revision="b" * 40, expected_action="apply", expected_phase="committed",
-                               wait_timeout=5)
-        deploy_op._supervise(args, operation_dir)
+                               wait_timeout=5, stop_unit=False)
+
+        def interrupt_client(_args, process):
+            process.kill()
+            process.wait(timeout=5)
+            return "active", True, False
+
+        with mock.patch.object(deploy_op, "_wait_for_active_unit", side_effect=interrupt_client):
+            deploy_op._supervise(args, operation_dir)
         report = json.loads((operation_dir / "done.json").read_text())
         self.assertEqual(report["receipt"]["outcome"], "succeeded")
         self.assertTrue(report["interrupted_client"])

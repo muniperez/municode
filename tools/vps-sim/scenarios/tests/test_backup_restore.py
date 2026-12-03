@@ -37,13 +37,44 @@ class BackupRestoreTests(unittest.TestCase):
         names = [step.name for step in steps]
         self.assertEqual(names[:len(seed_deploy.STEPS)], [step.name for step in seed_deploy.STEPS])
         self.assertLess(names.index("owner-bootstrap"), names.index("pre-restore-marker"))
-        self.assertEqual(br.OPTIONS, ("previous_source",))
+        self.assertEqual(br.OPTIONS, ("previous_source", "candidate_bundle"))
         self.assertLess(names.index("candidate-source"), names.index("deploy-plan"))
         self.assertLess(names.index("candidate-upload"), names.index("deploy-plan"))
         self.assertLess(names.index("apply-with-backup"), names.index("verify-offhost-backup"))
         self.assertLess(names.index("verify-offhost-backup"), names.index("state-change"))
         self.assertLess(names.index("state-change"), names.index("interrupted-restore"))
         self.assertLess(names.index("interrupted-restore"), names.index("restore-reconcile"))
+
+    def test_candidate_bundle_reuses_only_exact_candidate_release(self):
+        source = Path(self.root, "prebuilt")
+        source.mkdir()
+        (source / "release-manifest.json").write_text(json.dumps({
+            "sourceRevision": "b" * 40, "sourceDirty": False,
+            "imagePlatform": "linux/arm64", "bundle": "release.tar.gz",
+            "version": "0.0.0-local",
+        }))
+        (source / "checksums.txt").write_text("checksums\n")
+        (source / "release.tar.gz").write_bytes(b"candidate bundle")
+        self.state.prebuilt_candidate_bundle = str(source)
+        self.state.facts["candidate_revision"] = "b" * 40
+        evidence = br.step_candidate_bundle(self.state)
+        self.assertFalse(evidence["built"])
+        self.assertEqual(evidence["bundle_sha256"],
+                         hashlib.sha256(b"candidate bundle").hexdigest())
+        self.assertTrue(Path(self.state.candidate_bundle_dir, "release.tar.gz").is_file())
+        self.assertNotEqual(os.path.realpath(self.state.candidate_bundle_dir), os.path.realpath(source))
+
+        mismatch = Path(self.root, "mismatch")
+        mismatch.mkdir()
+        (mismatch / "release-manifest.json").write_text(json.dumps({
+            "sourceRevision": "c" * 40, "sourceDirty": False,
+            "imagePlatform": "linux/arm64", "bundle": "release.tar.gz",
+        }))
+        (mismatch / "checksums.txt").write_text("checksums\n")
+        (mismatch / "release.tar.gz").write_bytes(b"candidate bundle")
+        self.state.prebuilt_candidate_bundle = str(mismatch)
+        with self.assertRaisesRegex(StepFailed, "not a clean build"):
+            br.step_candidate_bundle(self.state)
 
     def test_candidate_source_must_differ_from_seeded_source(self):
         self.state.previous_root = "/previous"
@@ -176,13 +207,48 @@ class BackupRestoreTests(unittest.TestCase):
         }))
         args = SimpleNamespace(instance="cloud.vps-sim.example.com", deploy_id="deploy-123")
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), \
-                mock.patch.object(deploy_op.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+                mock.patch.object(deploy_op.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0),
+                    SimpleNamespace(returncode=0, stdout=b"inactive\n"),
+                ]) as run:
             deploy_op._stop_unit(args)
-        command = run.call_args.args[0]
+        command = run.call_args_list[0].args[0]
         self.assertIn("StrictHostKeyChecking=yes", command)
         self.assertIn("HostKeyAlias=municode-instance", command)
         self.assertIn("UserKnownHostsFile=" + str(known_hosts), command)
         self.assertEqual(command[-3:], ["systemctl", "stop", "municode-deploy-deploy-123.service"])
+        self.assertEqual(run.call_args_list[1].args[0][-6:],
+                         ["systemctl", "show", "-p", "ActiveState", "--value",
+                          "municode-deploy-deploy-123.service"])
+
+    def test_pinned_stop_unit_requires_inactive_state(self):
+        config = Path(self.root, "config")
+        instance = config / "instances" / "cloud.vps-sim.example.com"
+        instance.mkdir(parents=True)
+        identity = Path(self.root, "identity")
+        identity.write_text("identity")
+        identity.chmod(0o600)
+        known_hosts = instance / "known_hosts"
+        key = base64.b64encode(b"pinned host key").decode()
+        known_hosts.write_text("municode-instance ssh-ed25519 " + key + "\n")
+        known_hosts.chmod(0o600)
+        fingerprint = "SHA256:" + base64.b64encode(
+            hashlib.sha256(b"pinned host key").digest()).decode().rstrip("=")
+        (instance / "instance.json").write_text(json.dumps({
+            "ssh": {
+                "destination": "root@192.168.5.10",
+                "identityFile": str(identity),
+                "hostFingerprint": fingerprint,
+            },
+        }))
+        args = SimpleNamespace(instance="cloud.vps-sim.example.com", deploy_id="deploy-123")
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}), \
+                mock.patch.object(deploy_op.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0),
+                    SimpleNamespace(returncode=0, stdout=b"active\n"),
+                ]):
+            with self.assertRaisesRegex(RuntimeError, "did not stop"):
+                deploy_op._stop_unit(args)
 
     def test_pinned_stop_unit_rejects_host_key_not_matching_instance_record(self):
         config = Path(self.root, "config")
@@ -208,6 +274,78 @@ class BackupRestoreTests(unittest.TestCase):
                 mock.patch.object(deploy_op.subprocess, "run") as run:
             with self.assertRaisesRegex(RuntimeError, "does not match the recorded pin"):
                 deploy_op._stop_unit(args)
+        run.assert_not_called()
+
+    def test_completed_restore_reconciliation_requires_resume_and_clear_status(self):
+        guard_id = "a" * 32
+        operation_id = "deploy-123"
+        parsed = deploy_op._parse([
+            "reconcile", "--state-dir", self.root, "--guard-id", guard_id,
+            "--deploy-id", operation_id, "--cli", "/fake/municode",
+            "--instance", "cloud.vps-sim.example.com", "--expected-revision", "a" * 40,
+            "--expected-action", "rollback", "--expected-phase", "rolled-back",
+            "--continue-file", "/run/continue",
+        ])
+        self.assertEqual(parsed.mode, "reconcile")
+        operation_dir = Path(self.root, "deploy-operations", guard_id)
+        operation_dir.mkdir(parents=True)
+        (operation_dir / "request.json").write_text(json.dumps({
+            "mode": "interrupt", "expected_action": "rollback", "expected_phase": "rolled-back",
+            "argv": ["deploy", "rollback", operation_id, "--restore-database"],
+        }))
+        status = {
+            "operation": {"execution": {"action": "rollback", "restoreDatabase": True}},
+            "hostOperation": {
+                "operationId": operation_id, "phase": "rolled-back",
+                "unit": {"activeState": "inactive"},
+            },
+            "publicVersion": {"sourceRevision": "a" * 40},
+        }
+        args = SimpleNamespace(
+            state_dir=str(operation_dir.parent), guard_id=guard_id, deploy_id=operation_id,
+            expected_action="rollback", expected_phase="rolled-back", expected_revision="a" * 40,
+            cli="/fake/municode", instance="cloud.vps-sim.example.com",
+        )
+        resume = SimpleNamespace(returncode=0, stdout=json.dumps(status).encode())
+        with mock.patch.object(deploy_op, "_status", return_value=status), \
+                mock.patch.object(deploy_op.subprocess, "run", return_value=resume) as run, \
+                mock.patch("builtins.print"):
+            deploy_op._reconcile_completed(args, operation_dir)
+        self.assertEqual(run.call_args.args[0], [args.cli, "deploy", "resume", operation_id, "--json"])
+        report = json.loads((operation_dir / "done.json").read_text())
+        self.assertEqual(report["receipt"], {
+            "schema": 1, "operation_id": guard_id, "operation": "upgrade",
+            "state": "completed", "outcome": "succeeded", "maintenance": "clear",
+        })
+        self.assertTrue(report["reconciled_after_supervisor_failure"])
+        self.assertFalse(report["interrupted_client"])
+
+    def test_completed_restore_reconciliation_rejects_running_unit(self):
+        guard_id = "a" * 32
+        operation_id = "deploy-123"
+        operation_dir = Path(self.root, "deploy-operations", guard_id)
+        operation_dir.mkdir(parents=True)
+        (operation_dir / "request.json").write_text(json.dumps({
+            "mode": "interrupt", "expected_action": "rollback", "expected_phase": "rolled-back",
+            "argv": ["deploy", "rollback", operation_id, "--restore-database"],
+        }))
+        status = {
+            "operation": {"execution": {"action": "rollback", "restoreDatabase": True}},
+            "hostOperation": {
+                "operationId": operation_id, "phase": "rolled-back",
+                "unit": {"activeState": "active"},
+            },
+            "publicVersion": {"sourceRevision": "a" * 40},
+        }
+        args = SimpleNamespace(
+            state_dir=str(operation_dir.parent), guard_id=guard_id, deploy_id=operation_id,
+            expected_action="rollback", expected_phase="rolled-back", expected_revision="a" * 40,
+            cli="/fake/municode", instance="cloud.vps-sim.example.com",
+        )
+        with mock.patch.object(deploy_op, "_status", return_value=status), \
+                mock.patch.object(deploy_op.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "does not prove"):
+                deploy_op._reconcile_completed(args, operation_dir)
         run.assert_not_called()
 
     def test_guest_interrupt_kills_rollback_client_stops_unit_then_resumes(self):
@@ -242,16 +380,37 @@ class BackupRestoreTests(unittest.TestCase):
                                instance="cloud.vps-sim.example.com", expected_revision="a" * 40,
                                expected_action="rollback", expected_phase="rolled-back", wait_timeout=5,
                                stop_unit=True)
-        with mock.patch.object(deploy_op, "_stop_unit") as stop_unit:
+        def interrupt_client(_args, process):
+            process.kill()
+            process.wait(timeout=5)
+            return "active", True, True
+
+        with mock.patch.object(deploy_op, "_wait_for_active_unit",
+                               side_effect=interrupt_client):
             deploy_op._supervise(args, operation_dir)
         report = json.loads((operation_dir / "done.json").read_text())
-        stop_unit.assert_called_once_with(args)
         self.assertEqual(report["receipt"]["outcome"], "succeeded")
         self.assertTrue(report["interrupted_client"])
         self.assertTrue(report["unit_stopped"])
         self.assertTrue(report["active_unit"]["unit_stopped"])
         self.assertEqual(report["resume_exit"], 0)
         self.assertFalse(report["unit_active"])
+
+    def test_wait_for_active_unit_kills_client_after_pinned_unit_signal(self):
+        process = deploy_op.subprocess.Popen(["/bin/sleep", "20"])
+        args = SimpleNamespace(wait_timeout=2, stop_unit=True)
+        try:
+            with mock.patch.object(deploy_op, "_unit_watch_command", return_value=[
+                    "/bin/sh", "-c", "sleep 0.1; printf 'ACTIVE:active\\n'"]), \
+                    mock.patch.object(deploy_op, "_stop_unit") as stop_unit:
+                result = deploy_op._wait_for_active_unit(args, process)
+            self.assertEqual(result, ("active", True, True))
+            self.assertEqual(process.returncode, -9)
+            stop_unit.assert_called_once_with(args)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
 
 
 if __name__ == "__main__":

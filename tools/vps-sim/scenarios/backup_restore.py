@@ -15,7 +15,7 @@ from .framework import Scenario, Step, StepFailed
 from .runner_vm import WORKDIR
 
 NAME = "backup-restore"
-OPTIONS = ("previous_source",)
+OPTIONS = ("previous_source", "candidate_bundle")
 CANDIDATE_PLATFORM = "linux/arm64"
 CANDIDATE_REMOTE = WORKDIR + "/candidate/bundle"
 OFFHOST_BACKUP = WORKDIR + "/offhost-backup"
@@ -33,6 +33,7 @@ def report_ok(report):
 
 class State(seed_deploy.SeedDeployState):
     def __init__(self, *, previous_source, **kwargs):
+        self.prebuilt_candidate_bundle = kwargs.pop("candidate_bundle", None)
         self.candidate_root = kwargs["source_root"]
         self.previous_root = previous_source
         kwargs["source_root"] = previous_source
@@ -52,26 +53,36 @@ def step_candidate_source(state: State):
 
 
 def step_candidate_bundle(state: State):
-    python = state.context.python
-    if not python:
-        raise StepFailed("no Python >= 3.11 for build_release.py; run `vps-sim doctor`")
     revision = state.facts["candidate_revision"]
-    result = state.host.run(
-        [python, "-B", os.path.join(state.candidate_root, "scripts/delivery/build_release.py"),
-         "--ref", revision, "--platform", CANDIDATE_PLATFORM],
-        env=seed_deploy._host_env(state), timeout=3600, cwd=state.candidate_root)
-    lines = result.stdout.strip().splitlines()
-    if not result.ok or not lines or not os.path.isdir(lines[-1].strip()):
-        raise StepFailed("candidate build_release.py failed (exit {}): {}".format(
-            result.returncode, seed_deploy._tail(result)))
-    output = lines[-1].strip()
-    destination = os.path.join(state.context.run_dir, "candidate-bundle", os.path.basename(output))
-    os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
-    shutil.move(output, destination)
+    if state.prebuilt_candidate_bundle:
+        output = os.path.abspath(state.prebuilt_candidate_bundle)
+        if not os.path.isdir(output):
+            raise StepFailed("prebuilt candidate bundle directory does not exist")
+        destination = os.path.join(state.context.run_dir, "candidate-bundle", os.path.basename(output))
+        os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
+        shutil.copytree(output, destination)
+        built = False
+    else:
+        python = state.context.python
+        if not python:
+            raise StepFailed("no Python >= 3.11 for build_release.py; run `vps-sim doctor`")
+        result = state.host.run(
+            [python, "-B", os.path.join(state.candidate_root, "scripts/delivery/build_release.py"),
+             "--ref", revision, "--platform", CANDIDATE_PLATFORM],
+            env=seed_deploy._host_env(state), timeout=3600, cwd=state.candidate_root)
+        lines = result.stdout.strip().splitlines()
+        if not result.ok or not lines or not os.path.isdir(lines[-1].strip()):
+            raise StepFailed("candidate build_release.py failed (exit {}): {}".format(
+                result.returncode, seed_deploy._tail(result)))
+        output = lines[-1].strip()
+        destination = os.path.join(state.context.run_dir, "candidate-bundle", os.path.basename(output))
+        os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
+        shutil.move(output, destination)
+        built = True
     report = seed_deploy.verify_bundle(destination, revision)
     state.facts["candidate_bundle_sha256"] = report["bundle_sha256"]
     state.candidate_bundle_dir = destination
-    return dict(report, directory_name=os.path.basename(destination))
+    return dict(report, built=built, directory_name=os.path.basename(destination))
 
 
 def step_candidate_upload(state: State):
