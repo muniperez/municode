@@ -39,7 +39,7 @@ DIRECTORY = "emulator"
 SECRET, IDENTITY, STATE, LOCK, LOST, LOG, LIMA_CONFIG = (
     "secret", "identity.json", "state.json", "lock", "lost.json", "service.log", "lima.json")
 LIMA_KEYS = frozenset(("schema", "checkout", "run_id", "run_dir", "lima_home", "network", "path", "limactl",
-                       "driver_run_id", "test_ca", "test_resolver"))
+                       "driver_run_id", "workspace_memory_mib", "test_ca", "test_resolver"))
 CONTROL = "/__vps-sim/supervisor"
 RUN_ID = re.compile(r"[0-9a-f]{6}\Z")
 INSTANCE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -64,6 +64,8 @@ def _lima_driver(directory: str, run_id: str):
     config = read_private_json(os.path.join(directory, LIMA_CONFIG))
     if (set(config) != LIMA_KEYS or config["schema"] != SCHEMA or config["run_id"] != run_id
             or config["network"] != "n"
+            or type(config["workspace_memory_mib"]) is not int
+            or not 2048 <= config["workspace_memory_mib"] <= 8192
             or not all(isinstance(config[key], str) and os.path.isabs(config[key])
                        for key in ("checkout", "run_dir", "lima_home", "limactl"))
             or os.path.dirname(directory) != config["run_dir"]):
@@ -78,7 +80,7 @@ def _lima_driver(directory: str, run_id: str):
                          python=sys.executable, log=log, record=recorder)
     run = lima_driver.LimaRun.attach_delegated(context, config["driver_run_id"], limactl=config["limactl"])
     _apply_lima_config(run, config)
-    return lima_driver.LimaVmDriver(run)
+    return lima_driver.LimaVmDriver(run, workspace_memory_mib=config["workspace_memory_mib"])
 
 
 def _apply_lima_config(run, config: dict) -> None:

@@ -644,6 +644,24 @@ class LimaDriverTests(unittest.TestCase):
         self.assertIsNone(recovered.inspect(37))
         resumed.close()
 
+    def test_workspace_memory_cap_scales_only_backing_cax21_vm(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run, workspace_memory_mib=4096)
+        request = vm_contract.VmCreateRequest(
+            38, "workspace-38", "cax21", "fsn1", "ubuntu-24.04", "arm", 4, 8192, 40,
+            (public_key(9),), None,
+        )
+        adapter.create(request)
+        state, = (run.home / ".s").iterdir()
+        config = json.loads((state / "lima.yaml").read_text())
+        self.assertEqual(8192, request.memory_mib)
+        self.assertEqual("4096MiB", config["memory"])
+        seed_request = vm_contract.VmCreateRequest(
+            39, "seed-39", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        self.assertEqual(4096, adapter._backing_memory_mib(seed_request))
+        run.close()
+
     def test_emulator_integration_uses_actual_driver_contract(self):
         run = self.new()
         simulator = HetznerSimulator(driver.LimaVmDriver(run), create_runner=lambda job: job())
@@ -1572,7 +1590,9 @@ class DelegatedLimaTests(unittest.TestCase):
         state_dir = os.path.join(self.context.run_dir, service.DIRECTORY)
         os.mkdir(state_dir, 0o700)
         from harness import emulator_supervisor
+        self.context.extras["workspace_memory_mib"] = 4096
         config = emulator_supervisor._lima_config(self.context, run)
+        self.assertEqual(4096, config["workspace_memory_mib"])
         service.write_private(os.path.join(state_dir, service.LIMA_CONFIG), service.encode(config), exclusive=True)
         run.delegate(lambda _config: None)
         with self.assertRaises(emulator_supervisor.SupervisorError):
@@ -1582,6 +1602,7 @@ class DelegatedLimaTests(unittest.TestCase):
                 lambda cls, *a, **k: attach(cls, *a, **dict(k, runner=self.runner,
                                                               enroller_factory=FakeEnrollment)))):
             vm_driver = service.DRIVERS["lima"](state_dir, self.context.run_id)
+        self.assertEqual(4096, vm_driver.workspace_memory_mib)
         owned = vm_driver.run
         self.assertEqual((owned.home, owned.run_id, owned.test_ca), (run.home, run.run_id, run.test_ca))
         name, ipv4 = None, None

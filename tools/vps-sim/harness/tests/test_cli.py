@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
+import argparse
 import contextlib
 import http.client
 import io
@@ -81,6 +82,15 @@ class CliTests(unittest.TestCase):
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
             code = cli.main(["--checkout", self.root] + list(argv), host=self.host)
         return code, err.getvalue()
+
+    def test_workspace_memory_override_is_bounded_and_exposed_on_run_cli(self):
+        args = cli.build_parser().parse_args(
+            ["run", "workspace-lifecycle", "--workspace-memory-mib", "6144"])
+        self.assertEqual(6144, args.workspace_memory_mib)
+        self.assertEqual(4096, cli._workspace_memory_mib("4096"))
+        for value in ("invalid", "1024", "16384"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                cli._workspace_memory_mib(value)
 
     def test_unknown_run_is_rejected_before_any_component(self):
         code, err = self.run_cli("shell", "--run-id", "abcdef")

@@ -513,6 +513,14 @@ def step_supervise_emulator(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     return {"supervised": True, "loss_detection": "EmulatorLost"}
 
 
+def step_lima_driver(state: WorkspaceLifecycleState) -> Dict[str, Any]:
+    evidence = seed_deploy.step_lima_driver(state)
+    scaling = state.context.extras.get("local-e2e resource scaling")
+    if scaling is not None:
+        evidence["local-e2e resource scaling"] = scaling
+    return evidence
+
+
 def _workspace_path(state: WorkspaceLifecycleState, workspace_id: str) -> str:
     return "/api/development-workspaces/{}?{}".format(
         urllib.parse.quote(workspace_id, safe=""),
@@ -801,6 +809,8 @@ STEPS = [
 def build(**_options) -> Scenario:
     steps = []
     for step in seed_deploy.STEPS:
+        if step.name == "lima-driver":
+            step = Step(step.name, step_lima_driver, step.requires, step.description)
         if step.name == "emulator-forward":
             steps.append(Step("supervised-emulator", step_supervise_emulator, ("upload",)))
             step = Step(step.name, step.run, step.requires + ("supervised-emulator",), step.description)

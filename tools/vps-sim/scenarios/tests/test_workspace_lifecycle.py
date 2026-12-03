@@ -53,6 +53,15 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         self.assertEqual(expected, names)
         self.assertIs(registry()["workspace-lifecycle"], lifecycle)
 
+    def test_run_report_names_local_e2e_resource_scaling(self):
+        state = make_state(self.root)
+        scaling = {"server_type": "cax21", "provider_memory_mib": 8192, "lima_memory_mib": 4096}
+        state.context.extras["local-e2e resource scaling"] = scaling
+        step = next(item.run for item in lifecycle.build().steps if item.name == "lima-driver")
+        with mock.patch.object(seed_deploy, "step_lima_driver", return_value={"network": "n"}):
+            evidence = step(state)
+        self.assertEqual(scaling, evidence["local-e2e resource scaling"])
+
     def test_api_calls_keep_the_owner_token_out_of_command_and_capture_body_on_stdin(self):
         state = make_state(self.root)
         state.runner = ApiRunner({"status": 201, "body": {"id": "provider_1"}})

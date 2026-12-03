@@ -1533,9 +1533,17 @@ class LimaRun:
 class LimaVmDriver:
     """Adapter for the emulator's VmDriver protocol; one instance per owned run."""
 
-    def __init__(self, run):
+    def __init__(self, run, *, workspace_memory_mib=8192):
+        if type(workspace_memory_mib) is not int or not 2048 <= workspace_memory_mib <= 8192:
+            raise DriverError("Workspace memory cap must be between 2048 and 8192 MiB")
         self.run = run
         self._lock = threading.RLock()
+        self.workspace_memory_mib = workspace_memory_mib
+
+    def _backing_memory_mib(self, request):
+        if request.server_type == "cax21":
+            return min(request.memory_mib, self.workspace_memory_mib)
+        return request.memory_mib
 
     @staticmethod
     def _valid_id(server_id):
@@ -1568,7 +1576,7 @@ class LimaVmDriver:
                 info = self.run.create(
                     request.name, server_id=request.server_id, user_data=request.user_data,
                     ssh_public_keys=request.ssh_public_keys, cpus=request.cpus,
-                    memory_mib=request.memory_mib, disk_gib=request.disk_gib,
+                    memory_mib=self._backing_memory_mib(request), disk_gib=request.disk_gib,
                     snapshot_id=request.snapshot_id, ipv4=request.ipv4,
                 )
             except AddressUnavailable as exc:

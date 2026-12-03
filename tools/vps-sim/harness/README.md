@@ -37,6 +37,11 @@ Its `.local/artifacts/` must be git-ignored; the harness checks this with
 The Lima driver checks available host memory before each VM create and requires
 the requested guest memory plus a 2 GiB reserve for macOS. A low-memory create
 fails before Lima starts and reports only the `insufficient_memory` category.
+The workspace-lifecycle scenario defaults to a 4096 MiB local Lima cap for
+catalog `cax21` (8192 MiB); override it with `--workspace-memory-mib` or
+`VPS_SIM_WORKSPACE_MEMORY_MIB` (2048-8192). The provider catalog remains
+unchanged, and the scenario evidence labels the adjustment `local-e2e resource
+scaling`. Seed `cax11` and the runner are not scaled.
 | checkout | owning checkout found and `.local/artifacts/` ignored |
 | socket paths | every planned Unix socket path is < 104 **bytes** (see below) |
 | disk | free space on the checkout's data volume (`/System/Volumes/Data`, not the sealed system snapshot). Fails below 20 GiB (`--min-disk-gib`). A live scenario needs about 45 GiB per catalog VM |

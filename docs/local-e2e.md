@@ -57,6 +57,15 @@ requested guest memory plus a 2 GiB host reserve. A workspace create that does
 not meet this threshold fails before invoking Lima with the sanitized
 `insufficient_memory` category.
 
+The `workspace-lifecycle` scenario applies **local-e2e resource scaling** to its
+`cax21` backing Lima VM: the emulator still advertises the catalog's 8 GiB,
+while Lima defaults to 4 GiB. Set `--workspace-memory-mib` or
+`VPS_SIM_WORKSPACE_MEMORY_MIB` to a value from 2048 through 8192 to override
+the local cap. The seed `cax11` remains at its catalog size (4 GiB); the runner
+is also unchanged. The scaling policy and catalog/backing memory values appear
+in scenario evidence. This simulator-only adapter setting does not alter
+product code or provider API data.
+
 The owning checkout's `.local/artifacts/` path must be no more than 69 bytes
 for Lima's Unix-socket limit. Check before starting:
 
