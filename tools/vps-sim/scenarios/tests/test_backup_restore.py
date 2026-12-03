@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from scenarios import backup_restore as br, deploy_interrupt, registry, seed_deploy
+from scenarios.framework import StepFailed
 from scenarios.guest import deploy_op
 from scenarios.tests.test_scenarios import CommandResult, FakeRunner, make_state
 
@@ -36,17 +37,35 @@ class BackupRestoreTests(unittest.TestCase):
         names = [step.name for step in steps]
         self.assertEqual(names[:len(seed_deploy.STEPS)], [step.name for step in seed_deploy.STEPS])
         self.assertLess(names.index("owner-bootstrap"), names.index("pre-restore-marker"))
+        self.assertEqual(br.OPTIONS, ("previous_source",))
+        self.assertLess(names.index("candidate-source"), names.index("deploy-plan"))
+        self.assertLess(names.index("candidate-upload"), names.index("deploy-plan"))
         self.assertLess(names.index("apply-with-backup"), names.index("verify-offhost-backup"))
         self.assertLess(names.index("verify-offhost-backup"), names.index("state-change"))
         self.assertLess(names.index("state-change"), names.index("interrupted-restore"))
         self.assertLess(names.index("interrupted-restore"), names.index("restore-reconcile"))
 
-    def test_deploy_plan_reuses_the_seeded_local_build(self):
+    def test_candidate_source_must_differ_from_seeded_source(self):
+        self.state.previous_root = "/previous"
+        self.state.candidate_root = "/candidate"
+        self.state.facts["source_revision"] = "a" * 40
+        with mock.patch.object(seed_deploy, "clean_revision", return_value="b" * 40) as clean:
+            evidence = br.step_candidate_source(self.state)
+        clean.assert_called_once_with(self.state, "/candidate")
+        self.assertEqual(evidence, {"previous_revision": "a" * 40, "candidate_revision": "b" * 40})
+        self.assertEqual(self.state.facts["candidate_revision"], "b" * 40)
+
+        self.state.candidate_root = self.state.previous_root
+        with self.assertRaisesRegex(StepFailed, "distinct"):
+            br.step_candidate_source(self.state)
+
+    def test_deploy_plan_targets_the_candidate_release(self):
+        self.state.facts["candidate_revision"] = "b" * 40
         response = {
             "operation": {
                 "plan": {
                     "operationId": "deploy-123",
-                    "targetRelease": {"sourceRevision": "a" * 40, "trust": "local-build"},
+                    "targetRelease": {"sourceRevision": "b" * 40, "trust": "local-build"},
                 },
                 "approvalDigest": "d" * 64,
             },
@@ -55,9 +74,9 @@ class BackupRestoreTests(unittest.TestCase):
         self.state.runner.responses["deploy plan"] = CommandResult(returncode=0, output=json.dumps(response))
         evidence = br.step_deploy_plan(self.state)
         self.assertEqual(self.state.deploy, {"operation_id": "deploy-123", "approval": "d" * 64})
-        self.assertTrue(evidence["same_release_redeploy"])
+        self.assertEqual(evidence["candidate_revision"], "b" * 40)
         command = next(script for script in self.state.runner.scripts if "deploy plan" in script)
-        self.assertIn("--bundle-dir " + seed_deploy.BUNDLE_DIR, command)
+        self.assertIn("--bundle-dir " + br.CANDIDATE_REMOTE, command)
         self.assertIn("--trust local-build", command)
 
     def test_api_marker_slugs_match_owner_helper_contract(self):
@@ -78,7 +97,8 @@ class BackupRestoreTests(unittest.TestCase):
     def test_apply_requests_offhost_backup_and_uses_shared_guard(self):
         self.state.deploy["operation_id"] = "deploy-123"
         self.state.deploy["approval"] = "d" * 64
-        report = {"phase": "committed", "source_revision": "a" * 40,
+        self.state.facts["candidate_revision"] = "b" * 40
+        report = {"phase": "committed", "source_revision": "b" * 40,
                   "offhost_backup_verified": True, "receipt": {"outcome": "succeeded"}}
         with mock.patch.object(deploy_interrupt, "run_guarded", return_value=report) as guarded:
             evidence = br.step_apply_backup(self.state)
@@ -86,6 +106,7 @@ class BackupRestoreTests(unittest.TestCase):
         self.assertIn("--offhost-backup", args)
         self.assertEqual(args[args.index("--offhost-backup") + 1], br.OFFHOST_BACKUP)
         self.assertEqual(guarded.call_args.kwargs["expected_action"], "apply")
+        self.assertEqual(guarded.call_args.kwargs["expected_revision"], "b" * 40)
         self.assertEqual(guarded.call_args.kwargs.get("mode", "run"), "run")
         self.assertEqual(evidence["phase"], "committed")
 
