@@ -972,6 +972,13 @@ class LimaDriverTests(unittest.TestCase):
         self.assertEqual(("limactl_create", 1), (process_error.exception.stage, process_error.exception.exit_code))
         self.assertEqual("host_permission_denied", process_error.exception.failure_category)
         self.assertNotIn("secret", str(process_error.exception))
+        with mock.patch.object(driver.subprocess, "run",
+                               return_value=driver.subprocess.CompletedProcess(
+                                   [], 1, b"", b"start timed out: secret")):
+            with self.assertRaises(driver.ProcessFailed) as timeout_error:
+                driver.ProcessRunner().run(["/fake/limactl", "start"], env={})
+        self.assertEqual("startup_timeout", timeout_error.exception.failure_category)
+        self.assertNotIn("secret", str(timeout_error.exception))
         run.close()
 
     def test_start_timeout_does_not_delete_a_possibly_running_vm(self):

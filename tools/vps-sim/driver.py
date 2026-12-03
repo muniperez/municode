@@ -46,7 +46,7 @@ class DriverError(Exception):
     FAILURE_CATEGORIES = frozenset({
         "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
         "network_failure", "virtualization_unavailable", "invalid_configuration",
-        "image_unavailable", "dependency_missing",
+        "image_unavailable", "dependency_missing", "startup_timeout",
     })
 
     def __init__(

@@ -229,7 +229,7 @@ allowed_failure_stages = {
 allowed_failure_categories = {
     "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
     "network_failure", "virtualization_unavailable", "invalid_configuration",
-    "image_unavailable", "dependency_missing", "other",
+    "image_unavailable", "dependency_missing", "startup_timeout", "other",
 }
 
 def summary(kind, step, exception_type, http_status, failure_site, action_status, action_error_code,
@@ -429,7 +429,7 @@ def _worker_failure_diagnostic(state: WorkspaceLifecycleState) -> str:
     if failure_category is not None and failure_category not in {
         "disk_full", "memory_pressure", "host_permission_denied", "port_conflict",
         "network_failure", "virtualization_unavailable", "invalid_configuration",
-        "image_unavailable", "dependency_missing", "other",
+        "image_unavailable", "dependency_missing", "startup_timeout", "other",
     }:
         return "worker failure details unavailable"
     detail = "worker {} step {}: {} ({})".format(kind, step, exception_type, failure_site)

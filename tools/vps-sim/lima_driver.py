@@ -127,8 +127,12 @@ def _create_failure_details(error):
     return {"failure_stage": None, "failure_exit_code": None, "failure_category": None}
 
 
-def _failure_category(stderr):
+def _failure_category(stderr, stage):
     text = stderr.decode("utf-8", errors="ignore").lower()
+    if stage == "limactl_start" and any(
+        signature in text for signature in ("timed out", "timeout", "context deadline exceeded")
+    ):
+        return "startup_timeout"
     categories = (
         ("disk_full", ("no space left on device", "disk full")),
         ("memory_pressure", ("out of memory", "cannot allocate memory")),
@@ -167,7 +171,7 @@ class ProcessRunner:
         except OSError as exc:
             raise ProcessStartFailed("{} could not be started".format(operation)) from exc
         if result.returncode not in allowed:
-            raise ProcessFailed(stage, result.returncode, _failure_category(result.stderr))
+            raise ProcessFailed(stage, result.returncode, _failure_category(result.stderr, stage))
         return result.stdout
 
 
