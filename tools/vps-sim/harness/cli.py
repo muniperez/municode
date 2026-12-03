@@ -190,6 +190,12 @@ def _run_scenario(host: Host, args, module) -> int:
         except argparse.ArgumentTypeError as error:
             print("vps-sim: {}".format(error), file=sys.stderr)
             return EXIT_USAGE
+    candidate_bundle = getattr(args, "candidate_bundle", None)
+    if isinstance(candidate_bundle, str) and candidate_bundle:
+        if "candidate_bundle" not in getattr(module, "OPTIONS", ()):
+            print("vps-sim: {} does not take --candidate-bundle".format(args.scenario), file=sys.stderr)
+            return EXIT_USAGE
+        options["candidate_bundle"] = os.path.abspath(candidate_bundle)
     store = _store(host, args)
     manifest = store.create(report.facts)
     run_dir = manifest["run_dir"]["path"]
@@ -203,8 +209,8 @@ def _run_scenario(host: Host, args, module) -> int:
             "lima_memory_mib": workspace_memory_mib,
         }
     log("run {} scenario {} (source {})".format(manifest["run_id"], args.scenario, source))
-    if options:
-        log("previous source {}".format(options["previous_source"]))
+    for option, value in options.items():
+        log("{} {}".format(option.replace("_", " "), value))
     state = module.State(host=host, context=context, source_root=source,
                          runner_cli=args.runner_cli, **options)
     evidence = os.path.join(run_dir, "scenario-{}.json".format(args.scenario))
@@ -347,6 +353,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--previous-source",
                    help="upgrade-rollback: clean git checkout of the previous (installed) revision; "
                         "--source is the upgrade candidate")
+    p.add_argument("--candidate-bundle",
+                   help="backup-restore: reuse a verified local release bundle for the candidate revision")
     p.add_argument("--until", help="stop after this step; later steps are recorded as not-run")
     p.add_argument("--keep", action="store_true", help="keep VMs and run state for inspection")
     thresholds(p)

@@ -110,11 +110,18 @@ image SHA-256, unsupported behavior, and the label **local-e2e, not provider
 qualification**. Do not put credentials, setup tokens, private keys or
 bearer URLs in evidence.
 
-On Lima VM startup failure, owner-only raw `ha.stderr.log`, a serial-log tail
-and `limactl start` stderr are kept separately in the run artifact directory
-before the failed instance is removed. These files can contain host or guest
-details; inspect them locally only. Scenario reports and issue/PR comments
-contain only fixed, allowlisted failure categories and never copy raw logs.
+Lima gives first-time VM creation up to 15 minutes to fetch and verify its
+image. On Lima create/start failure, owner-only raw `ha.stderr.log`, a
+serial-log tail and the corresponding `limactl create` or `limactl start`
+stderr are kept separately in the run artifact directory. These files can
+contain host or guest details; inspect them locally only. Scenario reports and
+issue/PR comments contain only fixed, allowlisted failure categories and never
+copy raw logs.
+
+If seed host preparation fails, the CLI reports a `MUNICODE_SEED_PREP_FAILURE`
+step name, exit code and allowlisted error detail. URLs and common
+credential-shaped values are redacted; share only this sanitized diagnostic,
+not raw host or service logs.
 
 Successful scenarios tear down their run-owned resources. For a retained run
 whose guest state is known to be quiescent, remove only that run:
