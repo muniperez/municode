@@ -1036,6 +1036,15 @@ class LimaDriverTests(unittest.TestCase):
                          (diagnostic_dir / "serial-guest.log.tail").read_bytes())
         self.assertEqual(b"synthetic limactl stderr with secret payload",
                          (diagnostic_dir / "limactl-start.stderr").read_bytes())
+        self.assertEqual({
+            "files": {
+                "ha.stderr.log": {"truncated": False},
+                "limactl-start.stderr": {"truncated": False},
+                "serial-guest.log.tail": {"truncated": False},
+                "serial.log.tail": {"truncated": False},
+            },
+            "final_enrollment_received": False,
+        }, json.loads((diagnostic_dir / "capture.json").read_text()))
         for path in diagnostic_dir.iterdir():
             self.assertEqual(0o600, path.stat().st_mode & 0o777)
         instance = diagnostic_dir.name[:5]
@@ -2238,6 +2247,7 @@ class LimaSeedTests(unittest.TestCase):
         executed = execute.call_args.args[1]
         self.assertEqual("root", executed[executed.index("-l") + 1])
         wait_final.assert_called_once_with(self.base, self.instance_id, state, timeout=160)
+        self.assertEqual("root", (state / "driver-login-user").read_text())
 
     def test_proof_is_bound_to_run_instance_and_key(self):
         first = lima_seed.proof(self.secret, self.run_id, self.instance_id, public_key(1))

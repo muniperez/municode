@@ -960,7 +960,15 @@ class LimaRun:
                 captured[filename] = {"truncated": truncated}
 
             if captured:
-                _write_json(diagnostic_dir / "capture.json", {"files": captured})
+                metadata = {"files": captured}
+                try:
+                    login_user = (state / "driver-login-user").read_text(encoding="ascii")
+                except (OSError, UnicodeError):
+                    login_user = None
+                if login_user in ("root", lima_seed.USER):
+                    metadata["lima_login_user"] = login_user
+                metadata["final_enrollment_received"] = (state / "final").is_file()
+                _write_json(diagnostic_dir / "capture.json", metadata)
         except (OSError, OwnershipError, ValueError):
             return
 
