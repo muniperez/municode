@@ -116,59 +116,124 @@ internal sealed class SeedHost(ISeedProcess? runner = null, TimeSpan? retryDelay
         const string script = """
 set -eu
 export DEBIAN_FRONTEND=noninteractive
+fail_step() {
+    printf 'MUNICODE_SEED_PREP_FAILURE step=%s exit=%s detail=%s\n' "$1" "$2" "$3" >&2
+    exit "$2"
+}
+run_step() {
+    step=$1
+    shift
+    if output=$("$@" 2>&1); then
+        return 0
+    else
+        status=$?
+    fi
+    detail=$(printf '%s\n' "$output" \
+        | sed -n -E '/^(E: |W: |Err: |Could not |Unable to |Failed to |Job for |System has |systemctl:|fallocate:|mkswap:|swapon:|curl:|install:|mv:|grep:|chmod:|docker:|sh:|\/bin\/sh:|Error: |error: )/p' \
+        | tail -n 2 \
+        | sed -E 's#https?://[^[:space:]]+#<url>#g; s/([Tt]oken|[Pp]assword|[Ss]ecret|[Aa]uthorization|[Cc]redential|[Kk]ey)([=: ]+)[^[:space:]]+/\1\2<redacted>/g' \
+        | tr '\n' ';' \
+        | cut -c1-240)
+    if [ -z "$detail" ]; then detail='no allowlisted error detail'; fi
+    fail_step "$step" "$status" "$detail"
+}
 if [ "__SMALL_VULTR__" = yes ]; then
     swap_file=/var/lib/municode-seed.swap
     if [ ! -f "$swap_file" ] && ! swapon --noheadings --show=NAME | grep -q .; then
-        temporary_swap=$(mktemp "$swap_file.XXXXXX")
+        if temporary_swap=$(mktemp "$swap_file.XXXXXX" 2>/dev/null); then
+            :
+        else
+            fail_step swap-temp-file 1 'could not create swap file'
+        fi
         trap 'rm -f "$temporary_swap"' EXIT
-        fallocate -l 1G "$temporary_swap"
-        mkswap "$temporary_swap"
-        mv "$temporary_swap" "$swap_file"
+        run_step swap-allocate fallocate -l 1G "$temporary_swap"
+        run_step swap-format mkswap "$temporary_swap"
+        run_step swap-install mv "$temporary_swap" "$swap_file"
         trap - EXIT
     fi
     if [ -f "$swap_file" ]; then
         if ! swapon --noheadings --show=NAME | grep -Fxq "$swap_file"; then
-            swapon "$swap_file"
+            run_step swap-enable swapon "$swap_file"
         fi
         if ! grep -Fq "$swap_file " /etc/fstab; then
-            printf '%s none swap sw 0 0\n' "$swap_file" >> /etc/fstab
+            run_step swap-fstab sh -c 'printf "%s none swap sw 0 0\n" "$1" >> /etc/fstab' sh "$swap_file"
         fi
     fi
 fi
-apt-get update -qq
+run_step apt-get-update apt-get update -qq
 compose_package=docker-compose-v2
 if [ "__SMALL_VULTR__" = yes ]; then
     compose_package=docker-compose
 fi
-apt-get install -y -qq ca-certificates curl docker.io "$compose_package" openssl openssh-client python3
+run_step apt-get-install apt-get install -y -qq \
+    ca-certificates curl docker.io "$compose_package" openssl openssh-client python3
 if [ "__SMALL_VULTR__" = yes ] && ! docker compose run --help | grep -q -- '--pull '; then
     plugin_dir=/usr/local/lib/docker/cli-plugins
-    install -d -m 0755 "$plugin_dir"
-    plugin=$(mktemp "$plugin_dir/.docker-compose.XXXXXX")
+    run_step compose-plugin-directory install -d -m 0755 "$plugin_dir"
+    if plugin=$(mktemp "$plugin_dir/.docker-compose.XXXXXX" 2>/dev/null); then
+        :
+    else
+        fail_step compose-plugin-temp-file 1 'could not create compose plugin file'
+    fi
     trap 'rm -f "$plugin"' EXIT
-    curl -fsSL --retry 2 --max-time 120 -o "$plugin" \
+    run_step compose-plugin-download curl -fsSL --retry 2 --max-time 120 -o "$plugin" \
         https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-x86_64
-    printf '%s  %s\n' 7af95166a730b87e172d4fc9aefea8725d3c6c7327d59149267b452114ddb7d4 "$plugin" \
-        | sha256sum --check --status
-    chmod 0755 "$plugin"
-    mv "$plugin" "$plugin_dir/docker-compose"
+    if printf '%s  %s\n' 7af95166a730b87e172d4fc9aefea8725d3c6c7327d59149267b452114ddb7d4 "$plugin" \
+        | sha256sum --check --status; then
+        :
+    else
+        fail_step compose-plugin-checksum 1 'downloaded compose plugin checksum mismatch'
+    fi
+    run_step compose-plugin-mode chmod 0755 "$plugin"
+    run_step compose-plugin-install mv "$plugin" "$plugin_dir/docker-compose"
     trap - EXIT
-    docker compose run --help | grep -q -- '--pull '
+    run_step compose-plugin-verify sh -c 'docker compose run --help | grep -q -- "--pull "'
 fi
 if [ "__SMALL_VULTR__" = yes ]; then
-    apt-get clean
+    run_step apt-get-clean apt-get clean
 fi
-systemctl enable --now docker
-install -d -m 0700 __REMOTE__
+run_step docker-enable systemctl enable --now docker
+run_step seed-directory install -d -m 0700 __REMOTE__
 """;
         var result = await SshAsync(state, directory,
             script.Replace("__REMOTE__", RemoteDirectory(state), StringComparison.Ordinal)
                 .Replace("__SMALL_VULTR__", state.Plan.Selection is { Provider: "vultr", Size: "vc2-1c-0.5gb" } ? "yes" : "no",
                     StringComparison.Ordinal),
             cancellationToken);
-        SeedGuard.Require(result.ExitCode == 0,
-            "Control-plane prerequisites failed. The billable VPS and its pinned SSH identity are retained.");
+        if (result.ExitCode != 0)
+        {
+            var diagnostic = PreparationFailureDiagnostic(result.Output);
+            throw new CliCommandException(CliExitCodes.NetworkOrApiUnavailable,
+                "Control-plane prerequisites failed"
+                + (diagnostic is null ? "" : ": " + diagnostic)
+                + ". The billable VPS and its pinned SSH identity are retained.");
+        }
     }
+
+    private static string? PreparationFailureDiagnostic(string output)
+    {
+        var match = Regex.Match(output,
+            @"(?:^|\n)MUNICODE_SEED_PREP_FAILURE step=(?<step>[a-z0-9-]{1,48}) exit=(?<exit>[0-9]{1,3}) detail=(?<detail>[^\r\n]{0,240})(?:\r?\n|$)",
+            RegexOptions.CultureInvariant);
+        if (!match.Success || !int.TryParse(match.Groups["exit"].Value, out var exitCode)
+            || exitCode is < 1 or > 255 || !IsPreparationStep(match.Groups["step"].Value)) return null;
+        var detail = Regex.Replace(match.Groups["detail"].Value,
+            @"(?i)\b(token|password|secret|authorization|credential|api[_-]?key)\b(?:\s*[:=]\s*|\s+)\S+",
+            "$1=<redacted>");
+        detail = Regex.Replace(detail, @"https?://\S+", "<url>", RegexOptions.IgnoreCase);
+        detail = new string(detail.Where(character =>
+                char.IsLetterOrDigit(character) || " .,:;_-/()[]<>".Contains(character))
+            .Take(180).ToArray()).Trim();
+        return $"step '{match.Groups["step"].Value}' exited {exitCode}"
+            + (detail.Length == 0 ? "" : $": {detail}");
+    }
+
+    private static bool IsPreparationStep(string step) => step is
+        "swap-temp-file" or "swap-allocate" or "swap-format" or "swap-install" or "swap-enable" or "swap-fstab"
+        or "apt-get-update" or "apt-get-install" or "compose-plugin-directory" or "compose-plugin-temp-file"
+        or "compose-plugin-download" or "compose-plugin-checksum" or "compose-plugin-mode"
+        or "compose-plugin-install" or "compose-plugin-verify" or "apt-get-clean" or "docker-enable"
+        or "seed-directory";
 
     public async Task<bool> DnsReadyAsync(SeedState state, CancellationToken cancellationToken)
     {

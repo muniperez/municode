@@ -96,6 +96,11 @@ image SHA-256, unsupported behavior, and the label **local-e2e, not provider
 qualification**. Do not put credentials, setup tokens, private keys or
 bearer URLs in evidence.
 
+If seed host preparation fails, the CLI reports a `MUNICODE_SEED_PREP_FAILURE`
+step name, exit code and allowlisted error detail. URLs and common
+credential-shaped values are redacted; share only this sanitized diagnostic,
+not raw host or service logs.
+
 Successful scenarios tear down their run-owned resources. For a retained run
 whose guest state is known to be quiescent, remove only that run:
 
