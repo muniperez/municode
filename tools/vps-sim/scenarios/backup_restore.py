@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MPL-2.0
-"""`backup-restore`: verify a native matched backup and reconcile an interrupted restore."""
+"""`backup-restore`: deploy a distinct candidate, verify native backup and reconcile an interrupted restore."""
 
 import json
 import os
 import re
 import secrets
 import shlex
+import shutil
 
 from harness import cli as harness_cli
 
@@ -14,6 +15,9 @@ from .framework import Scenario, Step, StepFailed
 from .runner_vm import WORKDIR
 
 NAME = "backup-restore"
+OPTIONS = ("previous_source", "candidate_bundle")
+CANDIDATE_PLATFORM = "linux/arm64"
+CANDIDATE_REMOTE = WORKDIR + "/candidate/bundle"
 OFFHOST_BACKUP = WORKDIR + "/offhost-backup"
 DEPLOY_BACKUP_FILES = (
     "active-release.json", "caddy-data.tar", "config.tar", "kratos.dump", "municode.dump",
@@ -28,10 +32,73 @@ def report_ok(report):
 
 
 class State(seed_deploy.SeedDeployState):
-    def __init__(self, **kwargs):
+    def __init__(self, *, previous_source, **kwargs):
+        self.prebuilt_candidate_bundle = kwargs.pop("candidate_bundle", None)
+        self.candidate_root = kwargs["source_root"]
+        self.previous_root = previous_source
+        kwargs["source_root"] = previous_source
         super().__init__(**kwargs)
         self.markers = {}
         self.deploy = {}
+
+
+def step_candidate_source(state: State):
+    if not state.previous_root or os.path.realpath(state.previous_root) == os.path.realpath(state.candidate_root):
+        raise StepFailed("backup-restore needs distinct --source and --previous-source checkouts")
+    revision = seed_deploy.clean_revision(state, state.candidate_root)
+    if revision == state.facts["source_revision"]:
+        raise StepFailed("candidate source revision equals the seeded revision")
+    state.facts["candidate_revision"] = revision
+    return {"previous_revision": state.facts["source_revision"], "candidate_revision": revision}
+
+
+def step_candidate_bundle(state: State):
+    revision = state.facts["candidate_revision"]
+    if state.prebuilt_candidate_bundle:
+        output = os.path.abspath(state.prebuilt_candidate_bundle)
+        if not os.path.isdir(output):
+            raise StepFailed("prebuilt candidate bundle directory does not exist")
+        destination = os.path.join(state.context.run_dir, "candidate-bundle", os.path.basename(output))
+        os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
+        shutil.copytree(output, destination)
+        built = False
+    else:
+        python = state.context.python
+        if not python:
+            raise StepFailed("no Python >= 3.11 for build_release.py; run `vps-sim doctor`")
+        result = state.host.run(
+            [python, "-B", os.path.join(state.candidate_root, "scripts/delivery/build_release.py"),
+             "--ref", revision, "--platform", CANDIDATE_PLATFORM],
+            env=seed_deploy._host_env(state), timeout=3600, cwd=state.candidate_root)
+        lines = result.stdout.strip().splitlines()
+        if not result.ok or not lines or not os.path.isdir(lines[-1].strip()):
+            raise StepFailed("candidate build_release.py failed (exit {}): {}".format(
+                result.returncode, seed_deploy._tail(result)))
+        output = lines[-1].strip()
+        destination = os.path.join(state.context.run_dir, "candidate-bundle", os.path.basename(output))
+        os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
+        shutil.move(output, destination)
+        built = True
+    report = seed_deploy.verify_bundle(destination, revision)
+    state.facts["candidate_bundle_sha256"] = report["bundle_sha256"]
+    state.candidate_bundle_dir = destination
+    return dict(report, built=built, directory_name=os.path.basename(destination))
+
+
+def step_candidate_upload(state: State):
+    uploaded = {}
+    for name in sorted(os.listdir(state.candidate_bundle_dir)):
+        if name.startswith("."):
+            continue
+        uploaded[name] = state.file_upload(
+            state.runner, os.path.join(state.candidate_bundle_dir, name), CANDIDATE_REMOTE + "/" + name,
+            timeout=3600)
+    with open(os.path.join(state.candidate_bundle_dir, "release-manifest.json"), encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    if uploaded.get(manifest["bundle"]) != state.facts["candidate_bundle_sha256"]:
+        raise StepFailed("uploaded candidate bundle differs from the reviewed hash")
+    return {"files": uploaded, "source_revision": manifest["sourceRevision"],
+            "bundle_sha256": state.facts["candidate_bundle_sha256"]}
 
 
 def _owner_request(state, action, *, name=None, slug):
@@ -68,7 +135,7 @@ def step_pre_restore_marker(state: State):
 
 def step_deploy_plan(state: State):
     result = seed_deploy._cli(state, [
-        "deploy", "plan", "--instance", seed_deploy.DASHBOARD, "--bundle-dir", seed_deploy.BUNDLE_DIR,
+        "deploy", "plan", "--instance", seed_deploy.DASHBOARD, "--bundle-dir", CANDIDATE_REMOTE,
         "--trust", "local-build", "--json"], timeout=1800)
     if result.returncode != 0:
         raise StepFailed("deploy plan failed: {}".format(seed_deploy._output_tail(result.output, 4)))
@@ -86,12 +153,12 @@ def step_deploy_plan(state: State):
         raise StepFailed("deploy plan returned invalid operation metadata")
     if response.get("blockers"):
         raise StepFailed("deploy preflight is blocked: {}".format(response["blockers"][:3]))
-    if target.get("sourceRevision") != state.facts["source_revision"] \
+    if target.get("sourceRevision") != state.facts["candidate_revision"] \
             or target.get("trust") != "local-build":
-        raise StepFailed("backup scenario plan is not the seeded local-build release")
+        raise StepFailed("backup scenario plan is not the candidate local-build release")
     state.deploy.update(operation_id=deploy_id, approval=approval)
     return {"operation_id": deploy_id, "target_revision": target["sourceRevision"],
-            "trust": target["trust"], "same_release_redeploy": True}
+            "trust": target["trust"], "candidate_revision": state.facts["candidate_revision"]}
 
 
 def step_apply_backup(state: State):
@@ -99,7 +166,7 @@ def step_apply_backup(state: State):
     report = deploy_interrupt.run_guarded(
         state, ["deploy", "apply", deploy_id, "--approve", state.deploy["approval"],
                 "--offhost-backup", OFFHOST_BACKUP, "--json"],
-        deploy_id=deploy_id, expected_revision=state.facts["source_revision"],
+        deploy_id=deploy_id, expected_revision=state.facts["candidate_revision"],
         expected_action="apply", expected_phase="committed", backup_dir=OFFHOST_BACKUP, timeout=3900)
     if not report.get("offhost_backup_verified"):
         raise StepFailed("apply did not produce the matched off-host backup")
@@ -196,7 +263,8 @@ def step_interrupted_restore(state: State):
         raise StepFailed("interrupted restore was not fenced, stopped, and reconciled safely")
     state.deploy["rollback_report"] = report
     return {"open_at_used": open_at, "provider_reconciliation_acknowledged":
-            host.get("workerResumed") is True, "unit_stopped": True,
+            host.get("workerResumed") is True, "interrupted_client": report["interrupted_client"],
+            "unit_stopped": report["unit_stopped"],
             "teardown_exit": evidence["down_exit"], "receipt": report["receipt"]}
 
 
@@ -228,8 +296,11 @@ def step_restore_reconcile(state: State):
 
 
 STEPS = list(seed_deploy.STEPS) + [
+    Step("candidate-source", step_candidate_source, ("owner-bootstrap",)),
+    Step("candidate-bundle", step_candidate_bundle, ("candidate-source",)),
+    Step("candidate-upload", step_candidate_upload, ("candidate-bundle", "runner")),
     Step("pre-restore-marker", step_pre_restore_marker, ("owner-bootstrap",)),
-    Step("deploy-plan", step_deploy_plan, ("pre-restore-marker",)),
+    Step("deploy-plan", step_deploy_plan, ("pre-restore-marker", "candidate-upload")),
     Step("apply-with-backup", step_apply_backup, ("deploy-plan",)),
     Step("verify-offhost-backup", step_verify_offhost_backup, ("apply-with-backup",)),
     Step("state-change", step_state_change, ("verify-offhost-backup",)),

@@ -60,20 +60,23 @@ whose revision, dirty flag or platform differs.
 
 ## backup-restore (#368)
 
-This scenario reuses the seeded control plane and plans a same-release
-`local-build` redeploy, which exercises the native deploy backup without
-building a second candidate. It verifies every file in the off-host snapshot
-against `backup-manifest.json`, then creates a post-backup state change and
-rolls back with `--restore-database` and the exact `openAt` acknowledgement.
-The rollback client is killed after its host unit starts; the unit is stopped
-over the instance's pinned SSH connection, teardown must remain blocked while
-the restore is unresolved, and `deploy resume` reconciles the operation. The
-pre-backup marker must remain and the post-backup marker must disappear.
+This scenario seeds from `--previous-source`, then deploys a distinct
+`--source` candidate with `local-build` trust. It verifies every file in the
+off-host snapshot against `backup-manifest.json`, then creates a post-backup
+state change and rolls back with `--restore-database` and the exact `openAt`
+acknowledgement. The rollback client is killed after its host systemd unit is
+active; the unit is stopped over the instance's pinned SSH connection, teardown
+must remain blocked while the restore is unresolved, and `deploy resume`
+reconciles the operation. The pre-backup marker must remain and the post-backup
+marker must disappear.
 
 ```sh
-tools/vps-sim/vps-sim --checkout OWNER_CHECKOUT run backup-restore
+tools/vps-sim/vps-sim --checkout OWNER_CHECKOUT run backup-restore \
+  --previous-source CLEAN_PREVIOUS_CHECKOUT --source CLEAN_CANDIDATE_CHECKOUT
 ```
 
+For repeat validation, `--candidate-bundle` reuses a release bundle only when
+its manifest matches the candidate's exact clean revision and `linux/arm64`.
 The off-host backup stays on the disposable runner VM and is removed with the
 run's Lima resources.
 
