@@ -952,6 +952,27 @@ class LimaDriverTests(unittest.TestCase):
             with self.assertRaises(driver.ProcessTimeout):
                 driver.ProcessRunner().run(["/fake/limactl", "create"], env={})
 
+    def test_create_failure_carries_only_allowlisted_process_stage_and_exit_code(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        with mock.patch.object(run, "create", side_effect=driver.ProcessFailed("limactl_create", 1)):
+            with self.assertRaises(vm_contract.DriverError) as raised:
+                adapter.create(request)
+        self.assertEqual(("lima_process_failed", "limactl_create", 1),
+                         (raised.exception.failure_type, raised.exception.failure_stage,
+                          raised.exception.failure_exit_code))
+        with mock.patch.object(driver.subprocess, "run",
+                               return_value=driver.subprocess.CompletedProcess(
+                                   [], 1, b"", b"secret output")):
+            with self.assertRaises(driver.ProcessFailed) as process_error:
+                driver.ProcessRunner().run(["/fake/limactl", "create", "secret-arg"], env={})
+        self.assertEqual(("limactl_create", 1), (process_error.exception.stage, process_error.exception.exit_code))
+        self.assertNotIn("secret", str(process_error.exception))
+        run.close()
+
     def test_start_timeout_does_not_delete_a_possibly_running_vm(self):
         run = self.new()
         adapter = driver.LimaVmDriver(run)

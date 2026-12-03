@@ -263,15 +263,23 @@ public sealed partial class HetznerClient : IDevelopmentWorkspaceProvider
     private static WorkspaceCloudAction ReadWorkspaceAction(string resource, JsonElement value)
     {
         var status = value.GetProperty("status").GetString()!;
-        string? errorCode = null, failureType = null;
+        string? errorCode = null, failureType = null, failureStage = null;
+        int? failureExitCode = null;
         if (status == "error" && value.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
         {
             errorCode = error.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String
                 ? WorkspaceProviderDiagnostics.SafeActionErrorCode(code.GetString()) : null;
             failureType = error.TryGetProperty("failure_type", out var type) && type.ValueKind == JsonValueKind.String
                 ? WorkspaceProviderDiagnostics.SafeFailureType(type.GetString()) : null;
+            failureStage = error.TryGetProperty("failure_stage", out var stage) && stage.ValueKind == JsonValueKind.String
+                ? WorkspaceProviderDiagnostics.SafeFailureStage(stage.GetString()) : null;
+            failureExitCode = error.TryGetProperty("failure_exit_code", out var exitCode)
+                && exitCode.ValueKind == JsonValueKind.Number
+                && exitCode.TryGetInt32(out var numericExitCode)
+                ? WorkspaceProviderDiagnostics.SafeFailureExitCode(numericExitCode) : null;
         }
-        return new(resource, NumericJsonId(value.GetProperty("id")), status, errorCode, failureType);
+        return new(resource, NumericJsonId(value.GetProperty("id")), status, errorCode, failureType,
+            failureStage, failureExitCode);
     }
 
     private static WorkspaceCloudServer ReadWorkspaceServer(JsonElement value)

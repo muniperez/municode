@@ -656,7 +656,7 @@ class HetznerSimulator:
             self._create_threads = [thread for thread in self._create_threads
                                     if thread.is_alive()] + [started]
 
-    def _finish(self, action, error=None, failure_type=None):
+    def _finish(self, action, error=None, failure_type=None, failure_stage=None, failure_exit_code=None):
         action["finished"] = self._now()
         action["progress"] = 100
         if error is None:
@@ -667,6 +667,11 @@ class HetznerSimulator:
             safe_type = failure_type if failure_type in DriverError.FAILURE_TYPES else None
             if safe_type is not None:
                 action["error"]["failure_type"] = safe_type
+            safe_stage = failure_stage if failure_stage in DriverError.FAILURE_STAGES else None
+            if safe_stage is not None:
+                action["error"]["failure_stage"] = safe_stage
+            if type(failure_exit_code) is int and -255 <= failure_exit_code <= 255:
+                action["error"]["failure_exit_code"] = failure_exit_code
 
     def _advance(self, action_id):
         pending = self._pending.get(action_id)
@@ -897,10 +902,12 @@ class HetznerSimulator:
     def _complete_create(self, record, request, action):
         """Runs the driver create outside the API lock and settles the create action."""
         outcome, code, info, failure_type = "unresolved", "action_failed", None, None
+        failure_stage, failure_exit_code = None, None
         try:
             info = self._checked_info(record.id, self.driver.create(request))
         except DriverError as error:
             failure_type = safe_failure_type(error)
+            failure_stage, failure_exit_code = error.failure_stage, error.failure_exit_code
             if not error.outcome_unknown:
                 outcome = "failed"
                 if error.code in ("unsupported", "snapshot_unavailable", "address_unavailable"):
@@ -921,7 +928,9 @@ class HetznerSimulator:
                 record.state = "ready"
                 self._finish(action)
                 return
-            self._finish(action, error=code, failure_type=failure_type)
+            self._finish(
+                action, error=code, failure_type=failure_type,
+                failure_stage=failure_stage, failure_exit_code=failure_exit_code)
             action["error"]["message"] = "The VM driver could not create the server."
             if outcome == "failed":
                 del self._servers[record.id]

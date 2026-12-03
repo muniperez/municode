@@ -563,6 +563,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         cloud.ActionStatuses["created"] = "error";
         cloud.ActionErrorCodes["created"] = "secret-provider-code";
         cloud.ActionFailureTypes["created"] = "secret-lima-type";
+        cloud.ActionFailureStages["created"] = "limactl_create";
+        cloud.ActionFailureExitCodes["created"] = 1;
 
         await Hop();
 
@@ -572,6 +574,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.Contains("provider action status error", entry.Message);
         Assert.Contains("provider action error code other", entry.Message);
         Assert.Contains("provider failure type other", entry.Message);
+        Assert.Contains("provider failure stage limactl_create", entry.Message);
+        Assert.Contains("provider failure exit code 1", entry.Message);
         Assert.DoesNotContain(operation.Id, entry.Message);
         Assert.DoesNotContain(vm.Id, entry.Message);
         Assert.DoesNotContain("server-owned", entry.Message);
@@ -4003,6 +4007,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public Dictionary<string, string> ActionStatuses { get; } = [];
         public Dictionary<string, string> ActionErrorCodes { get; } = [];
         public Dictionary<string, string> ActionFailureTypes { get; } = [];
+        public Dictionary<string, string> ActionFailureStages { get; } = [];
+        public Dictionary<string, int> ActionFailureExitCodes { get; } = [];
         public int DeleteServerAttempts { get; private set; }
         public int DeleteActionReads { get; private set; }
         public int InstanceCreateActionReads { get; private set; }
@@ -4104,7 +4110,8 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
             if (id == "deleted") DeleteActionReads++;
             return Task.FromResult(new WorkspaceCloudAction(resource, id,
                 ActionStatuses.GetValueOrDefault(id) ?? (id == "deleted" && FailDeleteAction ? "error" : "success"),
-                ActionErrorCodes.GetValueOrDefault(id), ActionFailureTypes.GetValueOrDefault(id)));
+                ActionErrorCodes.GetValueOrDefault(id), ActionFailureTypes.GetValueOrDefault(id),
+                ActionFailureStages.GetValueOrDefault(id), ActionFailureExitCodes.GetValueOrDefault(id)));
         }
         public Task<IReadOnlyList<WorkspaceCloudVolume>> FindWorkspaceVolumesAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {

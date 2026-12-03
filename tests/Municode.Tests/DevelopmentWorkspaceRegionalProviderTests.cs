@@ -34,8 +34,8 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
     public async Task HetznerActionFailureOnlyExposesAllowlistedCodes()
     {
         var handler = new TestHttpMessageHandler();
-        handler.QueueJsonResponse("""{"action":{"id":701,"status":"error","error":{"code":"action_failed","failure_type":"lima_process_timeout","message":"provider-secret enrollment-secret user-data"}}}""");
-        handler.QueueJsonResponse("""{"action":{"id":702,"status":"error","error":{"code":"provider-secret","failure_type":"enrollment-secret","message":"user-data"}}}""");
+        handler.QueueJsonResponse("""{"action":{"id":701,"status":"error","error":{"code":"action_failed","failure_type":"lima_process_failed","failure_stage":"limactl_create","failure_exit_code":1,"message":"provider-secret enrollment-secret user-data"}}}""");
+        handler.QueueJsonResponse("""{"action":{"id":702,"status":"error","error":{"code":"provider-secret","failure_type":"enrollment-secret","failure_stage":"private-command","failure_exit_code":9999,"message":"user-data"}}}""");
         var client = new HetznerClient(
             new HttpClient(handler) { BaseAddress = new Uri("https://api.hetzner.cloud/v1/") },
             new HetznerOptions { ApiToken = "provider-secret" });
@@ -43,10 +43,10 @@ public sealed class DevelopmentWorkspaceRegionalProviderTests
         var known = await client.GetWorkspaceActionAsync("servers", "701", default);
         var unknown = await client.GetWorkspaceActionAsync("servers", "702", default);
 
-        Assert.Equal(("error", "action_failed", "lima_process_timeout"),
-            (known.Status, known.ErrorCode, known.FailureType));
-        Assert.Equal(("error", "other", "other"),
-            (unknown.Status, unknown.ErrorCode, unknown.FailureType));
+        Assert.Equal(("error", "action_failed", "lima_process_failed", "limactl_create", 1),
+            (known.Status, known.ErrorCode, known.FailureType, known.FailureStage, known.FailureExitCode));
+        Assert.Equal(("error", "other", "other", "other", (int?)null),
+            (unknown.Status, unknown.ErrorCode, unknown.FailureType, unknown.FailureStage, unknown.FailureExitCode));
         var diagnostics = known.ToString() + unknown.ToString();
         Assert.DoesNotContain("provider-secret", diagnostics);
         Assert.DoesNotContain("enrollment-secret", diagnostics);

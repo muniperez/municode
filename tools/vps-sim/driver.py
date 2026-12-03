@@ -39,12 +39,23 @@ class DriverError(Exception):
         "lima_inspect_failed", "lima_ownership", "lima_process_failed", "lima_process_start_failed",
         "lima_process_timeout", "lima_snapshot_unavailable", "lima_unsupported", "os_error", "unexpected"
     })
+    FAILURE_STAGES = frozenset({
+        "limactl_create", "limactl_start", "limactl_stop", "limactl_delete", "limactl_list",
+        "limactl_info", "limactl_shell", "limactl_copy", "lima_other",
+    })
 
-    def __init__(self, code: str, *, outcome_unknown: bool = False, failure_type: Optional[str] = None):
+    def __init__(
+        self, code: str, *, outcome_unknown: bool = False, failure_type: Optional[str] = None,
+        failure_stage: Optional[str] = None, failure_exit_code: Optional[int] = None,
+    ):
         super().__init__(code)
         self.code = code
         self.outcome_unknown = outcome_unknown
         self.failure_type = failure_type if failure_type in self.FAILURE_TYPES else None
+        self.failure_stage = failure_stage if failure_stage in self.FAILURE_STAGES else None
+        self.failure_exit_code = (
+            failure_exit_code if type(failure_exit_code) is int and -255 <= failure_exit_code <= 255 else None
+        )
 
 
 def safe_failure_type(error: BaseException) -> str:

@@ -52,7 +52,10 @@ class ProcessTimeout(DriverError):
 
 
 class ProcessFailed(DriverError):
-    pass
+    def __init__(self, stage, exit_code):
+        super().__init__("Lima process failed")
+        self.stage = stage
+        self.exit_code = exit_code
 
 
 class ProcessStartFailed(DriverError):
@@ -111,11 +114,24 @@ def _create_failure_type(error):
     return "lima_driver_error" if isinstance(error, DriverError) else "unexpected"
 
 
+def _create_failure_details(error):
+    current = error
+    while current is not None:
+        if isinstance(current, ProcessFailed):
+            return {"failure_stage": current.stage, "failure_exit_code": current.exit_code}
+        current = current.__cause__
+    return {"failure_stage": None, "failure_exit_code": None}
+
+
 class ProcessRunner:
     def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
         operation = Path(str(argv[0])).name
+        stage = "lima_other"
         if operation == "limactl" and len(argv) > 1:
-            operation += " " + str(argv[1])
+            command = str(argv[1])
+            operation += " " + command
+            if command in {"create", "start", "stop", "delete", "list", "info", "shell", "copy"}:
+                stage = "limactl_" + command
         try:
             result = subprocess.run(
                 [str(arg) for arg in argv], env=env, cwd=cwd, input=input_bytes,
@@ -127,7 +143,7 @@ class ProcessRunner:
         except OSError as exc:
             raise ProcessStartFailed("{} could not be started".format(operation)) from exc
         if result.returncode not in allowed:
-            raise ProcessFailed("{} failed (exit {})".format(operation, result.returncode))
+            raise ProcessFailed(stage, result.returncode)
         return result.stdout
 
 
@@ -1346,25 +1362,37 @@ class LimaVmDriver:
                     snapshot_id=request.snapshot_id, ipv4=request.ipv4,
                 )
             except AddressUnavailable as exc:
-                raise vm_contract.DriverError("address_unavailable", failure_type=_create_failure_type(exc)) from exc
+                raise vm_contract.DriverError(
+                    "address_unavailable", failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except SnapshotUnavailable as exc:
-                raise vm_contract.DriverError("snapshot_unavailable", failure_type=_create_failure_type(exc)) from exc
+                raise vm_contract.DriverError(
+                    "snapshot_unavailable", failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except AlreadyExists as exc:
                 raise vm_contract.DriverError(
-                    "already_exists", outcome_unknown=True, failure_type=_create_failure_type(exc)) from exc
+                    "already_exists", outcome_unknown=True, failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except CleanupRequired as exc:
                 raise vm_contract.DriverError(
-                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc)) from exc
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except OwnershipError as exc:
                 raise vm_contract.DriverError(
-                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc)) from exc
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except UnsupportedFeature as exc:
-                raise vm_contract.DriverError("unsupported", failure_type=_create_failure_type(exc)) from exc
+                raise vm_contract.DriverError(
+                    "unsupported", failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except (DriverError, UnicodeError) as exc:
-                raise vm_contract.DriverError("create_failed", failure_type=_create_failure_type(exc)) from exc
+                raise vm_contract.DriverError(
+                    "create_failed", failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except Exception as exc:
                 raise vm_contract.DriverError(
-                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc)) from exc
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             expected = vm_contract.VmInfo(request.server_id, "running", info["ipv4"])
             try:
                 if self.inspect(request.server_id) != expected:

@@ -1,7 +1,8 @@
 namespace Municode.Common.Providers;
 
 public sealed record WorkspaceCloudAction(
-    string Resource, string Id, string Status, string? ErrorCode = null, string? FailureType = null);
+    string Resource, string Id, string Status, string? ErrorCode = null, string? FailureType = null,
+    string? FailureStage = null, int? FailureExitCode = null);
 
 public static class WorkspaceProviderDiagnostics
 {
@@ -18,11 +19,23 @@ public static class WorkspaceProviderDiagnostics
         "lima_process_timeout", "lima_snapshot_unavailable", "lima_unsupported", "os_error", "unexpected"
     };
 
+    private static readonly HashSet<string> FailureStages = new(StringComparer.Ordinal)
+    {
+        "limactl_create", "limactl_start", "limactl_stop", "limactl_delete", "limactl_list",
+        "limactl_info", "limactl_shell", "limactl_copy", "lima_other"
+    };
+
     public static string? SafeActionErrorCode(string? code) =>
         code is null ? null : ActionErrorCodes.Contains(code) ? code : "other";
 
     public static string? SafeFailureType(string? type) =>
         type is null ? null : FailureTypes.Contains(type) ? type : "other";
+
+    public static string? SafeFailureStage(string? stage) =>
+        stage is null ? null : FailureStages.Contains(stage) ? stage : "other";
+
+    public static int? SafeFailureExitCode(int? exitCode) =>
+        exitCode is >= -255 and <= 255 ? exitCode : null;
 }
 
 public sealed record WorkspaceCloudServer(

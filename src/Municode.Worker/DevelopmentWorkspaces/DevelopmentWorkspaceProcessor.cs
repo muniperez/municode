@@ -137,11 +137,11 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         {
             var failure = WorkspaceOperationFailureDiagnostic.From(error);
             logger?.LogError(
-                "Workspace operation ({OperationKind}) failed at step {Step}; exception type {ExceptionType}; HTTP status {HttpStatusCode}; failure site {FailureSite}; provider action status {ProviderActionStatus}; provider action error code {ProviderActionErrorCode}; provider failure type {ProviderFailureType}. Reconciliation is required.",
+                "Workspace operation ({OperationKind}) failed at step {Step}; exception type {ExceptionType}; HTTP status {HttpStatusCode}; failure site {FailureSite}; provider action status {ProviderActionStatus}; provider action error code {ProviderActionErrorCode}; provider failure type {ProviderFailureType}; provider failure stage {ProviderFailureStage}; provider failure exit code {ProviderFailureExitCode}. Reconciliation is required.",
                 operation.Kind, operation.Step, failure.ExceptionType,
                 error is HttpRequestException { StatusCode: { } status } ? (int?)status : null,
                 failure.FailureSite, failure.ProviderActionStatus, failure.ProviderActionErrorCode,
-                failure.ProviderFailureType);
+                failure.ProviderFailureType, failure.ProviderFailureStage, failure.ProviderFailureExitCode);
             try
             {
                 await lifecycle.UpdateClaimedOperationAsync(operation.Id, token, (op, vm, _) =>
@@ -629,7 +629,8 @@ public sealed partial class DevelopmentWorkspaceProcessor(
 
     private sealed record WorkspaceOperationFailureDiagnostic(
         string ExceptionType, string FailureSite, string? ProviderActionStatus,
-        string? ProviderActionErrorCode, string? ProviderFailureType)
+        string? ProviderActionErrorCode, string? ProviderFailureType, string? ProviderFailureStage,
+        int? ProviderFailureExitCode)
     {
         public static WorkspaceOperationFailureDiagnostic From(Exception error)
         {
@@ -650,7 +651,9 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 error is WorkspaceOperationFailureException failure ? SafeFailureSite(failure.FailureSite) : "unclassified",
                 actionStatus,
                 WorkspaceProviderDiagnostics.SafeActionErrorCode(action?.ErrorCode),
-                WorkspaceProviderDiagnostics.SafeFailureType(action?.FailureType));
+                WorkspaceProviderDiagnostics.SafeFailureType(action?.FailureType),
+                WorkspaceProviderDiagnostics.SafeFailureStage(action?.FailureStage),
+                WorkspaceProviderDiagnostics.SafeFailureExitCode(action?.FailureExitCode));
         }
 
         private static string SafeFailureSite(string site) => site is
