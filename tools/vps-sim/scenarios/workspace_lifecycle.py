@@ -97,6 +97,16 @@ _WORKSPACE_STATE_CATEGORIES = {
     "workspace_unenrolled_data_unconfirmed": "unenrolled_data_unconfirmed",
     "workspace_unenrolled_delete_required": "unenrolled_delete_required",
 }
+_WORKSPACE_MESSAGE_CATEGORIES = {
+    "Local disk deletion no longer targets a stopped primary.": "delete_target_not_stopped",
+    "A never-started local workspace unexpectedly owns compute.": "delete_unexpected_compute",
+    "The retained VPS placement or IP changed.": "delete_server_identity_mismatch",
+    "Provider inventory contains unexpected local compute resources.": "delete_inventory_mismatch",
+    "Provider inventory still contains local workspace compute.": "delete_compute_still_present",
+    "Local VPS absence is not confirmed.": "delete_compute_still_present",
+    "The recorded workspace provider account or volume changed. Contact an operator; no volume was deleted.": (
+        "delete_recorded_account_or_volume_mismatch"),
+}
 
 
 def _api(state: WorkspaceLifecycleState, method: str, path: str, body: Optional[Dict[str, Any]] = None,
@@ -597,6 +607,9 @@ def _workspace_state_category(workspace: Dict[str, Any]) -> str:
     error = workspace.get("errorCode")
     if isinstance(error, str) and error in _WORKSPACE_STATE_CATEGORIES:
         return _WORKSPACE_STATE_CATEGORIES[error]
+    message = workspace.get("errorMessage")
+    if isinstance(message, str) and message in _WORKSPACE_MESSAGE_CATEGORIES:
+        return _WORKSPACE_MESSAGE_CATEGORIES[message]
     return {
         "blocked": "worker_blocked",
         "deleting": "deletion_pending",

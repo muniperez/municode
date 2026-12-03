@@ -241,9 +241,10 @@ class WorkspaceLifecycleTests(unittest.TestCase):
     def test_workspace_deletion_stops_immediately_on_a_classified_blocker(self):
         state = make_state(self.root)
         with mock.patch.object(lifecycle, "_get_workspace", return_value={
-            "phase": "blocked", "errorCode": "workspace_delete_compute_unverified"}):
+            "phase": "blocked", "errorCode": "workspace_delete_identity_mismatch",
+            "errorMessage": "The retained VPS placement or IP changed."}):
             with self.assertRaisesRegex(
-                    lifecycle.StepFailed, "workspace deletion blocked \\(delete_compute_unverified\\)"):
+                    lifecycle.StepFailed, "workspace deletion blocked \\(delete_server_identity_mismatch\\)"):
                 lifecycle._wait_workspace_deleted(state, "workspace_1", timeout=300)
 
     def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
