@@ -716,6 +716,14 @@ def _delete_workspace(state: WorkspaceLifecycleState, workspace_id: str) -> Dict
     return response if isinstance(response, dict) else {}
 
 
+def _stop_workspace(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, Any]:
+    path = "/api/development-workspaces/{}/stop?{}".format(
+        urllib.parse.quote(workspace_id, safe=""),
+        urllib.parse.urlencode({"organizationId": state.facts["organization_id"]}))
+    _api(state, "POST", path)
+    return _wait_workspace(state, workspace_id, phase="stopped", desired="stopped", timeout=900)
+
+
 def _assert_provider_resources_removed(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, int]:
     organization_id = state.facts["organization_id"]
     counts = {
@@ -730,6 +738,7 @@ def _assert_provider_resources_removed(state: WorkspaceLifecycleState, workspace
 
 def step_delete(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     workspace_id = state.facts["workspace_id"]
+    _stop_workspace(state, workspace_id)
     _delete_workspace(state, workspace_id)
     deadline = time.monotonic() + WORKSPACE_TIMEOUT
     while True:
@@ -756,6 +765,7 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     if (not server_id or len(matches) != 1 or str(matches[0].get("id")) != server_id
             or len((fired or {}).get("fired", [])) != 1):
         raise StepFailed("worker did not reconcile the uncertain server create exactly once")
+    _stop_workspace(state, workspace_id)
     _delete_workspace(state, workspace_id)
     deadline = time.monotonic() + WORKSPACE_TIMEOUT
     while _get_workspace(state, workspace_id).get("phase") != "deleted":

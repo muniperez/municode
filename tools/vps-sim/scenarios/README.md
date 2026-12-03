@@ -65,8 +65,9 @@ account and ARM plan through the seeded API using only
 `vps-sim-test-only`, and adds simulator-only arm64 stock-Ubuntu policy to the
 disposable control plane over its pinned seed SSH connection. It then creates
 and lists a local-storage workspace, exercises T3 through its on-demand TLS
-hostname, verifies stop/start retain the provider server ID and IPv4, and
-confirms deletion removed the server, Primary IP and firewall.
+hostname, verifies stop/start retain the provider server ID and IPv4, stops the
+workspace before deletion, and confirms deletion removed the server, Primary IP
+and firewall.
 
 The emulator is supervised for this scenario. It injects an uncertain server
 create response and checks that the worker reconciles exactly one server. In a

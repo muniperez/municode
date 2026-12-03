@@ -192,6 +192,18 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         self.assertTrue(request["startPrimaryVm"])
         self.assertEqual("plan_1", request["planId"])
 
+    def test_workspace_is_stopped_and_confirmed_before_delete(self):
+        state = make_state(self.root)
+        state.facts.update(organization_id="org_1")
+        with mock.patch.object(lifecycle, "_api", return_value={}) as api, \
+                mock.patch.object(lifecycle, "_wait_workspace", return_value={"phase": "stopped"}) as wait:
+            result = lifecycle._stop_workspace(state, "workspace_1")
+        api.assert_called_once_with(
+            state, "POST", "/api/development-workspaces/workspace_1/stop?organizationId=org_1")
+        wait.assert_called_once_with(
+            state, "workspace_1", phase="stopped", desired="stopped", timeout=900)
+        self.assertEqual("stopped", result["phase"])
+
     def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
         state = make_state(self.root)
         old = mock.Mock(url="http://127.0.0.1:41000/v1/")
