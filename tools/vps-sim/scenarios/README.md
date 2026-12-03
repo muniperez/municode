@@ -71,7 +71,7 @@ and firewall.
 
 The emulator is supervised for this scenario. It injects an uncertain server
 create response, verifies the worker fails closed with exactly one owned
-server, and force-deletes that disposable workspace after checking ownership.
+server, then exercises the never-enrolled local-workspace stop/delete fence.
 In a separate final case, the scenario kills the run-owned emulator while a
 delayed server-create request is in flight. The supervisor must report `EmulatorLost`,
 the durable emulator snapshot must show no server was created at that boundary,

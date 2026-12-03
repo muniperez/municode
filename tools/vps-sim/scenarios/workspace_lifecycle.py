@@ -707,12 +707,11 @@ def step_stop_start(state: WorkspaceLifecycleState) -> Dict[str, Any]:
             "same_server_id": True, "same_ipv4": True}
 
 
-def _delete_workspace(state: WorkspaceLifecycleState, workspace_id: str, *, force: bool = False) -> Dict[str, Any]:
-    query = {"organizationId": state.facts["organization_id"], "confirmPermanentDeletion": "true"}
-    if force:
-        query["force"] = "true"
+def _delete_workspace(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, Any]:
     path = "/api/development-workspaces/{}?{}".format(
-        urllib.parse.quote(workspace_id, safe=""), urllib.parse.urlencode(query))
+        urllib.parse.quote(workspace_id, safe=""),
+        urllib.parse.urlencode({"organizationId": state.facts["organization_id"],
+                                "confirmPermanentDeletion": "true"}))
     response = _api(state, "DELETE", path, expected=(200, 202))
     return response if isinstance(response, dict) else {}
 
@@ -723,6 +722,42 @@ def _stop_workspace(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[s
         urllib.parse.urlencode({"organizationId": state.facts["organization_id"]}))
     _api(state, "POST", path)
     return _wait_workspace(state, workspace_id, phase="stopped", desired="stopped", timeout=900)
+
+
+def _stop_unenrolled_uncertain_create(state: WorkspaceLifecycleState, workspace_id: str,
+                                      workspace: Dict[str, Any]) -> Dict[str, Any]:
+    vm = _vm(state, workspace)
+    reconcile_path = "/api/development-workspaces/{}/vms/{}/reconcile-start?{}".format(
+        urllib.parse.quote(workspace_id, safe=""), urllib.parse.quote(vm["id"], safe=""),
+        urllib.parse.urlencode({"organizationId": state.facts["organization_id"]}))
+    _api(state, "POST", reconcile_path, {"generation": vm["generation"]})
+
+    stop_path = "/api/development-workspaces/{}/stop?{}".format(
+        urllib.parse.quote(workspace_id, safe=""),
+        urllib.parse.urlencode({"organizationId": state.facts["organization_id"]}))
+    deadline = time.monotonic() + 180
+    while True:
+        try:
+            _api(state, "POST", stop_path)
+            break
+        except StepFailed as error:
+            if "HTTP 409 (workspace_transition_in_progress)" not in str(error):
+                raise
+            if time.monotonic() >= deadline:
+                raise StepFailed("uncertain create reconciliation did not release its worker lease") from error
+            state.sleep(2)
+
+    deadline = time.monotonic() + WORKSPACE_TIMEOUT
+    while True:
+        stopped = _get_workspace(state, workspace_id)
+        if (stopped.get("phase") == "blocked" and stopped.get("desiredState") == "stopped"
+                and stopped.get("errorCode") == "workspace_unenrolled_delete_required"):
+            return stopped
+        if stopped.get("errorCode") and stopped.get("phase") not in ("draining", "stopping"):
+            raise StepFailed("uncertain create stop ended in an unexpected workspace state")
+        if time.monotonic() >= deadline:
+            raise StepFailed("uncertain create stop did not reach the local-data deletion fence")
+        state.sleep(5)
 
 
 def _assert_provider_resources_removed(state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, int]:
@@ -773,7 +808,8 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     fired = _fault_state(state)
     if len(matches) != 1 or len((fired or {}).get("fired", [])) != 1:
         raise StepFailed("uncertain server create did not leave exactly one owned provider server")
-    _delete_workspace(state, workspace_id, force=True)
+    _stop_unenrolled_uncertain_create(state, workspace_id, workspace)
+    _delete_workspace(state, workspace_id)
     deadline = time.monotonic() + WORKSPACE_TIMEOUT
     while _get_workspace(state, workspace_id).get("phase") != "deleted":
         if time.monotonic() >= deadline:

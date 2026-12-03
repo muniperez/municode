@@ -204,17 +204,25 @@ class WorkspaceLifecycleTests(unittest.TestCase):
             state, "workspace_1", phase="stopped", desired="stopped", timeout=900)
         self.assertEqual("stopped", result["phase"])
 
-    def test_force_delete_keeps_permanent_confirmation_and_organization_scope(self):
+    def test_uncertain_create_reconciles_then_stops_before_delete_fence(self):
         state = make_state(self.root)
         state.facts.update(organization_id="org_1")
-        state.runner = ApiRunner({"status": 202, "body": {"phase": "deleting"}})
-        result = lifecycle._delete_workspace(state, "workspace_1", force=True)
-        self.assertEqual({"phase": "deleting"}, result)
-        script, _, _ = state.runner.calls[0]
-        self.assertIn("DELETE", script)
-        self.assertIn("confirmPermanentDeletion=true", script)
-        self.assertIn("force=true", script)
-        self.assertIn("organizationId=org_1", script)
+        workspace = {"id": "workspace_1", "primaryVmId": "vm_1"}
+        transition = lifecycle.StepFailed("control-plane API POST /stop returned HTTP 409 (workspace_transition_in_progress)")
+        calls = [
+            mock.call(state, "POST", "/api/development-workspaces/workspace_1/vms/vm_1/reconcile-start?organizationId=org_1",
+                      {"generation": 1}),
+            mock.call(state, "POST", "/api/development-workspaces/workspace_1/stop?organizationId=org_1"),
+            mock.call(state, "POST", "/api/development-workspaces/workspace_1/stop?organizationId=org_1"),
+        ]
+        with mock.patch.object(lifecycle, "_vm", return_value={"id": "vm_1", "generation": 1}), \
+                mock.patch.object(lifecycle, "_api", side_effect=[None, transition, None]) as api, \
+                mock.patch.object(lifecycle, "_get_workspace", return_value={
+                    "phase": "blocked", "desiredState": "stopped",
+                    "errorCode": "workspace_unenrolled_delete_required"}):
+            stopped = lifecycle._stop_unenrolled_uncertain_create(state, "workspace_1", workspace)
+        self.assertEqual("workspace_unenrolled_delete_required", stopped["errorCode"])
+        self.assertEqual(calls, api.call_args_list)
 
     def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
         state = make_state(self.root)
