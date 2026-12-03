@@ -123,7 +123,7 @@ def _pinned_ssh_prefix(args):
     config_home = os.environ.get("XDG_CONFIG_HOME")
     if not config_home or not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", args.instance or ""):
         raise RuntimeError("cannot identify the pinned instance connection")
-    instance_dir = Path(config_home) / "instances" / args.instance
+    instance_dir = Path(config_home) / "municode" / "instances" / args.instance
     entry = _read(instance_dir / "instance.json")
     ssh = entry.get("ssh")
     if not isinstance(ssh, dict):

@@ -187,7 +187,7 @@ class BackupRestoreTests(unittest.TestCase):
 
     def test_pinned_stop_unit_uses_instance_identity_and_host_key(self):
         config = Path(self.root, "config")
-        instance = config / "instances" / "cloud.vps-sim.example.com"
+        instance = config / "municode" / "instances" / "cloud.vps-sim.example.com"
         instance.mkdir(parents=True)
         identity = instance / "id_ed25519"
         identity.write_text("synthetic private key")
@@ -223,7 +223,7 @@ class BackupRestoreTests(unittest.TestCase):
 
     def test_pinned_stop_unit_requires_inactive_state(self):
         config = Path(self.root, "config")
-        instance = config / "instances" / "cloud.vps-sim.example.com"
+        instance = config / "municode" / "instances" / "cloud.vps-sim.example.com"
         instance.mkdir(parents=True)
         identity = Path(self.root, "identity")
         identity.write_text("identity")
@@ -252,7 +252,7 @@ class BackupRestoreTests(unittest.TestCase):
 
     def test_pinned_stop_unit_rejects_host_key_not_matching_instance_record(self):
         config = Path(self.root, "config")
-        instance = config / "instances" / "cloud.vps-sim.example.com"
+        instance = config / "municode" / "instances" / "cloud.vps-sim.example.com"
         instance.mkdir(parents=True)
         identity = instance / "id_ed25519"
         identity.write_text("synthetic private key")
