@@ -247,6 +247,25 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                     lifecycle.StepFailed, "workspace deletion blocked \\(delete_server_identity_mismatch\\)"):
                 lifecycle._wait_workspace_deleted(state, "workspace_1", timeout=300)
 
+    def test_unknown_workspace_error_message_keeps_generic_state_category(self):
+        workspace = {
+            "phase": "blocked", "errorCode": "workspace_delete_identity_mismatch",
+            "errorMessage": "Unrecognized private detail",
+        }
+        self.assertEqual("delete_identity_mismatch", lifecycle._workspace_state_category(workspace))
+
+    def test_uncertain_server_identity_waits_for_complete_provider_readback(self):
+        incomplete = {
+            "status": "initializing",
+            "public_net": {"ipv4": {"id": 7, "ip": None}, "firewalls": [{"status": "pending"}]},
+        }
+        complete = {
+            "status": "running",
+            "public_net": {"ipv4": {"id": 7, "ip": "198.18.0.7"}, "firewalls": [{"status": "applied"}]},
+        }
+        self.assertFalse(lifecycle._server_identity_is_stable(incomplete))
+        self.assertTrue(lifecycle._server_identity_is_stable(complete))
+
     def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
         state = make_state(self.root)
         old = mock.Mock(url="http://127.0.0.1:41000/v1/")
