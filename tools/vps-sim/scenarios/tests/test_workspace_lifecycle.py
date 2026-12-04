@@ -139,6 +139,18 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         self.assertIn('"Authorization": "Bearer " + token', lifecycle._API_CLIENT)
         self.assertEqual(seed_deploy.SIM_TOKEN, json.loads(payload)["credential"])
 
+    def test_api_failures_do_not_report_resource_identifiers(self):
+        state = make_state(self.root)
+        state.runner = ApiRunner({
+            "status": 409, "body": {"error": {"code": "workspace_operation_stale"}},
+        })
+        with self.assertRaisesRegex(lifecycle.StepFailed, "HTTP 409 \\(workspace_operation_stale\\)") as caught:
+            lifecycle._api(
+                state, "POST",
+                "/api/development-workspaces/private_workspace/vms/private_vm/reconcile-start")
+        self.assertNotIn("private_workspace", str(caught.exception))
+        self.assertNotIn("private_vm", str(caught.exception))
+
     def test_provider_registration_uses_simulator_account_and_arm64_plan(self):
         state = make_state(self.root)
         state.runner = ApiRunner(None)
@@ -208,15 +220,18 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         state = make_state(self.root)
         state.facts.update(organization_id="org_1")
         workspace = {"id": "workspace_1", "primaryVmId": "vm_1"}
-        transition = lifecycle.StepFailed("control-plane API POST /stop returned HTTP 409 (workspace_transition_in_progress)")
+        stale = lifecycle.StepFailed("control-plane API request returned HTTP 409 (workspace_operation_stale)")
+        transition = lifecycle.StepFailed("control-plane API request returned HTTP 409 (workspace_transition_in_progress)")
         calls = [
+            mock.call(state, "POST", "/api/development-workspaces/workspace_1/vms/vm_1/reconcile-start?organizationId=org_1",
+                      {"generation": 1}),
             mock.call(state, "POST", "/api/development-workspaces/workspace_1/vms/vm_1/reconcile-start?organizationId=org_1",
                       {"generation": 1}),
             mock.call(state, "POST", "/api/development-workspaces/workspace_1/stop?organizationId=org_1"),
             mock.call(state, "POST", "/api/development-workspaces/workspace_1/stop?organizationId=org_1"),
         ]
         with mock.patch.object(lifecycle, "_vm", return_value={"id": "vm_1", "generation": 1}), \
-                mock.patch.object(lifecycle, "_api", side_effect=[None, transition, None]) as api, \
+                mock.patch.object(lifecycle, "_api", side_effect=[stale, None, transition, None]) as api, \
                 mock.patch.object(lifecycle, "_get_workspace", return_value={
                     "phase": "blocked", "desiredState": "stopped",
                     "errorCode": "workspace_unenrolled_delete_required"}):
@@ -231,7 +246,7 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                 mock.patch.object(lifecycle, "_api", return_value=None), \
                 mock.patch.object(lifecycle, "_get_workspace", return_value={
                     "phase": "draining", "desiredState": "stopped"}), \
-                mock.patch.object(lifecycle.time, "monotonic", side_effect=[0, 0, 301]):
+                mock.patch.object(lifecycle.time, "monotonic", side_effect=[0, 0, 0, 301]):
             with self.assertRaisesRegex(
                     lifecycle.StepFailed,
                     "uncertain create stop timed out before the local-data deletion fence \\(stop_pending\\)"):

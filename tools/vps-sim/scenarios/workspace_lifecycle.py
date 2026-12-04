@@ -129,8 +129,8 @@ def _api(state: WorkspaceLifecycleState, method: str, path: str, body: Optional[
         if isinstance(value, dict):
             code = ((value.get("error") or {}).get("code") if isinstance(value.get("error"), dict) else None) \
                 or value.get("code") or ""
-        raise StepFailed("control-plane API {} {} returned HTTP {}{}".format(
-            method, path.split("?", 1)[0], status, " ({})".format(code) if code else ""))
+        raise StepFailed("control-plane API request returned HTTP {}{}".format(
+            status, " ({})".format(code) if code else ""))
     return value
 
 
@@ -811,7 +811,17 @@ def _stop_unenrolled_uncertain_create(state: WorkspaceLifecycleState, workspace_
     reconcile_path = "/api/development-workspaces/{}/vms/{}/reconcile-start?{}".format(
         urllib.parse.quote(workspace_id, safe=""), urllib.parse.quote(vm["id"], safe=""),
         urllib.parse.urlencode({"organizationId": state.facts["organization_id"]}))
-    _api(state, "POST", reconcile_path, {"generation": vm["generation"]})
+    reconcile_deadline = time.monotonic() + 180
+    while True:
+        try:
+            _api(state, "POST", reconcile_path, {"generation": vm["generation"]})
+            break
+        except StepFailed as error:
+            if "HTTP 409 (workspace_operation_stale)" not in str(error):
+                raise StepFailed("uncertain create reconciliation was refused") from error
+            if time.monotonic() >= reconcile_deadline:
+                raise StepFailed("uncertain create reconciliation did not release its worker lease") from error
+            state.sleep(2)
 
     stop_path = "/api/development-workspaces/{}/stop?{}".format(
         urllib.parse.quote(workspace_id, safe=""),
