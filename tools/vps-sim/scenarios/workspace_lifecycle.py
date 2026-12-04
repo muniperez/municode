@@ -855,6 +855,96 @@ def _assert_provider_resources_removed(state: WorkspaceLifecycleState, workspace
     return counts
 
 
+def _assert_uncertain_delete_fails_closed(
+        state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, str]:
+    _delete_workspace(state, workspace_id)
+    try:
+        _wait_workspace_deleted(state, workspace_id, timeout=UNCERTAIN_CREATE_TIMEOUT)
+    except StepFailed as error:
+        if str(error) != "workspace deletion blocked (delete_server_identity_mismatch)":
+            raise StepFailed("uncertain workspace deletion did not hit the expected identity fence") from error
+    else:
+        raise StepFailed("uncertain workspace deletion unexpectedly completed")
+    current = _get_workspace(state, workspace_id)
+    if (current.get("phase") != "blocked"
+            or current.get("errorCode") != "workspace_delete_identity_mismatch"
+            or _workspace_state_category(current) != "delete_server_identity_mismatch"):
+        raise StepFailed("uncertain workspace deletion did not remain blocked by its identity fence")
+    return {"phase": "blocked", "delete_blocker": "delete_server_identity_mismatch"}
+
+
+def _is_uncertain_workspace_owner(labels: Any, state: WorkspaceLifecycleState) -> bool:
+    return (isinstance(labels, dict) and labels.get("managed-by") == "municode"
+            and labels.get("organization") == state.facts["organization_id"]
+            and labels.get("workspace") == state.facts["unknown_workspace_id"]
+            and labels.get("kind") == "primary")
+
+
+def _cleanup_uncertain_server(state: WorkspaceLifecycleState, server: Dict[str, Any]) -> Dict[str, int]:
+    labels = server.get("labels") or {}
+    if not _is_uncertain_workspace_owner(labels, state):
+        raise StepFailed("uncertain server cleanup refused an ownership mismatch")
+    server_id = str(server["id"])
+    network = server.get("public_net") or {}
+    ipv4 = network.get("ipv4") or {}
+    ip_id = str(ipv4["id"]) if ipv4.get("id") is not None else None
+    if ip_id is None:
+        raise StepFailed("simulator cleanup refused an incomplete primary IP identity")
+    firewalls = network.get("firewalls") or []
+    if any(not isinstance(item, dict) or item.get("id") is None for item in firewalls):
+        raise StepFailed("simulator cleanup refused an invalid firewall identity")
+    firewall_ids = [str(item["id"]) for item in firewalls]
+    for firewall_id in firewall_ids:
+        status, payload = _emulator(
+            state, "GET", "firewalls/" + urllib.parse.quote(firewall_id, safe=""))
+        firewall = payload.get("firewall") if isinstance(payload, dict) else None
+        applied_to = firewall.get("applied_to") if isinstance(firewall, dict) else None
+        if (status != 200 or not isinstance(firewall, dict)
+                or not _is_uncertain_workspace_owner(firewall.get("labels"), state)
+                or not isinstance(applied_to, list)
+                or any(not isinstance(item, dict) or not isinstance(item.get("server"), dict)
+                       or item["server"].get("id") != server["id"] for item in applied_to)
+                or any(not isinstance(item, dict) for item in applied_to)
+                or len(applied_to) != 1):
+            raise StepFailed("simulator cleanup refused an unverified firewall")
+
+    status, _ = _emulator(state, "DELETE", "servers/" + urllib.parse.quote(server_id, safe=""))
+    if status != 200:
+        raise StepFailed("simulator cleanup could not remove the owned uncertain server")
+    status, _ = _emulator(state, "GET", "servers/" + urllib.parse.quote(server_id, safe=""))
+    if status != 404:
+        raise StepFailed("simulator cleanup could not confirm uncertain server absence")
+
+    status, payload = _emulator(state, "GET", "primary_ips/" + urllib.parse.quote(ip_id, safe=""))
+    if status == 200:
+        primary = payload.get("primary_ip") if isinstance(payload, dict) else None
+        if not isinstance(primary, dict) or primary.get("assignee_id") is not None:
+            raise StepFailed("simulator cleanup refused an assigned primary IP")
+        status, _ = _emulator(state, "DELETE", "primary_ips/" + urllib.parse.quote(ip_id, safe=""))
+        if status != 204:
+            raise StepFailed("simulator cleanup could not remove the owned primary IP")
+        status, _ = _emulator(state, "GET", "primary_ips/" + urllib.parse.quote(ip_id, safe=""))
+    if status != 404:
+        raise StepFailed("simulator cleanup could not confirm primary IP absence")
+
+    for firewall_id in firewall_ids:
+        path = "firewalls/" + urllib.parse.quote(firewall_id, safe="")
+        status, payload = _emulator(state, "GET", path)
+        if status == 404:
+            continue
+        firewall = payload.get("firewall") if isinstance(payload, dict) else None
+        applied_to = firewall.get("applied_to") if isinstance(firewall, dict) else None
+        if (status != 200 or not isinstance(firewall, dict)
+                or not _is_uncertain_workspace_owner(firewall.get("labels"), state)
+                or applied_to):
+            raise StepFailed("simulator cleanup refused an unverified firewall")
+        status, _ = _emulator(state, "DELETE", path)
+        if status != 204:
+            raise StepFailed("simulator cleanup could not remove the owned firewall")
+
+    return _assert_provider_resources_removed(state, state.facts["unknown_workspace_id"])
+
+
 def step_delete(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     workspace_id = state.facts["workspace_id"]
     _stop_workspace(state, workspace_id)
@@ -886,11 +976,11 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
         raise StepFailed("uncertain server create did not leave exactly one owned provider server")
     _wait_uncertain_server_ready(state, str(matches[0]["id"]))
     _stop_unenrolled_uncertain_create(state, workspace_id, workspace)
-    _delete_workspace(state, workspace_id)
-    _wait_workspace_deleted(state, workspace_id, timeout=UNCERTAIN_CREATE_TIMEOUT)
-    _assert_provider_resources_removed(state, workspace_id)
+    deletion = _assert_uncertain_delete_fails_closed(state, workspace_id)
+    removed = _cleanup_uncertain_server(state, matches[0])
     return {"outcome_unknown_injected": True, "fault_fired": True, "server_creates": len(matches),
-            "fail_closed": True, "workspace_deleted": True, "cleanup": "complete"}
+            "workspace_phase": "blocked", "delete_refused": True,
+            "delete_blocker": deletion["delete_blocker"], "simulator_cleanup": removed}
 
 
 def step_emulator_loss_recovery(state: WorkspaceLifecycleState) -> Dict[str, Any]:

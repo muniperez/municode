@@ -266,6 +266,64 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         self.assertFalse(lifecycle._server_identity_is_stable(incomplete))
         self.assertTrue(lifecycle._server_identity_is_stable(complete))
 
+    def test_uncertain_delete_records_expected_fail_closed_identity_fence(self):
+        state = make_state(self.root)
+        expected = lifecycle.StepFailed("workspace deletion blocked (delete_server_identity_mismatch)")
+        blocked = {
+            "phase": "blocked", "errorCode": "workspace_delete_identity_mismatch",
+            "errorMessage": "The retained VPS placement or IP changed.",
+        }
+        with mock.patch.object(lifecycle, "_delete_workspace") as delete, \
+                mock.patch.object(lifecycle, "_wait_workspace_deleted", side_effect=expected), \
+                mock.patch.object(lifecycle, "_get_workspace", return_value=blocked):
+            evidence = lifecycle._assert_uncertain_delete_fails_closed(state, "workspace_1")
+        delete.assert_called_once_with(state, "workspace_1")
+        self.assertEqual(
+            {"phase": "blocked", "delete_blocker": "delete_server_identity_mismatch"}, evidence)
+
+    def test_uncertain_server_cleanup_removes_only_labeled_resources(self):
+        state = make_state(self.root)
+        state.facts.update(organization_id="org_1", unknown_workspace_id="workspace_1")
+        labels = {
+            "managed-by": "municode", "organization": "org_1",
+            "workspace": "workspace_1", "kind": "primary",
+        }
+        server = {
+            "id": 7, "labels": labels,
+            "public_net": {"ipv4": {"id": 8}, "firewalls": [{"id": 9, "status": "applied"}]},
+        }
+        responses = [
+            (200, {"firewall": {"labels": labels,
+                                "applied_to": [{"type": "server", "server": {"id": 7}}]}}),
+            (200, {}), (404, {}), (404, {}),
+            (200, {"firewall": {"labels": labels, "applied_to": []}}), (204, None),
+            (200, {"servers": []}), (200, {"primary_ips": []}), (200, {"firewalls": []}),
+        ]
+        with mock.patch.object(lifecycle, "_emulator", side_effect=responses) as emulator:
+            removed = lifecycle._cleanup_uncertain_server(state, server)
+        self.assertEqual({"servers": 0, "primary_ips": 0, "firewalls": 0}, removed)
+        calls = [(call.args[1], call.args[2]) for call in emulator.call_args_list]
+        self.assertEqual([
+            ("GET", "firewalls/9"), ("DELETE", "servers/7"), ("GET", "servers/7"),
+            ("GET", "primary_ips/8"), ("GET", "firewalls/9"), ("DELETE", "firewalls/9"),
+            ("GET", "servers"), ("GET", "primary_ips"), ("GET", "firewalls"),
+        ], calls)
+
+    def test_uncertain_server_cleanup_refuses_foreign_firewall_before_deleting_server(self):
+        state = make_state(self.root)
+        state.facts.update(organization_id="org_1", unknown_workspace_id="workspace_1")
+        server = {
+            "id": 7,
+            "labels": {"managed-by": "municode", "organization": "org_1",
+                       "workspace": "workspace_1", "kind": "primary"},
+            "public_net": {"ipv4": {"id": 8}, "firewalls": [{"id": 9}]},
+        }
+        with mock.patch.object(lifecycle, "_emulator", return_value=(200, {
+                "firewall": {"labels": {"managed-by": "other"}, "applied_to": []}})) as emulator:
+            with self.assertRaisesRegex(lifecycle.StepFailed, "refused an unverified firewall"):
+                lifecycle._cleanup_uncertain_server(state, server)
+        emulator.assert_called_once_with(state, "GET", "firewalls/9")
+
     def test_t3_timeout_retries_with_a_fresh_launch_url(self):
         state = make_state(self.root)
         state.facts["workspace_id"] = "workspace_1"
