@@ -272,13 +272,8 @@ class WorkspaceLifecycleTests(unittest.TestCase):
     def test_uncertain_delete_records_expected_fail_closed_identity_fence(self):
         state = make_state(self.root)
         expected = lifecycle.StepFailed("workspace deletion blocked (delete_server_identity_mismatch)")
-        blocked = {
-            "phase": "blocked", "errorCode": "workspace_delete_identity_mismatch",
-            "errorMessage": "The retained VPS placement or IP changed.",
-        }
         with mock.patch.object(lifecycle, "_delete_workspace") as delete, \
-                mock.patch.object(lifecycle, "_wait_workspace_deleted", side_effect=expected), \
-                mock.patch.object(lifecycle, "_get_workspace", return_value=blocked):
+                mock.patch.object(lifecycle, "_wait_workspace_deleted", side_effect=expected):
             evidence = lifecycle._assert_uncertain_delete_fails_closed(state, "workspace_1")
         delete.assert_called_once_with(state, "workspace_1")
         self.assertEqual(

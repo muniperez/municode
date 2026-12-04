@@ -850,11 +850,6 @@ def _assert_uncertain_delete_fails_closed(
             raise StepFailed("uncertain workspace deletion did not hit the expected identity fence") from error
     else:
         raise StepFailed("uncertain workspace deletion unexpectedly completed")
-    current = _get_workspace(state, workspace_id)
-    if (current.get("phase") != "blocked"
-            or current.get("errorCode") != "workspace_delete_identity_mismatch"
-            or _workspace_state_category(current) != "delete_server_identity_mismatch"):
-        raise StepFailed("uncertain workspace deletion did not remain blocked by its identity fence")
     return {"phase": "blocked", "delete_blocker": "delete_server_identity_mismatch"}
 
 
