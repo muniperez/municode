@@ -17,7 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "harness" / "tests"))
 from support import FakeHost, scratch_dir  # noqa: E402
 
-from harness import components  # noqa: E402
+from harness import components, emulator_supervisor  # noqa: E402
 from scenarios import registry, seed_deploy, workspace_lifecycle as lifecycle  # noqa: E402
 
 
@@ -374,6 +374,29 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                          tuple(lifecycle.OUTCOME_UNKNOWN_FAULT[key] for key in ("method", "path", "kind")))
         self.assertEqual(("POST", "/v1/servers", "delay", 30),
                          tuple(lifecycle.IN_FLIGHT_FAULT[key] for key in ("method", "path", "kind", "seconds")))
+
+    def test_emulator_loss_uses_supervisor_snapshot_and_closes_dns_before_loss(self):
+        state = make_state(self.root)
+        state.facts["organization_id"] = "org_1"
+        state.emulator = SimpleNamespace(pid=123, state_dir=self.root, url="http://127.0.0.1:41000/v1/")
+        state.dns = SimpleNamespace(close=mock.Mock())
+        state.components.supervised_emulator_status = mock.Mock(return_value={"status": "lost"})
+        state.components.attach_supervised_emulator = mock.Mock(
+            side_effect=emulator_supervisor.EmulatorLost("safe lost state"))
+        with mock.patch.object(lifecycle, "_set_faults"), \
+                mock.patch.object(lifecycle, "_create_workspace", return_value={"id": "workspace_1"}), \
+                mock.patch.object(lifecycle, "_fault_state", return_value={"fired": [
+                    {"method": "POST", "path": "/v1/servers", "kind": "delay"}]}), \
+                mock.patch.object(lifecycle.os, "kill"), \
+                mock.patch.object(lifecycle, "_api", return_value=None), \
+                mock.patch.object(lifecycle, "_get_workspace", return_value={"phase": "blocked"}), \
+                mock.patch.object(emulator_supervisor.service, "read_private_json", return_value={
+                    "state": {"servers": []}}):
+            result = lifecycle.step_emulator_loss_recovery(state)
+        self.assertEqual("EmulatorLost", result["loss_reported"])
+        self.assertEqual("not restarted with empty state", result["recovery"])
+        state.dns.close.assert_called_once_with()
+        state.components.attach_supervised_emulator.assert_called_once_with(state.context)
 
     def test_worker_failure_diagnostic_only_reports_allowlisted_fields(self):
         state = make_state(self.root)

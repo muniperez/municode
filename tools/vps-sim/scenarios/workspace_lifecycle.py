@@ -977,8 +977,9 @@ def step_emulator_loss_recovery(state: WorkspaceLifecycleState) -> Dict[str, Any
         state.sleep(1)
 
     handle = state.emulator
+    state.dns.close()
     os.kill(handle.pid, signal.SIGKILL)
-    from harness import emulator_service, emulator_supervisor
+    from harness import emulator_supervisor
 
     status = state.components.supervised_emulator_status(state.context)
     try:
@@ -990,10 +991,11 @@ def step_emulator_loss_recovery(state: WorkspaceLifecycleState) -> Dict[str, Any
     if status.get("status") != "lost" or not loss_reported:
         raise StepFailed("the run did not report EmulatorLost after its emulator process was killed")
 
+    service = emulator_supervisor.service
     try:
-        snapshot = emulator_service.read_private_json(os.path.join(handle.state_dir, emulator_service.STATE))
+        snapshot = service.read_private_json(os.path.join(handle.state_dir, service.STATE))
         emulator_state = snapshot.get("state") or {}
-    except (OSError, ValueError, emulator_service.PrivateFileError) as error:
+    except (OSError, ValueError, service.PrivateFileError) as error:
         raise StepFailed("the durable emulator snapshot could not verify the loss boundary") from error
     servers = _owned(emulator_state.get("servers", []), state.facts["organization_id"], workspace_id)
     if servers:
