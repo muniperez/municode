@@ -380,6 +380,7 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         state.facts["organization_id"] = "org_1"
         state.emulator = SimpleNamespace(pid=123, state_dir=self.root, url="http://127.0.0.1:41000/v1/")
         state.dns = SimpleNamespace(close=mock.Mock())
+        state.driver = SimpleNamespace(run=SimpleNamespace(set_test_resolver=mock.Mock()))
         state.components.supervised_emulator_status = mock.Mock(return_value={"status": "lost"})
         state.components.attach_supervised_emulator = mock.Mock(
             side_effect=emulator_supervisor.EmulatorLost("safe lost state"))
@@ -395,7 +396,7 @@ class WorkspaceLifecycleTests(unittest.TestCase):
             result = lifecycle.step_emulator_loss_recovery(state)
         self.assertEqual("EmulatorLost", result["loss_reported"])
         self.assertEqual("not restarted with empty state", result["recovery"])
-        state.dns.close.assert_called_once_with()
+        state.driver.run.set_test_resolver.assert_called_once_with(None, None)
         state.components.attach_supervised_emulator.assert_called_once_with(state.context)
 
     def test_worker_failure_diagnostic_only_reports_allowlisted_fields(self):

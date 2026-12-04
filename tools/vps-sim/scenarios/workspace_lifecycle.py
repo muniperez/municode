@@ -977,7 +977,7 @@ def step_emulator_loss_recovery(state: WorkspaceLifecycleState) -> Dict[str, Any
         state.sleep(1)
 
     handle = state.emulator
-    state.dns.close()
+    state.driver.run.set_test_resolver(None, None)
     os.kill(handle.pid, signal.SIGKILL)
     from harness import emulator_supervisor
 
