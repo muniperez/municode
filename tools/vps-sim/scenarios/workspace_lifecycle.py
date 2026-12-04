@@ -734,31 +734,35 @@ def step_create_and_list(state: WorkspaceLifecycleState) -> Dict[str, Any]:
 def step_t3(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     workspace = _get_workspace(state, state.facts["workspace_id"])
     vm = _vm(state, workspace)
-    launch = _api(state, "POST", "/api/development-workspaces/{}/vms/{}/launch".format(
-        urllib.parse.quote(workspace["id"], safe=""), urllib.parse.quote(vm["id"], safe="")),
-        {"generation": vm["generation"], "service": "t3"})
-    url = launch.get("url") if isinstance(launch, dict) else None
-    if not isinstance(url, str) or not url.startswith("https://"):
-        raise StepFailed("gateway did not issue an HTTPS T3 launch URL")
-    result = state.runner.sh("python3 -c {}".format(shlex.quote(_T3_PROBE)), timeout=120,
-                             input_bytes=url.encode("utf-8"))
-    if result.returncode:
-        raise StepFailed("T3 gateway request probe failed")
-    try:
-        probe_result = json.loads(result.output)
-    except (ValueError, AttributeError):
-        probe_result = {}
-    failure = probe_result.get("failure")
-    if failure in {
-        "tls_certificate_verification_failed", "tls_handshake_failed",
-        "dns_resolution_failed", "request_timeout", "connection_refused", "transport_error",
-    }:
-        raise StepFailed("T3 gateway request failed ({})".format(failure))
-    status = probe_result.get("status")
-    if status != 200:
-        raise StepFailed("T3 gateway returned HTTP {}".format(status))
-    from urllib.parse import urlsplit
-    return {"t3_http": status, "gateway_host": urlsplit(url).hostname, "tls_verified": True}
+    path = "/api/development-workspaces/{}/vms/{}/launch".format(
+        urllib.parse.quote(workspace["id"], safe=""), urllib.parse.quote(vm["id"], safe=""))
+    for attempt in range(2):
+        launch = _api(state, "POST", path, {"generation": vm["generation"], "service": "t3"})
+        url = launch.get("url") if isinstance(launch, dict) else None
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise StepFailed("gateway did not issue an HTTPS T3 launch URL")
+        result = state.runner.sh("python3 -c {}".format(shlex.quote(_T3_PROBE)), timeout=120,
+                                 input_bytes=url.encode("utf-8"))
+        if result.returncode:
+            raise StepFailed("T3 gateway request probe failed")
+        try:
+            probe_result = json.loads(result.output)
+        except (ValueError, AttributeError):
+            probe_result = {}
+        failure = probe_result.get("failure")
+        if failure == "request_timeout" and attempt == 0:
+            continue
+        if failure in {
+            "tls_certificate_verification_failed", "tls_handshake_failed",
+            "dns_resolution_failed", "request_timeout", "connection_refused", "transport_error",
+        }:
+            raise StepFailed("T3 gateway request failed ({})".format(failure))
+        status = probe_result.get("status")
+        if status != 200:
+            raise StepFailed("T3 gateway returned HTTP {}".format(status))
+        from urllib.parse import urlsplit
+        return {"t3_http": status, "gateway_host": urlsplit(url).hostname, "tls_verified": True,
+                "attempts": attempt + 1}
 
 
 def step_stop_start(state: WorkspaceLifecycleState) -> Dict[str, Any]:

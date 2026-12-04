@@ -266,6 +266,26 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         self.assertFalse(lifecycle._server_identity_is_stable(incomplete))
         self.assertTrue(lifecycle._server_identity_is_stable(complete))
 
+    def test_t3_timeout_retries_with_a_fresh_launch_url(self):
+        state = make_state(self.root)
+        state.facts["workspace_id"] = "workspace_1"
+        state.runner = SimpleNamespace(sh=mock.Mock(side_effect=[
+            SimpleNamespace(returncode=0, output='{"failure":"request_timeout","status":null}'),
+            SimpleNamespace(returncode=0, output='{"failure":null,"status":200}'),
+        ]))
+        launches = [
+            {"url": "https://gateway.invalid/launch?code=first"},
+            {"url": "https://gateway.invalid/launch?code=second"},
+        ]
+        with mock.patch.object(lifecycle, "_get_workspace", return_value={"id": "workspace_1"}), \
+                mock.patch.object(lifecycle, "_vm", return_value={"id": "vm_1", "generation": 2}), \
+                mock.patch.object(lifecycle, "_api", side_effect=launches) as api:
+            result = lifecycle.step_t3(state)
+        self.assertEqual(2, result["attempts"])
+        self.assertEqual(2, api.call_count)
+        self.assertIn(b"code=first", state.runner.sh.call_args_list[0].kwargs["input_bytes"])
+        self.assertIn(b"code=second", state.runner.sh.call_args_list[1].kwargs["input_bytes"])
+
     def test_workspace_scenario_reattaches_seed_supervisor_after_runner_is_ready(self):
         state = make_state(self.root)
         old = mock.Mock(url="http://127.0.0.1:41000/v1/")
