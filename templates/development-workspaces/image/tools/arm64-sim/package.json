@@ -1,0 +1,10 @@
+{
+  "name": "municode-workspace-image-tools",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code-linux-arm64": "2.1.328",
+    "@google/gemini-cli": "0.71.1",
+    "@openai/codex": "0.169.0"
+  }
+}

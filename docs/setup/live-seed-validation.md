@@ -5,6 +5,13 @@ validation for a designated disposable machine and provider account. It has not
 been executed as part of implementation, and it must not use production
 credentials, existing customer data or a shared installation.
 
+The local VPS simulator is not provider qualification. Its Hetzner API, catalog,
+VMs, DNS and ACME are synthetic/local, and its simulator-only arm64 workspace
+path uses local storage. It does not establish real provider API or cloud-init
+behavior, provider firewall or volume support, public DNS or certificates, or
+amd64 release qualification. Use the live checks below for those claims; never
+promote local simulator evidence as live-provider evidence.
+
 ## Safety gates
 
 - [ ] Select a new, funded test provider account; record its billing and cleanup

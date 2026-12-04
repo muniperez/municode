@@ -215,6 +215,37 @@ public sealed class SeedHostTests
     }
 
     [Fact]
+    public async Task PreparationFailureReportsSafeSubcommandAndReason()
+    {
+        using var fixture = new HostFixture();
+        var state = State();
+        state.HostFingerprint = "SHA256:" + new string('A', 43);
+        var process = new PreparationFailureProcess(
+            "unrelated output\nMUNICODE_SEED_PREP_FAILURE step=apt-get-update exit=100 "
+            + "detail=E: Could not resolve https://mirror.invalid/?password=synthetic-secret "
+            + "password=synthetic-secret\n");
+
+        var error = await Assert.ThrowsAsync<CliCommandException>(() =>
+            new SeedHost(process, TimeSpan.Zero).PrepareAsync(state, fixture.Root, CancellationToken.None));
+
+        Assert.Contains("step 'apt-get-update' exited 100", error.Message);
+        Assert.Contains("Could not resolve", error.Message);
+        Assert.Contains("<url>", error.Message);
+        Assert.DoesNotContain("unrelated output", error.Message);
+        Assert.DoesNotContain("mirror.invalid", error.Message);
+        Assert.DoesNotContain("synthetic-secret", error.Message);
+        Assert.Contains("run_step apt-get-update", process.Script);
+        Assert.Contains("run_step apt-get-install", process.Script);
+
+        var untrusted = new PreparationFailureProcess(
+            "MUNICODE_SEED_PREP_FAILURE step=unknown exit=1 detail=untrusted-secret\n");
+        var untrustedError = await Assert.ThrowsAsync<CliCommandException>(() =>
+            new SeedHost(untrusted, TimeSpan.Zero).PrepareAsync(state, fixture.Root, CancellationToken.None));
+        Assert.DoesNotContain("unknown", untrustedError.Message);
+        Assert.DoesNotContain("untrusted-secret", untrustedError.Message);
+    }
+
+    [Fact]
     public void FingerprintRejectsWrongAddressOrAlgorithm()
     {
         var line = "203.0.113.10 ssh-ed25519 " + HostKey();
@@ -532,6 +563,26 @@ public sealed class SeedHostTests
             return Task.FromResult(Calls.Count == 1
                 ? new SeedProcessResult(255, "")
                 : new SeedProcessResult(0, hostLine is null ? "" : hostLine + "\n"));
+        }
+    }
+
+    private sealed class PreparationFailureProcess(string diagnostic) : ISeedProcess
+    {
+        public int CallCount { get; private set; }
+        public string Script { get; private set; } = "";
+
+        public Task<SeedProcessResult> RunAsync(
+            string fileName,
+            IReadOnlyList<string> arguments,
+            byte[]? input,
+            CancellationToken cancellationToken)
+        {
+            CallCount++;
+            Assert.Equal("ssh", fileName);
+            Assert.Null(input);
+            if (CallCount == 1) return Task.FromResult(new SeedProcessResult(0, ""));
+            Script = arguments[^1];
+            return Task.FromResult(new SeedProcessResult(100, diagnostic));
         }
     }
 

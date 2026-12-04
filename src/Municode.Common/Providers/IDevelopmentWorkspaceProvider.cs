@@ -1,6 +1,54 @@
 namespace Municode.Common.Providers;
 
-public sealed record WorkspaceCloudAction(string Resource, string Id, string Status);
+public sealed record WorkspaceCloudAction(
+    string Resource, string Id, string Status, string? ErrorCode = null, string? FailureType = null,
+    string? FailureStage = null, int? FailureExitCode = null, string? FailureCategory = null);
+
+public static class WorkspaceProviderDiagnostics
+{
+    private static readonly HashSet<string> ActionErrorCodes = new(StringComparer.Ordinal)
+    {
+        "action_failed", "driver_error", "invalid_input", "locked", "not_found",
+        "resource_in_use", "server_error", "unsupported_operation", "volume_busy"
+    };
+
+    private static readonly HashSet<string> FailureTypes = new(StringComparer.Ordinal)
+    {
+        "driver_error", "lima_address_unavailable", "lima_cleanup_required", "lima_driver_error",
+        "lima_inspect_failed", "lima_ownership", "lima_process_failed", "lima_process_start_failed",
+        "lima_process_timeout", "lima_snapshot_unavailable", "lima_unsupported", "os_error", "unexpected"
+    };
+
+    private static readonly HashSet<string> FailureStages = new(StringComparer.Ordinal)
+    {
+        "limactl_create", "limactl_start", "limactl_stop", "limactl_delete", "limactl_list",
+        "limactl_info", "limactl_shell", "limactl_copy", "lima_other"
+    };
+
+    private static readonly HashSet<string> FailureCategories = new(StringComparer.Ordinal)
+    {
+        "disk_full", "memory_pressure", "insufficient_memory", "insufficient_cpu",
+        "host_permission_denied", "port_conflict", "network_failure", "virtualization_unavailable",
+        "vz_error", "image_download_failed", "image_verification_failed", "image_unavailable",
+        "dependency_missing", "socket_path_too_long", "instance_name_collision",
+        "unsupported_architecture", "unsupported_vm_type", "invalid_configuration", "startup_timeout"
+    };
+
+    public static string? SafeActionErrorCode(string? code) =>
+        code is null ? null : ActionErrorCodes.Contains(code) ? code : "other";
+
+    public static string? SafeFailureType(string? type) =>
+        type is null ? null : FailureTypes.Contains(type) ? type : "other";
+
+    public static string? SafeFailureStage(string? stage) =>
+        stage is null ? null : FailureStages.Contains(stage) ? stage : "other";
+
+    public static int? SafeFailureExitCode(int? exitCode) =>
+        exitCode is >= -255 and <= 255 ? exitCode : null;
+
+    public static string? SafeFailureCategory(string? category) =>
+        category is null ? null : FailureCategories.Contains(category) ? category : "other";
+}
 
 public sealed record WorkspaceCloudServer(
     string Id, string Name, string Status, string Region, string Sku, string ImageId,

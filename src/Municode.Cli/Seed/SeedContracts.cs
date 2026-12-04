@@ -153,18 +153,23 @@ internal sealed record SeedPlan(
     SeedSelection Selection,
     SeedQuote Quote,
     SeedReleaseIdentity Release,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? InstanceName = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? InstanceName = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SeedSimulatorBinding? Simulator = null)
 {
     public string Approval
     {
         get
         {
             var stableQuote = Quote with { RetrievedAt = DateTimeOffset.UnixEpoch };
-            if (InstanceName is not null)
-                return SeedGuard.Hash(System.Text.Json.JsonSerializer.Serialize(
-                    new { Selection, Quote = stableQuote, Release, InstanceName }, SeedJournal.Json));
-            return SeedGuard.Hash(System.Text.Json.JsonSerializer.Serialize(
-                new { Selection, Quote = stableQuote, Release }, SeedJournal.Json));
+            // Optional members are omitted when unset so existing approval digests stay byte-identical.
+            object approved = (InstanceName, Simulator) switch
+            {
+                (null, null) => new { Selection, Quote = stableQuote, Release },
+                (_, null) => new { Selection, Quote = stableQuote, Release, InstanceName },
+                (null, _) => new { Selection, Quote = stableQuote, Release, Simulator },
+                _ => new { Selection, Quote = stableQuote, Release, InstanceName, Simulator }
+            };
+            return SeedGuard.Hash(System.Text.Json.JsonSerializer.Serialize(approved, SeedJournal.Json));
         }
     }
 }
@@ -202,6 +207,8 @@ internal sealed class SeedState
 
 internal interface ISeedProvider : IDisposable
 {
+    // True only for the MUNICODE_VPS_SIM_HETZNER_API endpoint in a simulator build.
+    bool IsSimulator => false;
     string CredentialScope(string operationId);
     Task<string> GetAccountIdentityAsync(CancellationToken cancellationToken);
     Task<SeedQuote> QuoteAsync(

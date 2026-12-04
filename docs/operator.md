@@ -43,6 +43,23 @@ directory and refuse a changed bundle. The host loads and checks the bundle's
 image archives before starting Compose and records trust `local-build`, which
 is also reported by `/health/version`. Cosign is not needed for this path.
 
+The VPS simulator is a separate, disposable local-e2e workflow, not a way to
+qualify a provider or a production installation. Its seed flags are accepted
+only by a CLI built with `-p:EnableVpsSimulator=true`, with Hetzner,
+`--trust local-build`, and the documented synthetic credential. Default CLI
+builds and signed releases reject the simulator options. See the
+[local-e2e guide](local-e2e.md) for supported hosts and the simulator workflow.
+
+When simulator settings are installed, the host keeps their record at
+`/var/lib/municode/simulator.json` with mode `0600`. It records the simulator
+Hetzner API URL and, when configured, the test ACME directory URL and CA
+SHA-256; the CA certificate is kept separately with the local release and
+mounted read-only into Caddy. Keep the host record with the installation and
+do not edit or remove it manually: deploy carries matching settings forward
+between local builds, rollback restores the previous record, and changed or
+missing settings fail closed. Signed releases cannot be deployed to a
+simulator installation.
+
 Plan also decides whether to reuse the same provider account for coding VMs in
 the first organization. The default is yes: an interactive terminal asks
 `[Y/n]`, unattended plans choose yes, and `--workspace-provider no` opts out.
