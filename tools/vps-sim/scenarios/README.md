@@ -14,7 +14,7 @@ For Apple Silicon requirements, workflow, evidence and test tiers, see the
 | `seed-deploy` | Available (#366) |
 | `upgrade-rollback` | Available (#367) |
 | `backup-restore` | Available (#368) |
-| `workspace-lifecycle` | Planned (#369); not registered on this branch |
+| `workspace-lifecycle` | Available (#369) |
 
 The scenario registry is authoritative for what can run. `Available` means a
 scenario is registered; it is not evidence that a live run passed.
@@ -58,6 +58,44 @@ To reuse a prebuilt bundle for the same clean revision, set
 `VPS_SIM_BUNDLE_DIR=<release output directory>`. The scenario rejects a bundle
 whose revision, dirty flag or platform differs.
 
+## workspace-lifecycle (#369)
+
+This scenario reuses `seed-deploy`, registers a separate Hetzner simulator
+account and ARM plan through the seeded API using only
+`vps-sim-test-only`, and adds simulator-only arm64 stock-Ubuntu policy to the
+disposable control plane over its pinned seed SSH connection. It then creates
+and lists a local-storage workspace, exercises T3 through its on-demand TLS
+hostname, verifies stop/start retain the provider server ID and IPv4, stops the
+workspace before deletion, and confirms deletion removed the server, Primary IP
+and firewall.
+
+The emulator is supervised for this scenario. It injects an uncertain server
+create response, verifies the worker fails closed with exactly one owned
+server, then verifies that the never-enrolled workspace remains blocked when
+deletion cannot verify the retained VPS identity. It records the expected
+identity-fence category and removes only the labeled server and its attached
+simulator resources directly through the emulator, so the later emulator-loss
+case starts from empty provider state.
+In a separate final case, the scenario kills the run-owned emulator while a
+delayed server-create request is in flight. The supervisor must report `EmulatorLost`,
+the durable emulator snapshot must show no server was created at that boundary,
+and workspace deletion must not be reported complete while provider state is
+unavailable. The emulator is not restarted over empty state; normal run teardown
+removes the run-owned Lima instances after verifying the emulator process exited.
+This tests local failure handling only, not provider qualification.
+
+The T3 probe verifies TLS and transport using the runner's installed CA store.
+A request timeout is retried once with a fresh launch URL; remaining failures
+report only an allowlisted category such as DNS, certificate, timeout,
+connection-refused, or generic transport failure. Exception text is excluded.
+
+If workspace reconciliation fails, the scenario emits only fixed worker failure
+sites, allowlisted provider action codes, and categorized Lima failure types.
+Operation/resource identifiers, exception messages, user-data, and raw container
+logs are never included in the report. Raw Lima host-agent logs, the serial-log
+tail and `limactl start` stderr are retained separately in the owner-only run
+artifact directory for local diagnosis; do not attach them to issues or PRs.
+
 ## backup-restore (#368)
 
 This scenario seeds from `--previous-source`, then deploys a distinct
@@ -100,7 +138,7 @@ tools/vps-sim/vps-sim --checkout OWNER_CHECKOUT run upgrade-rollback \
 The run owns its Lima resources and local evidence under the selected checkout's
 ignored `.local/artifacts/`.
 
-## Adding a scenario (#369)
+## Adding a scenario (#367, #368, #369)
 
 1. Add a module with these members:
    - `NAME`

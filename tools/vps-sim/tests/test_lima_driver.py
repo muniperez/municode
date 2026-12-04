@@ -54,6 +54,14 @@ def public_key(byte):
     return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
 
 
+def rsa_public_key(byte):
+    def field(value):
+        return len(value).to_bytes(4, "big") + value
+
+    blob = field(b"ssh-rsa") + field(b"\x01\x00\x01") + field(b"\x00" + bytes([byte]) * 128)
+    return "ssh-rsa " + base64.b64encode(blob).decode("ascii")
+
+
 class FakeRunner:
     def __init__(self):
         self.calls = []
@@ -61,11 +69,16 @@ class FakeRunner:
         self.foreign = []
         self.bad_ip = False
         self.statuses = {}
+        self.available_memory_gib = 12
         # With leases set, guest IPv4s follow the instance name, which Lima hashes into the MAC.
         self.leases = None
 
     def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
         args = [str(x) for x in argv]
+        if args[0] == "/usr/bin/vm_stat":
+            pages = self.available_memory_gib * driver.GIB // 16384
+            return ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                    "Pages free: {}\nPages inactive: 0\nPages speculative: 0\n".format(pages)).encode()
         self.calls.append((args, dict(env)))
         if args[-1:] == ["--version"]:
             return b"limactl version 2.3.0\n"
@@ -104,9 +117,13 @@ class FakeRunner:
         if args[1] == "create":
             instance = args[args.index("--name") + 1]
             if self.fail == "create-timeout-absent":
-                raise driver.ProcessTimeout("create timed out")
+                raise driver.ProcessTimeout("create timed out", stage="limactl_create",
+                                            stderr=b"failed to download image")
             if self.fail == "create-fail-absent":
                 raise driver.DriverError("create failed")
+            if self.fail == "create-process-fail-absent":
+                raise driver.ProcessFailed(
+                    "limactl_create", 1, "invalid_configuration", b"synthetic secret config error")
             (home / instance).mkdir()
             config = json.loads(Path(args[-1]).read_text())
             source = config["images"][0]["location"]
@@ -115,7 +132,8 @@ class FakeRunner:
             (home / "_config").mkdir(exist_ok=True)
             (home / "_config" / "user.pub").write_text(public_key(1))
             if self.fail == "create-timeout":
-                raise driver.ProcessTimeout("create timed out")
+                raise driver.ProcessTimeout("create timed out", stage="limactl_create",
+                                            stderr=b"failed to download image")
             if self.fail == "create":
                 raise driver.DriverError("create failed")
             return b""
@@ -124,6 +142,12 @@ class FakeRunner:
             state = home / ".s" / instance
             if self.fail == "start-timeout":
                 raise driver.ProcessTimeout("start timed out")
+            if self.fail == "start-process":
+                (home / instance / "ha.stderr.log").write_bytes(b"synthetic host agent diagnostics\n")
+                (home / instance / "serial.log").write_bytes(b"serial-prefix\nserial-tail\n")
+                (home / instance / "serial-guest.log").write_bytes(b"guest-prefix\nguest-tail\n")
+                raise driver.ProcessFailed(
+                    "limactl_start", 1, "vz_error", b"synthetic limactl stderr with secret payload")
             if self.fail == "start-interrupt":
                 raise KeyboardInterrupt()
             if self.fail in ("start", "start-delete"):
@@ -176,6 +200,26 @@ class FakeRunner:
             }).encode() for name in names)
         if args[0] == "/usr/bin/ssh":
             if "cloud-init" in args:
+                if "schema" in args:
+                    if self.fail == "cloud-init-schema-warning":
+                        return b"ssh_genkeytypes: []\t\t# E1\n# E1: [] is too short\n"
+                    return (
+                        b"ssh_keys:\n"
+                        b"    rsa_private: |\n"
+                        b"      -----BEGIN RSA PRIVATE KEY-----\n"
+                        b"      very-sensitive-private-key-material\n"
+                        b"      -----END RSA PRIVATE KEY-----\n"
+                        b"ssh_genkeytypes: [] # E1\n"
+                        b"# E1: [] is too short\n"
+                    )
+                if self.fail == "cloud-init-error":
+                    return b'{"status":"error","errors":["sensitive synthetic detail"],"recoverable_errors":{"WARNING":["schema warning"]}}'
+                if self.fail == "cloud-init-schema-warning":
+                    return json.dumps({
+                        "status": "done",
+                        "errors": [],
+                        "recoverable_errors": {"WARNING": [driver.CLOUD_INIT_SCHEMA_WARNING]},
+                    }).encode()
                 return b'{"status":"done","errors":[],"recoverable_errors":{}}'
             third = 160 + driver.SLOTS.index(home.name)
             ip = "10.0.0.8" if self.bad_ip else "192.168.{}.8".format(third)
@@ -280,6 +324,42 @@ class LimaDriverTests(unittest.TestCase):
         home = run.home
         run.close()
         self.assertFalse(home.exists())
+
+    def test_long_provider_name_does_not_extend_the_lima_socket_path(self):
+        run = self.new()
+        driver.check_socket_paths.reset_mock()
+        long_name = "a" * 63
+        info = run.create(long_name, cpus=4, memory_mib=8192, disk_gib=40)
+
+        self.assertEqual(long_name, info["name"])
+        self.assertTrue(driver.INSTANCE.fullmatch(info["id"]))
+        self.assertEqual(5, len(info["id"]))
+        driver.check_socket_paths.assert_called_once_with(run.home, run.network, run.network + "0000")
+        run.delete(info["id"])
+        run.close()
+
+    def test_workspace_root_only_ssh_policy_uses_root_for_lima_host_access(self):
+        run = self.new()
+        policy = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        data = "#cloud-config\n" + json.dumps(policy)
+        request = vm_contract.VmCreateRequest(
+            38, "workspace-38", "cax21", "fsn1", "ubuntu-24.04", "arm", 4, 8192, 40,
+            (public_key(9),), data,
+        )
+        driver.LimaVmDriver(run, workspace_memory_mib=4096).create(request)
+        state, = (run.home / ".s").iterdir()
+        config = json.loads((state / "lima.yaml").read_text())
+        self.assertEqual((lima_seed.USER, lima_seed.UID, "/home/" + lima_seed.USER),
+                         (config["user"]["name"], config["user"]["uid"], config["user"]["home"]))
+        self.assertEqual(data.encode(), (state / "user-data").read_bytes())
+        self.assertEqual("root@127.0.0.1", run.ssh_argv(state.name)[-1])
+        run.close()
 
     def test_test_resolver_applies_only_to_later_vms_and_stays_in_run_subnet(self):
         run = self.new()
@@ -621,6 +701,24 @@ class LimaDriverTests(unittest.TestCase):
         self.assertIsNone(recovered.inspect(37))
         resumed.close()
 
+    def test_workspace_memory_cap_scales_only_backing_cax21_vm(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run, workspace_memory_mib=4096)
+        request = vm_contract.VmCreateRequest(
+            38, "workspace-38", "cax21", "fsn1", "ubuntu-24.04", "arm", 4, 8192, 40,
+            (public_key(9),), None,
+        )
+        adapter.create(request)
+        state, = (run.home / ".s").iterdir()
+        config = json.loads((state / "lima.yaml").read_text())
+        self.assertEqual(8192, request.memory_mib)
+        self.assertEqual("4096MiB", config["memory"])
+        seed_request = vm_contract.VmCreateRequest(
+            39, "seed-39", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        self.assertEqual(4096, adapter._backing_memory_mib(seed_request))
+        run.close()
+
     def test_emulator_integration_uses_actual_driver_contract(self):
         run = self.new()
         simulator = HetznerSimulator(driver.LimaVmDriver(run), create_runner=lambda job: job())
@@ -926,12 +1024,14 @@ class LimaDriverTests(unittest.TestCase):
         with self.assertRaises(vm_contract.DriverError) as definite:
             adapter.create(request)
         self.assertFalse(definite.exception.outcome_unknown)
+        self.assertEqual("lima_driver_error", definite.exception.failure_type)
         self.assertIsNone(adapter.inspect(4))
 
         self.runner.fail = "create-timeout-absent"
         with self.assertRaises(vm_contract.DriverError) as uncertain:
             adapter.create(request)
         self.assertTrue(uncertain.exception.outcome_unknown)
+        self.assertEqual("lima_process_timeout", uncertain.exception.failure_type)
         with self.assertRaises(vm_contract.DriverError):
             adapter.inspect(4)
         with self.assertRaises(vm_contract.DriverError):
@@ -944,11 +1044,213 @@ class LimaDriverTests(unittest.TestCase):
         adapter.delete(4)
         run.close()
 
+    def test_failed_workspace_start_preserves_owner_only_raw_diagnostics(self):
+        context, _ = self.harness_context()
+        run = driver.LimaRun.from_context(
+            context, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        self.runner.fail = "start-process"
+
+        with self.assertRaises(driver.DriverError) as raised:
+            run.create("workspace", server_id=4, cpus=4, memory_mib=8192, disk_gib=40)
+
+        self.assertNotIn("secret payload", str(raised.exception))
+        diagnostic_dirs = list((Path(context.run_dir) / "lima-failure").glob("*"))
+        diagnostic_dir, = diagnostic_dirs
+        self.assertEqual(0o700, diagnostic_dir.stat().st_mode & 0o777)
+        self.assertEqual(b"synthetic host agent diagnostics\n",
+                         (diagnostic_dir / "ha.stderr.log").read_bytes())
+        self.assertEqual(b"serial-prefix\nserial-tail\n",
+                         (diagnostic_dir / "serial.log.tail").read_bytes())
+        self.assertEqual(b"guest-prefix\nguest-tail\n",
+                         (diagnostic_dir / "serial-guest.log.tail").read_bytes())
+        self.assertEqual(b"synthetic limactl stderr with secret payload",
+                         (diagnostic_dir / "limactl-start.stderr").read_bytes())
+        self.assertEqual({
+            "files": {
+                "ha.stderr.log": {"truncated": False},
+                "limactl-start.stderr": {"truncated": False},
+                "serial-guest.log.tail": {"truncated": False},
+                "serial.log.tail": {"truncated": False},
+            },
+            "final_enrollment_received": False,
+        }, json.loads((diagnostic_dir / "capture.json").read_text()))
+        for path in diagnostic_dir.iterdir():
+            self.assertEqual(0o600, path.stat().st_mode & 0o777)
+        instance = diagnostic_dir.name[:5]
+        self.assertFalse((run.home / instance).exists())
+        self.assertFalse((run.home / ".s" / instance).exists())
+
+    def test_cloud_init_failure_capture_keeps_raw_details_private(self):
+        run = self.new()
+        self.runner.fail = "cloud-init-error"
+
+        with self.assertRaises(driver.DriverError) as raised:
+            run.create("workspace")
+
+        self.assertNotIn("sensitive synthetic detail", str(raised.exception))
+        diagnostic_dir, = (
+            run.root / ".local" / "artifacts" / "vps-sim" / "driver-failures" / run.run_id / "lima-failure"
+        ).glob("*")
+        status = diagnostic_dir / "cloud-init-status.json"
+        schema = diagnostic_dir / "cloud-init-schema.txt"
+        self.assertEqual({
+            "error_count": 1,
+            "recoverable_error_count": 1,
+            "recoverable_error_keys": ["WARNING"],
+            "status": "error",
+        }, json.loads(status.read_text()))
+        self.assertEqual(b"E1: ssh_genkeytypes: value_too_short\n", schema.read_bytes())
+        self.assertEqual(0o600, status.stat().st_mode & 0o777)
+        metadata = (diagnostic_dir / "capture.json").read_text()
+        self.assertNotIn("sensitive synthetic detail", metadata)
+        self.assertNotIn("PRIVATE KEY", schema.read_text())
+        self.assertNotIn("very-sensitive-private-key-material", schema.read_text())
+        self.assertNotIn("very-sensitive-private-key-material", metadata)
+        self.assertIn('"guest_inspection_stage": "cloud-init-reported-errors"', metadata)
+        self.assertEqual("cloud-init-reported-errors", json.loads(metadata)["guest_inspection_stage"])
+        run.close()
+
+    def test_workspace_ignores_only_the_known_empty_ssh_key_schema_warning(self):
+        run = self.new()
+        self.runner.fail = "cloud-init-schema-warning"
+        policy = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        data = b"#cloud-config\n" + json.dumps(policy).encode()
+
+        info = run.create("workspace", user_data=data)
+
+        state = run.home / ".s" / info["id"]
+        self.assertEqual("root", lima_seed.driver_user((state / "user-data").read_bytes()))
+        self.assertEqual(b"empty_ssh_genkeytypes\n", (state / "cloud-init-warning").read_bytes())
+        self.assertEqual("complete", (state / "inspection-stage").read_text())
+        run.delete(info["id"])
+        run.close()
+
+    def test_failed_lima_create_preserves_private_stderr_and_uses_long_download_timeout(self):
+        context, _ = self.harness_context()
+        run = driver.LimaRun.from_context(
+            context, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        self.runner.fail = "create-timeout"
+        with mock.patch.object(run, "_mutating_lima", wraps=run._mutating_lima) as mutating:
+            with self.assertRaises(vm_contract.DriverError):
+                adapter.create(request)
+        create_call = next(call for call in mutating.call_args_list if call.args[0][0] == "create")
+        self.assertEqual(driver.LIMA_CREATE_TIMEOUT, create_call.kwargs["timeout"])
+        diagnostic_dirs = list((Path(context.run_dir) / "lima-failure").glob("*"))
+        diagnostic_dir, = diagnostic_dirs
+        self.assertEqual(b"failed to download image",
+                         (diagnostic_dir / "limactl-create.stderr").read_bytes())
+        self.assertEqual(0o600, (diagnostic_dir / "limactl-create.stderr").stat().st_mode & 0o777)
+        self.runner.fail = None
+        (run.home / ".operation.json").unlink()
+        adapter.delete(4)
+
+    def test_failed_lima_create_before_instance_directory_preserves_private_stderr(self):
+        context, _ = self.harness_context()
+        run = driver.LimaRun.from_context(
+            context, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+        self.runner.fail = "create-process-fail-absent"
+        with self.assertRaises(driver.DriverError) as raised:
+            run.create("workspace")
+        self.assertNotIn("secret config error", str(raised.exception))
+        diagnostic_dirs = list((Path(context.run_dir) / "lima-failure").glob("*"))
+        diagnostic_dir, = diagnostic_dirs
+        self.assertEqual(
+            b"synthetic secret config error",
+            (diagnostic_dir / "limactl-create.stderr").read_bytes(),
+        )
+        self.assertEqual(0o700, diagnostic_dir.stat().st_mode & 0o777)
+
+    def test_failure_classifier_covers_likely_lima_start_causes(self):
+        cases = (
+            (b"not enough memory to start", "insufficient_memory"),
+            (b"insufficient CPU resources", "insufficient_cpu"),
+            (b"failed to determine which CPU features are available: secret", "cpu_features_unavailable"),
+            (b"did not receive an event with the `running` status", "ssh_readiness_failed"),
+            (b"VZErrorDomain Code=1", "vz_error"),
+            (b"failed to download image", "image_download_failed"),
+            (b"image verification failed: checksum mismatch", "image_verification_failed"),
+            (b"socket path too long", "socket_path_too_long"),
+            (b"instance name already exists", "instance_name_collision"),
+            (b"start timed out", "startup_timeout"),
+            (b"unsupported architecture: arm64", "unsupported_architecture"),
+            (b"vmType vz is not supported", "unsupported_vm_type"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(expected, driver._failure_category(stderr, "limactl_start"))
+
+    def test_workspace_memory_preflight_reports_safe_insufficient_memory_category(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax21", "fsn1", "ubuntu-24.04", "arm", 4, 8192, 40, (), None,
+        )
+        self.runner.available_memory_gib = 8
+        with self.assertRaises(vm_contract.DriverError) as raised:
+            adapter.create(request)
+        self.assertEqual(("insufficient_memory", "limactl_start", None),
+                         (raised.exception.failure_category, raised.exception.failure_stage,
+                          raised.exception.failure_exit_code))
+        self.assertEqual(("lima_driver_error",), (raised.exception.failure_type,))
+        self.assertFalse(any(args[1:2] == ["create"] for args, _ in self.runner.calls))
+        run.close()
+
+    def test_vm_stat_memory_parser_and_reserve_threshold(self):
+        output = (b"Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                  b"Pages free: 100\nPages inactive: 200\nPages speculative: 50\n")
+        self.assertEqual(350 * 16384, driver._available_memory_bytes(output))
+        driver._require_host_memory(8192, 10 * driver.GIB)
+        with self.assertRaises(driver.MemoryPressure):
+            driver._require_host_memory(8192, 10 * driver.GIB - 1)
+
     def test_process_timeout_is_distinct_from_a_completed_failure(self):
+        timeout = driver.subprocess.TimeoutExpired("limactl", 1, stderr=b"operation timed out: secret")
         with mock.patch.object(driver.subprocess, "run",
-                               side_effect=driver.subprocess.TimeoutExpired("limactl", 1)):
-            with self.assertRaises(driver.ProcessTimeout):
+                               side_effect=timeout):
+            with self.assertRaises(driver.ProcessTimeout) as raised:
                 driver.ProcessRunner().run(["/fake/limactl", "create"], env={})
+        self.assertEqual(("limactl_create", b"operation timed out: secret"),
+                         (raised.exception.stage, raised.exception.stderr))
+        self.assertNotIn("secret", str(raised.exception))
+
+    def test_create_failure_carries_only_allowlisted_process_stage_and_exit_code(self):
+        run = self.new()
+        adapter = driver.LimaVmDriver(run)
+        request = vm_contract.VmCreateRequest(
+            4, "safe", "cax11", "fsn1", "ubuntu-24.04", "arm", 2, 4096, 40, (), None,
+        )
+        with mock.patch.object(run, "create", side_effect=driver.ProcessFailed("limactl_create", 1, None)):
+            with self.assertRaises(vm_contract.DriverError) as raised:
+                adapter.create(request)
+        self.assertEqual(("lima_process_failed", "limactl_create", 1),
+                         (raised.exception.failure_type, raised.exception.failure_stage,
+                          raised.exception.failure_exit_code))
+        with mock.patch.object(driver.subprocess, "run",
+                               return_value=driver.subprocess.CompletedProcess(
+                                   [], 1, b"", b"operation not permitted: secret output")):
+            with self.assertRaises(driver.ProcessFailed) as process_error:
+                driver.ProcessRunner().run(["/fake/limactl", "create", "secret-arg"], env={})
+        self.assertEqual(("limactl_create", 1), (process_error.exception.stage, process_error.exception.exit_code))
+        self.assertEqual("host_permission_denied", process_error.exception.failure_category)
+        self.assertNotIn("secret", str(process_error.exception))
+        with mock.patch.object(driver.subprocess, "run",
+                               return_value=driver.subprocess.CompletedProcess(
+                                   [], 1, b"", b"start timed out: secret")):
+            with self.assertRaises(driver.ProcessFailed) as timeout_error:
+                driver.ProcessRunner().run(["/fake/limactl", "start"], env={})
+        self.assertEqual("startup_timeout", timeout_error.exception.failure_category)
+        self.assertNotIn("secret", str(timeout_error.exception))
+        run.close()
 
     def test_start_timeout_does_not_delete_a_possibly_running_vm(self):
         run = self.new()
@@ -1448,7 +1750,9 @@ class DelegatedLimaTests(unittest.TestCase):
         state_dir = os.path.join(self.context.run_dir, service.DIRECTORY)
         os.mkdir(state_dir, 0o700)
         from harness import emulator_supervisor
+        self.context.extras["workspace_memory_mib"] = 4096
         config = emulator_supervisor._lima_config(self.context, run)
+        self.assertEqual(4096, config["workspace_memory_mib"])
         service.write_private(os.path.join(state_dir, service.LIMA_CONFIG), service.encode(config), exclusive=True)
         run.delegate(lambda _config: None)
         with self.assertRaises(emulator_supervisor.SupervisorError):
@@ -1458,6 +1762,7 @@ class DelegatedLimaTests(unittest.TestCase):
                 lambda cls, *a, **k: attach(cls, *a, **dict(k, runner=self.runner,
                                                               enroller_factory=FakeEnrollment)))):
             vm_driver = service.DRIVERS["lima"](state_dir, self.context.run_id)
+        self.assertEqual(4096, vm_driver.workspace_memory_mib)
         owned = vm_driver.run
         self.assertEqual((owned.home, owned.run_id, owned.test_ca), (run.home, run.run_id, run.test_ca))
         name, ipv4 = None, None
@@ -1818,6 +2123,62 @@ class LimaSeedTests(unittest.TestCase):
         with self.assertRaises(lima_seed.SeedError):
             lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1), test_ca=b"x")
 
+    def test_driver_login_uses_root_only_for_the_hardened_workspace_policy(self):
+        config = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        data = b"#cloud-config\n" + json.dumps(config).encode()
+        self.assertEqual("root", lima_seed.driver_user(data))
+
+        config["write_files"][0]["content"] = "PasswordAuthentication no\nAllowUsers root simops\n"
+        self.assertEqual(lima_seed.USER, lima_seed.driver_user(
+            b"#cloud-config\n" + json.dumps(config).encode()))
+        self.assertEqual(lima_seed.USER, lima_seed.driver_user(b"#cloud-config\nusers: []\n"))
+
+    def test_root_login_vendor_data_adds_only_the_lima_key_after_cloud_final(self):
+        key = public_key(1)
+        vendor = lima_seed.vendor_data(
+            self.run_id, self.instance_id, 1234, self.secret, key, login_user="root").decode()
+        hook = base64.b64decode(vendor.split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
+        boot = hook.split("<<'MUNICODE_BOOT_EOF'\n", 1)[1].split("MUNICODE_BOOT_EOF", 1)[0]
+        encoded_key = base64.b64encode(key.encode("ascii")).decode("ascii")
+        self.assertIn(encoded_key, boot)
+        self.assertIn("--property=Requires=cloud-final.service", boot)
+        self.assertIn("/root/.ssh/authorized_keys", boot)
+        self.assertIn("root-ssh-key-ready", boot)
+        enrollment = hook.split("<<'MUNICODE_ENROLL_EOF'\n", 1)[1].split("MUNICODE_ENROLL_EOF", 1)[0]
+        self.assertIn("if final and True:", enrollment)
+        self.assertIn("/etc/ssh/ssh_host_rsa_key.pub", enrollment)
+        self.assertIn("/home/{}/.ssh/authorized_keys".format(lima_seed.USER), hook)
+
+    def test_workspace_rsa_host_key_can_replace_only_its_authenticated_early_pin(self):
+        config = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        (self.state / "user-data").write_bytes(b"#cloud-config\n" + json.dumps(config).encode())
+        early_key, cloud_init_key, final_key = public_key(1), rsa_public_key(2), rsa_public_key(3)
+        (self.instance / "ssh.known_hosts").write_text("lima-test " + early_key + "\n")
+
+        message = {"key": cloud_init_key,
+                   "proof": lima_seed.proof(self.secret, self.run_id, self.instance_id, cloud_init_key)}
+        lima_seed.accept_proof(self.state, self.instance, message)
+        self.assertEqual(cloud_init_key, lima_seed.known_key(self.state / "known_hosts"))
+        self.assertEqual(cloud_init_key, lima_seed.known_key(self.instance / "ssh.known_hosts"))
+
+        final = {"key": final_key, "phase": "final",
+                 "proof": lima_seed.final_proof(self.secret, self.run_id, self.instance_id, 1234, final_key)}
+        lima_seed.accept_proof(self.state, self.instance, final, port=1234)
+        self.assertEqual(final_key, lima_seed.known_key(self.state / "known_hosts"))
+        self.assertEqual(final_key, lima_seed.known_key(self.instance / "ssh.known_hosts"))
+
     def test_prepare_iso_passes_the_recorded_test_root_into_vendor_data(self):
         home = self.base / "home"
         (home / "_config").mkdir(parents=True)
@@ -1952,6 +2313,9 @@ class LimaSeedTests(unittest.TestCase):
     def test_wrapper_pins_authenticated_key_before_lima_options(self):
         env = {"LIMA_HOME": str(self.base), "MUNICODE_LIMA_INSTANCE": self.instance_id,
                "MUNICODE_LIMA_PORT": "1234"}
+        state = self.base / ".s" / self.instance_id
+        state.mkdir(parents=True)
+        (state / "user-data").write_bytes(b"#cloud-config\n")
         argv = ["wrapper", "-o", "StrictHostKeyChecking=no", "127.0.0.1"]
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(sys, "argv", argv), \
@@ -1963,6 +2327,33 @@ class LimaSeedTests(unittest.TestCase):
         self.assertLess(executed.index("StrictHostKeyChecking=yes"), executed.index("StrictHostKeyChecking=no"))
         self.assertIn("UserKnownHostsFile=" + str(self.base / ".s" / self.instance_id / "known_hosts"), executed)
         self.assertIn("IdentityAgent=none", executed)
+        self.assertNotIn("-l", executed)
+
+    def test_wrapper_uses_root_for_the_root_only_workspace_policy(self):
+        state = self.base / ".s" / self.instance_id
+        state.mkdir(parents=True)
+        config = {
+            "users": [{"name": "root", "ssh_authorized_keys": [public_key(9)]}],
+            "write_files": [{
+                "path": "/etc/ssh/sshd_config.d/90-municode-workspace.conf",
+                "content": "PasswordAuthentication no\nPermitRootLogin prohibit-password\nAllowUsers root\n",
+            }],
+        }
+        (state / "user-data").write_bytes(b"#cloud-config\n" + json.dumps(config).encode())
+        env = {"LIMA_HOME": str(self.base), "MUNICODE_LIMA_INSTANCE": self.instance_id,
+               "MUNICODE_LIMA_PORT": "1234"}
+        argv = ["wrapper", "-F", "/home/lima/ssh.config", "lima-" + self.instance_id]
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(lima_ssh_wrapper.lima_seed, "wait_for_authenticated_pin"), \
+             mock.patch.object(lima_ssh_wrapper.lima_seed, "wait_for_final_enrollment") as wait_final, \
+             mock.patch.object(lima_ssh_wrapper.os, "execv") as execute:
+            lima_ssh_wrapper.main()
+        executed = execute.call_args.args[1]
+        self.assertEqual("root", executed[executed.index("-l") + 1])
+        wait_final.assert_called_once_with(self.base, self.instance_id, state, timeout=160)
+        self.assertEqual("root", (state / "driver-login-user").read_text())
+        self.assertEqual("connect", (state / "ssh-wrapper-stage").read_text())
 
     def test_proof_is_bound_to_run_instance_and_key(self):
         first = lima_seed.proof(self.secret, self.run_id, self.instance_id, public_key(1))

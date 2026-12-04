@@ -135,10 +135,14 @@ public sealed partial class DevelopmentWorkspaceProcessor(
         catch (DevelopmentWorkspaceException error) when (error.Code is "workspace_operation_stale" or "workspace_generation_stale" or "workspace_revision_conflict") { }
         catch (Exception error)
         {
+            var failure = WorkspaceOperationFailureDiagnostic.From(error);
             logger?.LogError(
-                "Workspace operation {OperationId} ({OperationKind}) failed at step {Step}; exception type {ExceptionType}; HTTP status {HttpStatusCode}. Reconciliation is required.",
-                operation.Id, operation.Kind, operation.Step, error.GetType().Name,
-                error is HttpRequestException { StatusCode: { } status } ? (int?)status : null);
+                "Workspace operation ({OperationKind}) failed at step {Step}; exception type {ExceptionType}; HTTP status {HttpStatusCode}; failure site {FailureSite}; provider action status {ProviderActionStatus}; provider action error code {ProviderActionErrorCode}; provider failure type {ProviderFailureType}; provider failure stage {ProviderFailureStage}; provider failure exit code {ProviderFailureExitCode}; provider failure category {ProviderFailureCategory}. Reconciliation is required.",
+                operation.Kind, operation.Step, failure.ExceptionType,
+                error is HttpRequestException { StatusCode: { } status } ? (int?)status : null,
+                failure.FailureSite, failure.ProviderActionStatus, failure.ProviderActionErrorCode,
+                failure.ProviderFailureType, failure.ProviderFailureStage, failure.ProviderFailureExitCode,
+                failure.ProviderFailureCategory);
             try
             {
                 await lifecycle.UpdateClaimedOperationAsync(operation.Id, token, (op, vm, _) =>
@@ -269,10 +273,11 @@ public sealed partial class DevelopmentWorkspaceProcessor(
     {
         if (evidence.Actions.Count == 0) return true;
         var pending = evidence.Actions[0];
-        var status = await PollProviderActionAsync(cloud, evidence, pending,
+        var action = await PollProviderActionAsync(cloud, evidence, pending,
             serverLabels is null ? [] : [(serverLabels, true)], ct);
-        if (status == "error") throw new InvalidOperationException("Workspace provider action failed.");
-        if (status == "success") evidence.Actions.RemoveAt(0);
+        if (action.Status == "error")
+            throw new WorkspaceOperationFailureException("provider_action_failed", action);
+        if (action.Status == "success") evidence.Actions.RemoveAt(0);
         return evidence.Actions.Count == 0;
     }
 
@@ -408,13 +413,18 @@ public sealed partial class DevelopmentWorkspaceProcessor(
                 { fresh.ProviderServerId = captured.Id; fresh.ProviderIpId = captured.PrimaryIpId; fresh.IpAddress = captured.Ipv4; fresh.Phase = "provisioning"; }, ct); break;
             case "server-ready":
                 if (!await WaitActionsAsync(cloud, evidence, ct)) { await SaveAsync(op, evidence, op.Step, null, ct); break; }
-                var running = await cloud.GetWorkspaceServerAsync(vm.ProviderServerId!, ct) ?? throw new InvalidOperationException("Allocated workspace VM disappeared.");
-                WorkspaceOwnership.Require(running.Labels, ComputeLabels(workspace, vm));
+                var running = await cloud.GetWorkspaceServerAsync(vm.ProviderServerId!, ct)
+                    ?? throw new WorkspaceOperationFailureException("server_absent");
+                try { WorkspaceOwnership.Require(running.Labels, ComputeLabels(workspace, vm)); }
+                catch (InvalidOperationException error)
+                { throw new WorkspaceOperationFailureException("server_ownership_mismatch", inner: error); }
                 if (running.Sku != op.Sku || running.Region != op.Region || running.ImageId != op.ProviderImage)
-                    throw new InvalidOperationException("Provider placement differs from the immutable workspace reservation.");
+                    throw new WorkspaceOperationFailureException("server_placement_mismatch");
                 if (running.Status != "running" || !running.FirewallsApplied || !running.FirewallIds!.Contains(vm.ProviderFirewallId!))
                 { await SaveAsync(op, evidence, op.Step, null, ct); break; }
-                await cloud.SecureWorkspacePrimaryIpAsync(running, ComputeLabels(workspace, vm), ct);
+                try { await cloud.SecureWorkspacePrimaryIpAsync(running, ComputeLabels(workspace, vm), ct); }
+                catch (InvalidOperationException error)
+                { throw new WorkspaceOperationFailureException("primary_ip_invariant", inner: error); }
                 if (StockImage(vm, op))
                 {
                     evidence.ProvisionDeadline ??= Now.AddMinutes(ProvisionMinutes);
@@ -609,6 +619,49 @@ public sealed partial class DevelopmentWorkspaceProcessor(
 
     // Messages carry only the guest's bounded, output-free recipe failure reason.
     private sealed class WorkspaceProvisionException(string message) : Exception(message);
+
+    private sealed class WorkspaceOperationFailureException(
+        string failureSite, WorkspaceCloudAction? action = null, Exception? inner = null)
+        : InvalidOperationException("Workspace reconciliation invariant failed.", inner)
+    {
+        public string FailureSite { get; } = failureSite;
+        public WorkspaceCloudAction? Action { get; } = action;
+    }
+
+    private sealed record WorkspaceOperationFailureDiagnostic(
+        string ExceptionType, string FailureSite, string? ProviderActionStatus,
+        string? ProviderActionErrorCode, string? ProviderFailureType, string? ProviderFailureStage,
+        int? ProviderFailureExitCode, string? ProviderFailureCategory)
+    {
+        public static WorkspaceOperationFailureDiagnostic From(Exception error)
+        {
+            var action = (error as WorkspaceOperationFailureException)?.Action;
+            var actionStatus = action?.Status is "error" or "running" or "success" ? action.Status : null;
+            return new(
+                error switch
+                {
+                    WorkspaceOperationFailureException => nameof(WorkspaceOperationFailureException),
+                    HttpRequestException => nameof(HttpRequestException),
+                    KeyNotFoundException => nameof(KeyNotFoundException),
+                    InvalidOperationException => nameof(InvalidOperationException),
+                    ArgumentException => nameof(ArgumentException),
+                    System.Text.Json.JsonException => nameof(System.Text.Json.JsonException),
+                    TimeoutException => nameof(TimeoutException),
+                    _ => "Exception"
+                },
+                error is WorkspaceOperationFailureException failure ? SafeFailureSite(failure.FailureSite) : "unclassified",
+                actionStatus,
+                WorkspaceProviderDiagnostics.SafeActionErrorCode(action?.ErrorCode),
+                WorkspaceProviderDiagnostics.SafeFailureType(action?.FailureType),
+                WorkspaceProviderDiagnostics.SafeFailureStage(action?.FailureStage),
+                WorkspaceProviderDiagnostics.SafeFailureExitCode(action?.FailureExitCode),
+                WorkspaceProviderDiagnostics.SafeFailureCategory(action?.FailureCategory));
+        }
+
+        private static string SafeFailureSite(string site) => site is
+            "provider_action_failed" or "server_absent" or "server_ownership_mismatch"
+            or "server_placement_mismatch" or "primary_ip_invariant" ? site : "unclassified";
+    }
 
     private static string RecipeDirectory(string architecture)
     {

@@ -52,6 +52,20 @@ Use Python 3.13 for the documented test commands below. The host needs at least
 45 GiB free for each catalog VM. Do not run live scenarios concurrently on
 the same Mac.
 
+Before each Lima VM is created, the driver checks `vm_stat` and requires the
+requested guest memory plus a 2 GiB host reserve. A workspace create that does
+not meet this threshold fails before invoking Lima with the sanitized
+`insufficient_memory` category.
+
+The `workspace-lifecycle` scenario applies **local-e2e resource scaling** to its
+`cax21` backing Lima VM: the emulator still advertises the catalog's 8 GiB,
+while Lima defaults to 4 GiB. Set `--workspace-memory-mib` or
+`VPS_SIM_WORKSPACE_MEMORY_MIB` to a value from 2048 through 8192 to override
+the local cap. The seed `cax11` remains at its catalog size (4 GiB); the runner
+is also unchanged. The scaling policy and catalog/backing memory values appear
+in scenario evidence. This simulator-only adapter setting does not alter
+product code or provider API data.
+
 The owning checkout's `.local/artifacts/` path must be no more than 69 bytes
 for Lima's Unix-socket limit. Check before starting:
 
@@ -95,6 +109,22 @@ Reports should identify the source SHA, bundle SHA-256, Lima version, guest
 image SHA-256, unsupported behavior, and the label **local-e2e, not provider
 qualification**. Do not put credentials, setup tokens, private keys or
 bearer URLs in evidence.
+
+Lima gives first-time VM creation up to 15 minutes to fetch and verify its
+image. On Lima create/start failure, owner-only raw `ha.stderr.log`, tails from
+`serial*.log` files and the corresponding `limactl create` or `limactl start`
+stderr are kept separately in the run artifact directory. If post-start guest
+inspection fails, a summary of cloud-init status and a sanitized schema
+diagnostic (error IDs, safe keys/paths, and fixed categories) are kept there;
+user-data and raw schema output are never captured. Raw Lima and serial logs
+can contain host or guest details; inspect them locally only.
+Scenario reports and issue/PR comments contain only fixed, allowlisted failure
+categories and never copy raw logs. A Lima start failure to query host CPU
+features is classified as `cpu_features_unavailable`; this points to the local
+virtualization host rather than guest memory or provider capacity. Lima's "did
+not receive running status" or explicit SSH-connection failure is classified
+as `ssh_readiness_failed`; check the guest's allowed SSH users and
+authentication policy.
 
 If seed host preparation fails, the CLI reports a `MUNICODE_SEED_PREP_FAILURE`
 step name, exit code and allowlisted error detail. URLs and common

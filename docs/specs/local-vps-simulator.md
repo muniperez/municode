@@ -75,7 +75,10 @@ release. Live-provider validation
   (`acme_ca`, `acme_ca_root`), for the control-plane names and the gateway's
   on-demand workspace names.
 - Artifacts live under `.local/artifacts/vps-sim/`. Credentials, enrollment
-  material and setup tokens never appear in reports or logs.
+  material and setup tokens never appear in reports or sanitized logs. Failed
+  Lima VM startup may preserve raw host-agent, serial-tail and `limactl start`
+  stderr files separately in owner-only run artifacts; reports and issues use
+  only fixed classified categories, never those raw files.
 
 ### Checkout constraints
 
@@ -209,6 +212,10 @@ credential are in use.
 - Evidence records the source SHA, bundle SHA256, Lima version, guest image
   SHA256, per-step timings, unsupported behavior and the label
   "local-e2e, not provider qualification".
+- Worker failure evidence uses allowlisted provider categories and, for Lima
+  subprocess failures, a fixed command stage, numeric exit status and a
+  recognized error category; it never includes raw subprocess output or
+  exception messages.
 - Default CLI builds and signed installs refuse every simulator input; existing
   seed plans and approval digests are unchanged.
 - CI runs the unit and contract tiers without VMs and asserts release builds

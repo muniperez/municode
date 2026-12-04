@@ -125,6 +125,19 @@ class SeamTests(unittest.TestCase):
         with self.registry.pins():
             return seam.start_for_run(self.context, fetch=self.registry)
 
+    def test_record_validation_accepts_scoped_wildcards_but_protects_acme(self):
+        self.assertEqual(
+            {"*.apps.vps-sim.example.com": "192.168.167.9"},
+            seam._check_records({"*.Apps.VPS-sim.example.com.": "192.168.167.9"}, {seam.ACME_HOSTNAME}),
+        )
+        for records in (
+            {"*.example.com": "192.168.167.9"},
+            {"*.acme.vps-sim.example.com": "192.168.167.9"},
+            {"*.*.apps.vps-sim.example.com": "192.168.167.9"},
+        ):
+            with self.subTest(records=records), self.assertRaises(seam.SeamError):
+                seam._check_records(records, {seam.ACME_HOSTNAME})
+
     def test_index_pin_matches_the_docker_fixture_image(self):
         self.assertEqual(fixture.PEBBLE_IMAGE.split("@", 1)[1], seam.PEBBLE_INDEX_DIGEST)
 

@@ -71,6 +71,11 @@ CAPABILITIES: Dict[str, Capability] = {c.key: c for c in (
                lambda root: _file_contains(root, "packaging/bundle/install_host.py", r"^SIMULATOR_RECORD\s*=")),
     Capability("lima-dns", "#359", "DNS/Pebble seam on the Lima network",
                lambda root: _file_contains(root, "tools/vps-sim/dns-acme/seam.py", r"def start_for_run\b")),
+    Capability("simulator-arm64-workspaces", "#365", "simulator-only arm64 stock-Ubuntu workspace path",
+               lambda root: _file_contains(root, "src/Municode.Common/Services/WorkspaceArchitecture.cs",
+                                           r"SimulatorArm64")
+               and _file_contains(root, "templates/development-workspaces/image/manifest.lock.arm64-sim.json",
+                                  r'"simulatorOnly"\s*:\s*true')),
 )}
 
 

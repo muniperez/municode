@@ -33,9 +33,10 @@ python3 -B tools/vps-sim/dns-acme/fixture.py selftest
   resources by name pattern.
 - Both networks are Docker `--internal`. No ports are published. Host DNS,
   the Mac trust store and browser profiles are untouched.
-- DNS answers authoritatively. It returns only the exact A records given and
-  `NXDOMAIN` for other names. It sends no AAAA records and does no recursion.
-  Point application records at the application host, not the control plane.
+- DNS answers authoritatively. It returns exact A records and supports
+  one-label wildcards scoped to the test zone; other names receive `NXDOMAIN`.
+  It sends no AAAA records and does no recursion. Point application records at
+  the application host, not the control plane.
 - Pebble validates real challenges (`PEBBLE_VA_ALWAYS_VALID` is never set).
   `retryAfter` is 0 because some Caddy releases reject Pebble's HTTP-date
   `Retry-After`.

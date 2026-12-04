@@ -51,13 +51,26 @@ other formats fail explicitly. A private vendor-data boothook creates the
 reserved `simops` service user, supplies Lima's run-local SSH key, and runs
 Lima's boot script. Payloads must not depend on controlling that reserved
 user or the `/var/lib/municode-vps-sim` path. Cloud-init errors fail creation.
+For the exact root-only workspace policy only, a completed cloud-init with no
+errors and the sole schema finding `ssh_genkeytypes: [] is too short` is
+accepted; the supplied user-data is not modified.
 
 Each VM receives a random secret via its private seed. An early guest helper
-uses it to HMAC the actual Ed25519 host public key and the run/instance IDs
+uses it to HMAC the actual SSH host public key and the run/instance IDs
 to a short-lived host-loopback listener. The host checks the proof and Lima's
 tentative pin before any driver SSH. Lima's host-agent SSH is also routed
 through a private wrapper that forces the authenticated pin and strict host
 verification. This does not rely on an unauthenticated key scan alone.
+
+When JSON cloud-config explicitly permits key-only root SSH while restricting
+`AllowUsers` to root, the private SSH wrapper and subsequent simulator SSH
+operations log in as root, while Lima's required non-root `simops` account
+remains configured. The private Lima public key is appended to root's
+authorized keys after `cloud-final`; the provided user-data and sshd policy
+remain unchanged. The workspace bootstrap supplies an RSA host key and disables
+generated keys, so the guest proves that key with the run-local HMAC and
+replaces Lima's tentative early-boot pin. Other cloud-config keeps the
+reserved `simops` login and Ed25519 enrollment.
 
 User-data runs after that early enrollment and may replace the host key, for
 example when cloud-init restores a snapshot with a new identity. On every

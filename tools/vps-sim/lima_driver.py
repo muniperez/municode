@@ -33,7 +33,18 @@ IMAGE_URL = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubu
 IMAGE_SHA256 = "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
 SOCKET_LIMIT = 104
 GIB = 1024 ** 3
+MIB = 1024 ** 2
+HOST_MEMORY_RESERVE_MIB = 2048
 FINAL_ENROLLMENT_TIMEOUT = 600
+LIMA_CREATE_TIMEOUT = 900
+MAX_AGENT_LOG_BYTES = 8 * 1024 * 1024
+SERIAL_LOG_TAIL_BYTES = 256 * 1024
+MAX_LIMA_STDERR_BYTES = 4 * 1024 * 1024
+MAX_CLOUD_INIT_STATUS_BYTES = 256 * 1024
+CLOUD_INIT_SCHEMA_WARNING = (
+    "cloud-config failed schema validation! You may run 'sudo cloud-init schema --system' "
+    "to check the details."
+)
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 INSTANCE = re.compile(r"[a-z][0-9a-f]{4}\Z")
 RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -48,6 +59,22 @@ class DriverError(RuntimeError):
 
 
 class ProcessTimeout(DriverError):
+    def __init__(self, message, *, stage=None, stderr=None):
+        super().__init__(message)
+        self.stage = stage
+        self.stderr = stderr
+
+
+class ProcessFailed(DriverError):
+    def __init__(self, stage, exit_code, failure_category, stderr=b""):
+        super().__init__("Lima process failed")
+        self.stage = stage
+        self.exit_code = exit_code
+        self.failure_category = failure_category
+        self.stderr = stderr
+
+
+class ProcessStartFailed(DriverError):
     pass
 
 
@@ -63,6 +90,10 @@ class CleanupRequired(DriverError):
     pass
 
 
+class MemoryPressure(DriverError):
+    pass
+
+
 class AlreadyExists(DriverError):
     pass
 
@@ -75,11 +106,213 @@ class SnapshotUnavailable(DriverError):
     pass
 
 
+def _create_failure_type(error):
+    """Return a fixed diagnostic category; never serialize exception text or arbitrary class names."""
+    chain = []
+    current = error
+    while current is not None:
+        chain.append(current)
+        current = current.__cause__
+    if any(isinstance(item, (ProcessTimeout, subprocess.TimeoutExpired)) for item in chain):
+        return "lima_process_timeout"
+    if any(isinstance(item, ProcessFailed) for item in chain):
+        return "lima_process_failed"
+    if any(isinstance(item, ProcessStartFailed) for item in chain):
+        return "lima_process_start_failed"
+    if any(isinstance(item, AddressUnavailable) for item in chain):
+        return "lima_address_unavailable"
+    if any(isinstance(item, SnapshotUnavailable) for item in chain):
+        return "lima_snapshot_unavailable"
+    if any(isinstance(item, OwnershipError) for item in chain):
+        return "lima_ownership"
+    if any(isinstance(item, UnsupportedFeature) for item in chain):
+        return "lima_unsupported"
+    if any(isinstance(item, CleanupRequired) for item in chain):
+        return "lima_cleanup_required"
+    if any(isinstance(item, OSError) for item in chain):
+        return "lima_process_start_failed"
+    return "lima_driver_error" if isinstance(error, DriverError) else "unexpected"
+
+
+def _create_failure_details(error):
+    current = error
+    while current is not None:
+        if isinstance(current, MemoryPressure):
+            return {
+                "failure_stage": "limactl_start", "failure_exit_code": None,
+                "failure_category": "insufficient_memory",
+            }
+        if isinstance(current, ProcessFailed):
+            return {
+                "failure_stage": current.stage, "failure_exit_code": current.exit_code,
+                "failure_category": current.failure_category,
+            }
+        if isinstance(current, ProcessTimeout):
+            return {
+                "failure_stage": current.stage, "failure_exit_code": None,
+                "failure_category": _failure_category(current.stderr, current.stage)
+                if isinstance(current.stderr, bytes) and current.stage else None,
+            }
+        current = current.__cause__
+    return {"failure_stage": None, "failure_exit_code": None, "failure_category": None}
+
+
+def _failure_category(stderr, stage):
+    text = stderr.decode("utf-8", errors="ignore").lower()
+    if stage == "limactl_start" and any(
+        signature in text for signature in ("timed out", "timeout", "context deadline exceeded")
+    ):
+        return "startup_timeout"
+    if stage == "limactl_start" and re.search(
+        r"(?:failed|unable|cannot|could not).{0,80}(?:cpu features|cpu feature|features available)"
+        r"|(?:cpu features|cpu feature).{0,80}(?:unavailable|not available|query failed)",
+        text,
+    ):
+        return "cpu_features_unavailable"
+    if stage == "limactl_start" and (
+        re.search(r"did not receive an event with the .running. status", text)
+        or ("ssh connection" in text and any(word in text for word in ("failed", "timeout", "timed out")))
+    ):
+        return "ssh_readiness_failed"
+    if re.search(r"\bvm\s*type\b.{0,40}\bnot supported\b", text):
+        return "unsupported_vm_type"
+    categories = (
+        ("insufficient_memory", (
+            "out of memory", "cannot allocate memory", "not enough memory", "insufficient memory",
+            "memory allocation failed",
+        )),
+        ("insufficient_cpu", (
+            "not enough cpu", "insufficient cpu", "cpu allocation failed", "too many cpus",
+            "unsupported cpu count",
+        )),
+        ("vz_error", ("vzerrordomain", "vz error", "virtualization.framework", "failed to create virtual machine")),
+        ("image_download_failed", (
+            "failed to download image", "failed to fetch image", "error downloading image",
+            "cannot download image",
+        )),
+        ("image_verification_failed", (
+            "checksum mismatch", "sha256 mismatch", "digest mismatch", "failed to verify image",
+            "image verification failed", "integrity check failed",
+        )),
+        ("socket_path_too_long", (
+            "socket path too long", "unix domain socket path too long", "filename too long",
+            "sockaddr_un",
+        )),
+        ("instance_name_collision", (
+            "instance already exists", "instance name is already in use", "name already exists",
+            "duplicate instance name",
+        )),
+        ("unsupported_vm_type", (
+            "unsupported vmtype", "unsupported vm type", "vmtype is not supported",
+            "vm type is not supported",
+        )),
+        ("unsupported_architecture", (
+            "unsupported architecture", "architecture is not supported", "architecture mismatch",
+            "arm64 is not supported", "aarch64 is not supported", "image architecture does not match",
+        )),
+        ("disk_full", ("no space left on device", "disk full")),
+        ("host_permission_denied", ("operation not permitted", "permission denied")),
+        ("port_conflict", ("address already in use",)),
+        ("network_failure", (
+            "network is unreachable", "connection refused", "temporary failure in name resolution",
+        )),
+        ("virtualization_unavailable", ("virtualization is not available", "hypervisor is not available")),
+        ("invalid_configuration", ("unknown field", "cannot unmarshal", "invalid configuration")),
+        ("image_unavailable", ("image not found", "no matching image")),
+        ("dependency_missing", ("no such file or directory",)),
+    )
+    return next((category for category, signatures in categories
+                 if any(signature in text for signature in signatures)), None)
+
+
+def _known_workspace_schema_warning(user_data, status, schema):
+    if (lima_seed.driver_user(user_data) != "root" or status.get("status") != "done"
+            or status.get("errors") or status.get("recoverable_errors") != {
+                "WARNING": [CLOUD_INIT_SCHEMA_WARNING],
+            }):
+        return False
+    text = schema.decode("utf-8", errors="replace")
+    field = re.search(r"(?m)^\s*ssh_genkeytypes:\s*\[\]\s+# (E\d+)\s*$", text)
+    errors = re.findall(r"(?m)^# (E\d+): ([^\r\n]+)$", text)
+    return field is not None and errors == [(field.group(1), "[] is too short")]
+
+
+def _cloud_init_status_summary(status):
+    errors = status.get("errors")
+    recoverable = status.get("recoverable_errors")
+    status_value = status.get("status")
+    return json.dumps({
+        "status": status_value if status_value in ("done", "error", "running", "not run") else "unknown",
+        "error_count": len(errors) if isinstance(errors, (list, dict)) else None,
+        "recoverable_error_count": sum(
+            len(value) if isinstance(value, (list, dict)) else 1
+            for value in recoverable.values()
+        ) if isinstance(recoverable, dict) else None,
+        "recoverable_error_keys": sorted(
+            key for key in recoverable if isinstance(key, str) and re.fullmatch(r"[A-Z_]{1,32}", key)
+        ) if isinstance(recoverable, dict) else [],
+    }, sort_keys=True).encode("utf-8")
+
+
+def _sanitize_cloud_init_schema(schema):
+    text = schema.decode("utf-8", errors="replace")
+    paths = {}
+    stack = []
+    for line in text.splitlines():
+        key_line = re.match(r"^(\s*)([A-Za-z0-9_-]+):(?:\s*(.*))?$", line)
+        if key_line:
+            indent = len(key_line.group(1))
+            key, remainder = key_line.group(2), key_line.group(3) or ""
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            path = ".".join([item[1] for item in stack] + [key])
+            mark = re.search(r"#\s*(E\d+)\s*$", remainder)
+            if mark:
+                paths[mark.group(1)] = path
+            elif not remainder or remainder.strip() in ("|", ">", "|-", ">-"):
+                stack.append((indent, key))
+        else:
+            mark = re.match(r"^\s*#\s*(E\d+)\s*$", line)
+            if mark and stack:
+                paths.setdefault(mark.group(1), ".".join(item[1] for item in stack))
+
+    errors = {}
+    for error_id, detail in re.findall(r"(?m)^# (E\d+): ([^\r\n]+)$", text):
+        lowered = detail.lower()
+        if "too short" in lowered:
+            category = "value_too_short"
+        elif "too long" in lowered:
+            category = "value_too_long"
+        elif "required" in lowered or "missing" in lowered:
+            category = "required_value_missing"
+        elif "type" in lowered or "expected" in lowered or "must be" in lowered:
+            category = "value_type_mismatch"
+        elif "unknown" in lowered or "not allowed" in lowered:
+            category = "unsupported_value"
+        else:
+            category = "schema_constraint"
+        errors[error_id] = category
+    if not errors:
+        return b"schema diagnostic unavailable\n"
+    return "".join(
+        "{}: {}: {}\n".format(
+            error_id,
+            paths.get(error_id, "unknown"),
+            category,
+        )
+        for error_id, category in sorted(errors.items())
+    ).encode("ascii")
+
+
 class ProcessRunner:
     def run(self, argv, *, env, cwd=None, timeout=60, input_bytes=None, allowed=(0,)):
         operation = Path(str(argv[0])).name
+        stage = "lima_other"
         if operation == "limactl" and len(argv) > 1:
-            operation += " " + str(argv[1])
+            command = str(argv[1])
+            operation += " " + command
+            if command in {"create", "start", "stop", "delete", "list", "info", "shell", "copy"}:
+                stage = "limactl_" + command
         try:
             result = subprocess.run(
                 [str(arg) for arg in argv], env=env, cwd=cwd, input=input_bytes,
@@ -87,11 +320,13 @@ class ProcessRunner:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ProcessTimeout("{} timed out".format(operation)) from exc
+            raise ProcessTimeout(
+                "{} timed out".format(operation), stage=stage, stderr=exc.stderr) from exc
         except OSError as exc:
-            raise DriverError("{} could not be started".format(operation)) from exc
+            raise ProcessStartFailed("{} could not be started".format(operation)) from exc
         if result.returncode not in allowed:
-            raise DriverError("{} failed (exit {})".format(operation, result.returncode))
+            raise ProcessFailed(
+                stage, result.returncode, _failure_category(result.stderr, stage), result.stderr)
         return result.stdout
 
 
@@ -124,6 +359,31 @@ def _private_directory(path):
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise OwnershipError("Run directory is not private and owned by this user")
+
+
+def _ensure_private_directory(path):
+    try:
+        os.mkdir(str(path), 0o700)
+    except FileExistsError:
+        pass
+    _private_directory(path)
+
+
+def _read_log_tail(path, limit):
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        start = max(0, info.st_size - limit)
+        if start:
+            stream.seek(start)
+        data = stream.read(limit)
+        return data, start > 0
+
+
+def _tail_bytes(data, limit):
+    return (data[-limit:], len(data) > limit)
 
 
 def _initialize_home(home, owner, python):
@@ -222,6 +482,28 @@ def _resources(cpus, memory_mib, disk_gib):
         raise DriverError("Resources must use whole numbers")
     if not (1 <= cpus <= 4 and 2048 <= memory_mib <= 8192 and 8 <= disk_gib <= 40):
         raise UnsupportedFeature("Requested resources exceed the fresh-VM bounds")
+
+
+def _available_memory_bytes(vm_stat_output):
+    if not isinstance(vm_stat_output, bytes):
+        raise DriverError("Host memory availability could not be measured")
+    text = vm_stat_output.decode("ascii", errors="strict")
+    page = re.search(r"page size of (\d+) bytes", text)
+    if page is None:
+        raise DriverError("Host memory availability could not be measured")
+    pages = []
+    for key in ("Pages free", "Pages inactive", "Pages speculative"):
+        match = re.search(re.escape(key) + r":\s*([\d,]+)\.?", text)
+        if match is None:
+            raise DriverError("Host memory availability could not be measured")
+        pages.append(int(match.group(1).replace(",", "")))
+    return sum(pages) * int(page.group(1))
+
+
+def _require_host_memory(memory_mib, available_bytes):
+    required = (memory_mib + HOST_MEMORY_RESERVE_MIB) * MIB
+    if available_bytes < required:
+        raise MemoryPressure("Insufficient available host memory for Lima VM")
 
 
 def _host_tools_available():
@@ -685,6 +967,127 @@ class LimaRun:
             raise OwnershipError("Unsafe instance directory")
         return state, meta
 
+    def _preserve_failure_diagnostics(self, instance, state, error):
+        try:
+            owned_state, meta = self._state(instance)
+            if owned_state != state or meta.get("phase") not in ("creating", "starting", "running", "stopping"):
+                return
+            generation = meta.get("generation")
+            if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+                return
+            instance_dir = self.home / instance
+            if instance_dir.is_symlink() or (instance_dir.exists() and not instance_dir.is_dir()):
+                return
+
+            artifacts = self.root / ".local" / "artifacts"
+            if artifacts.resolve() != artifacts or not artifacts.is_dir():
+                return
+            harness_run_id = self.owner.get("harness_run_id")
+            if self.owner.get("manager") == "harness":
+                if not isinstance(harness_run_id, str) or not HARNESS_RUN_ID.fullmatch(harness_run_id):
+                    return
+                run_dir = artifacts / "vps-sim" / harness_run_id
+                if run_dir.resolve() != run_dir:
+                    return
+                _private_directory(run_dir)
+            else:
+                vps_dir = artifacts / "vps-sim"
+                failure_root = vps_dir / "driver-failures"
+                run_dir = failure_root / self.run_id
+                for directory in (vps_dir, failure_root, run_dir):
+                    _ensure_private_directory(directory)
+
+            failure_root = run_dir / "lima-failure"
+            _ensure_private_directory(failure_root)
+            diagnostic_dir = failure_root / (instance + "-" + generation[:8])
+            os.mkdir(str(diagnostic_dir), 0o700)
+            _private_directory(diagnostic_dir)
+
+            captured = {}
+            if instance_dir.is_dir():
+                try:
+                    result = _read_log_tail(instance_dir / "ha.stderr.log", MAX_AGENT_LOG_BYTES)
+                except OSError:
+                    result = None
+                if result is not None:
+                    data, truncated = result
+                    _write_new(diagnostic_dir / "ha.stderr.log", data)
+                    captured["ha.stderr.log"] = {"truncated": truncated}
+                for source in sorted(instance_dir.glob("serial*.log"))[:16]:
+                    if not re.fullmatch(r"serial[A-Za-z0-9._-]{0,80}\.log", source.name):
+                        continue
+                    try:
+                        result = _read_log_tail(source, SERIAL_LOG_TAIL_BYTES)
+                    except OSError:
+                        continue
+                    if result is None:
+                        continue
+                    data, truncated = result
+                    output_name = source.name + ".tail"
+                    _write_new(diagnostic_dir / output_name, data)
+                    captured[output_name] = {"truncated": truncated}
+
+            current = error
+            process_failure = None
+            while current is not None:
+                if isinstance(current, (ProcessFailed, ProcessTimeout)) and current.stage in (
+                    "limactl_create", "limactl_start",
+                ):
+                    process_failure = current
+                    break
+                current = current.__cause__
+            if process_failure is not None and isinstance(process_failure.stderr, bytes):
+                data, truncated = _tail_bytes(process_failure.stderr, MAX_LIMA_STDERR_BYTES)
+                filename = "limactl-create.stderr" if process_failure.stage == "limactl_create" \
+                    else "limactl-start.stderr"
+                _write_new(diagnostic_dir / filename, data)
+                captured[filename] = {"truncated": truncated}
+
+            try:
+                status_result = _read_log_tail(state / "cloud-init-status.json", MAX_CLOUD_INIT_STATUS_BYTES)
+            except OSError:
+                status_result = None
+            if status_result is not None:
+                data, truncated = status_result
+                _write_new(diagnostic_dir / "cloud-init-status.json", data)
+                captured["cloud-init-status.json"] = {"truncated": truncated}
+            try:
+                schema_result = _read_log_tail(state / "cloud-init-schema.txt", MAX_CLOUD_INIT_STATUS_BYTES)
+            except OSError:
+                schema_result = None
+            if schema_result is not None:
+                data, truncated = schema_result
+                _write_new(diagnostic_dir / "cloud-init-schema.txt", data)
+                captured["cloud-init-schema.txt"] = {"truncated": truncated}
+
+            if captured:
+                metadata = {"files": captured}
+                try:
+                    login_user = (state / "driver-login-user").read_text(encoding="ascii")
+                except (OSError, UnicodeError):
+                    login_user = None
+                if login_user in ("root", lima_seed.USER):
+                    metadata["lima_login_user"] = login_user
+                try:
+                    wrapper_stage = (state / "ssh-wrapper-stage").read_text(encoding="ascii")
+                except (OSError, UnicodeError):
+                    wrapper_stage = None
+                if wrapper_stage in ("version", "connect"):
+                    metadata["ssh_wrapper_stage"] = wrapper_stage
+                try:
+                    inspection_stage = (state / "inspection-stage").read_text(encoding="ascii")
+                except (OSError, UnicodeError):
+                    inspection_stage = None
+                if inspection_stage in (
+                    "cloud-init-status", "cloud-init-status-invalid", "cloud-init-reported-errors",
+                    "guest-ipv4", "guest-ipv4-invalid", "guest-ipv4-ambiguous", "complete",
+                ):
+                    metadata["guest_inspection_stage"] = inspection_stage
+                metadata["final_enrollment_received"] = (state / "final").is_file()
+                _write_json(diagnostic_dir / "capture.json", metadata)
+        except (OSError, OwnershipError, ValueError):
+            return
+
     def _inventory(self):
         return _parse_inventory(self._lima(["list", "--json"]))
 
@@ -798,6 +1201,11 @@ class LimaRun:
             raise OwnershipError("Only a harness-owned run can create the reserved runner")
         data, keys = _user_data(user_data), _public_keys(ssh_public_keys)
         _resources(cpus, memory_mib, disk_gib)
+        try:
+            memory = self.runner.run(["/usr/bin/vm_stat"], env=self._env(), timeout=10)
+        except (OSError, ProcessTimeout, ProcessStartFailed) as exc:
+            raise DriverError("Host memory availability could not be measured") from exc
+        _require_host_memory(memory_mib, _available_memory_bytes(memory))
         with self._locked():
             states = self._states()
             if server_id is not None and any(meta.get("server_id") == server_id for _, _, meta in states):
@@ -844,7 +1252,8 @@ class LimaRun:
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
                 try:
                     self._mutating_lima(
-                        ["create", "--tty=false", "--name", instance, str(state / "lima.yaml")], timeout=300)
+                        ["create", "--tty=false", "--name", instance, str(state / "lima.yaml")],
+                        timeout=LIMA_CREATE_TIMEOUT)
                     create_finished = True
                 except ProcessTimeout:
                     raise
@@ -869,10 +1278,13 @@ class LimaRun:
                 lima_seed.atomic_write(state / "instance.json", json.dumps(meta, sort_keys=True).encode("utf-8"))
                 return info
             except ProcessTimeout as exc:
+                self._preserve_failure_diagnostics(instance, state, exc)
                 raise CleanupRequired("VM creation timed out; preserve its owned state for reconciliation") from exc
-            except CleanupRequired:
+            except CleanupRequired as exc:
+                self._preserve_failure_diagnostics(instance, state, exc)
                 raise
             except Exception as exc:
+                self._preserve_failure_diagnostics(instance, state, exc)
                 try:
                     self._delete(instance, allow_missing=True, allow_creating_missing=create_finished)
                 except Exception as cleanup:
@@ -1084,10 +1496,8 @@ class LimaRun:
             raise DriverError("The running NoCloud seed was not prepared by this driver")
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
 
-    def ssh_argv(self, instance, *, user=lima_seed.USER, identity=None, options=()):
+    def ssh_argv(self, instance, *, user=None, identity=None, options=()):
         """Build a strict, authenticated SSH command for this owned instance."""
-        if not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
-            raise DriverError("Unsafe SSH user")
         if not isinstance(options, (list, tuple)) or not all(isinstance(value, str) for value in options):
             raise DriverError("Invalid SSH options")
         index = 0
@@ -1110,6 +1520,13 @@ class LimaRun:
                     continue
             raise DriverError("Unsupported or unsafe SSH option")
         state, _ = self._state(instance)
+        if user is None:
+            try:
+                user = lima_seed.driver_user((state / "user-data").read_bytes())
+            except OSError:
+                user = lima_seed.USER
+        if not isinstance(user, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+            raise DriverError("Unsafe SSH user")
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
         item = self._instance_inventory(instance)
         port = item.get("sshLocalPort")
@@ -1127,7 +1544,7 @@ class LimaRun:
             "-i", str(key), "-p", str(port),
         ] + list(options) + [user + "@127.0.0.1"]
 
-    def _ssh(self, instance, command, *, user=lima_seed.USER, identity=None, allowed=(0,), timeout=180,
+    def _ssh(self, instance, command, *, user=None, identity=None, allowed=(0,), timeout=180,
              input_bytes=None):
         argv = self.ssh_argv(instance, user=user, identity=identity) + list(command)
         return self.runner.run(argv, env=self._env(), cwd=str(self.home), timeout=timeout, allowed=allowed,
@@ -1135,11 +1552,33 @@ class LimaRun:
 
     def _inspect(self, instance):
         state, meta = self._state(instance)
+        lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status")
         output = self._ssh(instance, ["cloud-init", "status", "--wait", "--format", "json"], allowed=(0, 2))
         try:
             status = json.loads(output)
-            if status.get("status") != "done" or status.get("errors") or status.get("recoverable_errors"):
-                raise ValueError()
+        except (ValueError, TypeError, AttributeError) as exc:
+            lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status-invalid")
+            raise DriverError("Cloud-init status was invalid") from exc
+        if not isinstance(status, dict):
+            lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-status-invalid")
+            raise DriverError("Cloud-init status was invalid")
+        lima_seed.atomic_write(state / "cloud-init-status.json", _cloud_init_status_summary(status))
+        if status.get("status") != "done" or status.get("errors") or status.get("recoverable_errors"):
+            schema = b""
+            if status.get("recoverable_errors"):
+                try:
+                    schema = self._ssh(instance, ["cloud-init", "schema", "--system", "--annotate"],
+                                       allowed=(0, 1), timeout=30)
+                except DriverError:
+                    schema = b"schema diagnostic unavailable\n"
+                lima_seed.atomic_write(state / "cloud-init-schema.txt", _sanitize_cloud_init_schema(schema))
+            if _known_workspace_schema_warning((state / "user-data").read_bytes(), status, schema):
+                lima_seed.atomic_write(state / "cloud-init-warning", b"empty_ssh_genkeytypes\n")
+            else:
+                lima_seed.atomic_write(state / "inspection-stage", b"cloud-init-reported-errors")
+                raise DriverError("Cloud-init did not finish cleanly")
+        lima_seed.atomic_write(state / "inspection-stage", b"guest-ipv4")
+        try:
             addresses = json.loads(self._ssh(instance, ["ip", "-j", "-4", "addr", "show"]))
             found = []
             for interface in addresses:
@@ -1147,10 +1586,13 @@ class LimaRun:
                     ip = ipaddress.ip_address(address.get("local", ""))
                     if ip.version == 4 and ip in self.subnet and address.get("scope") == "global":
                         found.append(str(ip))
-            if len(found) != 1:
-                raise ValueError()
         except (ValueError, TypeError, AttributeError) as exc:
-            raise DriverError("Cloud-init did not finish cleanly or guest IPv4 is ambiguous") from exc
+            lima_seed.atomic_write(state / "inspection-stage", b"guest-ipv4-invalid")
+            raise DriverError("Guest IPv4 inspection was invalid") from exc
+        if len(found) != 1:
+            lima_seed.atomic_write(state / "inspection-stage", b"guest-ipv4-ambiguous")
+            raise DriverError("Guest IPv4 was ambiguous")
+        lima_seed.atomic_write(state / "inspection-stage", b"complete")
         return {"id": instance, "name": meta["name"], "ipv4": found[0], "status": "running",
                 "ssh_host_key": lima_seed.known_key(state / "known_hosts")}
 
@@ -1271,9 +1713,17 @@ class LimaRun:
 class LimaVmDriver:
     """Adapter for the emulator's VmDriver protocol; one instance per owned run."""
 
-    def __init__(self, run):
+    def __init__(self, run, *, workspace_memory_mib=8192):
+        if type(workspace_memory_mib) is not int or not 2048 <= workspace_memory_mib <= 8192:
+            raise DriverError("Workspace memory cap must be between 2048 and 8192 MiB")
         self.run = run
         self._lock = threading.RLock()
+        self.workspace_memory_mib = workspace_memory_mib
+
+    def _backing_memory_mib(self, request):
+        if request.server_type == "cax21":
+            return min(request.memory_mib, self.workspace_memory_mib)
+        return request.memory_mib
 
     @staticmethod
     def _valid_id(server_id):
@@ -1306,31 +1756,49 @@ class LimaVmDriver:
                 info = self.run.create(
                     request.name, server_id=request.server_id, user_data=request.user_data,
                     ssh_public_keys=request.ssh_public_keys, cpus=request.cpus,
-                    memory_mib=request.memory_mib, disk_gib=request.disk_gib,
+                    memory_mib=self._backing_memory_mib(request), disk_gib=request.disk_gib,
                     snapshot_id=request.snapshot_id, ipv4=request.ipv4,
                 )
             except AddressUnavailable as exc:
-                raise vm_contract.DriverError("address_unavailable") from exc
+                raise vm_contract.DriverError(
+                    "address_unavailable", failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except SnapshotUnavailable as exc:
-                raise vm_contract.DriverError("snapshot_unavailable") from exc
+                raise vm_contract.DriverError(
+                    "snapshot_unavailable", failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except AlreadyExists as exc:
-                raise vm_contract.DriverError("already_exists", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "already_exists", outcome_unknown=True, failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except CleanupRequired as exc:
-                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except OwnershipError as exc:
-                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except UnsupportedFeature as exc:
-                raise vm_contract.DriverError("unsupported") from exc
+                raise vm_contract.DriverError(
+                    "unsupported", failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except (DriverError, UnicodeError) as exc:
-                raise vm_contract.DriverError("create_failed") from exc
+                raise vm_contract.DriverError(
+                    "create_failed", failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             except Exception as exc:
-                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "create_unresolved", outcome_unknown=True, failure_type=_create_failure_type(exc),
+                    **_create_failure_details(exc)) from exc
             expected = vm_contract.VmInfo(request.server_id, "running", info["ipv4"])
             try:
                 if self.inspect(request.server_id) != expected:
                     raise DriverError("Created VM is not immediately inspectable")
             except Exception as exc:
-                raise vm_contract.DriverError("create_unresolved", outcome_unknown=True) from exc
+                raise vm_contract.DriverError(
+                    "create_unresolved", outcome_unknown=True,
+                    failure_type="lima_inspect_failed") from exc
             return expected
 
     BOOTING = ("allocating", "creating", "starting")

@@ -370,6 +370,7 @@ def _lima_config(context, lima_run) -> Dict:
             "run_dir": os.path.abspath(context.run_dir), "lima_home": context.lima_home,
             "network": context.network, "path": lima_run.path, "limactl": lima_run.limactl,
             "driver_run_id": lima_run.run_id,
+            "workspace_memory_mib": context.extras.get("workspace_memory_mib", 8192),
             "test_ca": None if lima_run.test_ca is None else lima_run.test_ca.decode("ascii"),
             "test_resolver": None if lima_run.test_resolver is None else dict(lima_run.test_resolver)}
 

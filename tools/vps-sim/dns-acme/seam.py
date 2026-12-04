@@ -103,9 +103,13 @@ def _check_records(records, protected):
     clean = {}
     for name, address in dict(records).items():
         name = str(name).lower().rstrip(".")
-        if not HOSTNAME.fullmatch(name) or not (name == ZONE or name.endswith("." + ZONE)):
+        wildcard = name.startswith("*.")
+        suffix = name[2:] if wildcard else name
+        if not HOSTNAME.fullmatch(suffix) or not (suffix == ZONE or suffix.endswith("." + ZONE)):
             raise SeamError("Test DNS names must be inside " + ZONE)
-        if name in protected:
+        if name in protected or (wildcard and any(
+            host == suffix or host.endswith("." + suffix) for host in protected
+        )):
             raise SeamError("Test DNS records may not replace the ACME directory name")
         if str(ipaddress.IPv4Address(address)) != address:
             raise SeamError("Test DNS records need one canonical IPv4 address")
@@ -250,7 +254,7 @@ class LimaDnsAcme:
         self.root_shell("systemctl restart " + DNS_UNIT + " && systemctl is-active --quiet " + DNS_UNIT)
 
     def set_records(self, records):
-        """Replace the participant A records (the ACME name is always kept); restarts DNS only."""
+        """Replace participant A records, including one-label wildcards; ACME stays fixed."""
         chosen = _check_records(records, {ACME_HOSTNAME})
         chosen[ACME_HOSTNAME] = self.address
         self.records = chosen

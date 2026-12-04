@@ -41,6 +41,16 @@ def _thresholds(args) -> doctor.Thresholds:
                              min_available_ram_gib=args.min_available_ram_gib)
 
 
+def _workspace_memory_mib(value) -> int:
+    try:
+        memory_mib = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("workspace memory must be an integer number of MiB")
+    if not 2048 <= memory_mib <= 8192:
+        raise argparse.ArgumentTypeError("workspace memory must be between 2048 and 8192 MiB")
+    return memory_mib
+
+
 def cmd_doctor(host: Host, args) -> int:
     report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
     print(report.to_json() if args.json else report.render())
@@ -166,6 +176,20 @@ def _run_scenario(host: Host, args, module) -> int:
             print("vps-sim: {} does not take --previous-source".format(args.scenario), file=sys.stderr)
             return EXIT_USAGE
         options["previous_source"] = resolve_checkout(host, previous).root
+    workspace_memory_mib = None
+    requested_memory_mib = getattr(args, "workspace_memory_mib", None)
+    if type(requested_memory_mib) is int:
+        if args.scenario != "workspace-lifecycle":
+            print("vps-sim: --workspace-memory-mib only applies to workspace-lifecycle", file=sys.stderr)
+            return EXIT_USAGE
+        workspace_memory_mib = requested_memory_mib
+    elif args.scenario == "workspace-lifecycle":
+        try:
+            workspace_memory_mib = _workspace_memory_mib(
+                host.environ().get("VPS_SIM_WORKSPACE_MEMORY_MIB", "4096"))
+        except argparse.ArgumentTypeError as error:
+            print("vps-sim: {}".format(error), file=sys.stderr)
+            return EXIT_USAGE
     candidate_bundle = getattr(args, "candidate_bundle", None)
     if isinstance(candidate_bundle, str) and candidate_bundle:
         if "candidate_bundle" not in getattr(module, "OPTIONS", ()):
@@ -177,15 +201,24 @@ def _run_scenario(host: Host, args, module) -> int:
     run_dir = manifest["run_dir"]["path"]
     log = RunLog(os.path.join(run_dir, LOG))
     store.log = log
+    context = _context(store, manifest, log)
+    if workspace_memory_mib is not None:
+        context.extras["workspace_memory_mib"] = workspace_memory_mib
+        context.extras["local-e2e resource scaling"] = {
+            "server_type": "cax21", "provider_memory_mib": 8192,
+            "lima_memory_mib": workspace_memory_mib,
+        }
     log("run {} scenario {} (source {})".format(manifest["run_id"], args.scenario, source))
-    if options:
-        log("previous source {}".format(options["previous_source"]))
-    state = module.State(host=host, context=_context(store, manifest, log), source_root=source,
+    for option, value in options.items():
+        log("{} {}".format(option.replace("_", " "), value))
+    state = module.State(host=host, context=context, source_root=source,
                          runner_cli=args.runner_cli, **options)
     evidence = os.path.join(run_dir, "scenario-{}.json".format(args.scenario))
     meta = {"run_id": manifest["run_id"], "scenario": args.scenario, "host": host.machine(),
             "macos": host.mac_version(), "doctor": {k: report.facts.get(k) for k in ("python", "openssl_dir", "limactl")},
             "until": args.until, "kept": bool(args.keep)}
+    if "local-e2e resource scaling" in context.extras:
+        meta["local-e2e resource scaling"] = context.extras["local-e2e resource scaling"]
     result = None
     try:
         result = framework.run_scenario(scenario, state, log=log, evidence_path=evidence, meta=meta, until=args.until)
@@ -314,6 +347,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-id", help="existing run (only for `smoke`)")
     p.add_argument("--runner-cli", help="prebuilt Linux ARM64 simulator CLI instead of building it")
     p.add_argument("--source", help="clean git checkout to build and package (default: this tool's checkout)")
+    p.add_argument("--workspace-memory-mib", type=_workspace_memory_mib,
+                   help="local-e2e Lima memory for cax21 workspace VMs (2048-8192 MiB); "
+                        "default: VPS_SIM_WORKSPACE_MEMORY_MIB or 4096")
     p.add_argument("--previous-source",
                    help="upgrade-rollback: clean git checkout of the previous (installed) revision; "
                         "--source is the upgrade candidate")

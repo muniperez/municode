@@ -33,6 +33,17 @@ Its `.local/artifacts/` must be git-ignored; the harness checks this with
 | docker | daemon reachable with a `linux/arm64` server and `docker buildx` (`scripts/delivery/build-release.sh --platform linux/arm64`) |
 | dotnet | .NET SDK 10 or newer on `PATH` (release and simulator CLI builds) |
 | node | Node.js 22 or newer on `PATH` (dashboard build) |
+
+The Lima driver checks available host memory before each VM create and requires
+the requested guest memory plus a 2 GiB reserve for macOS. A low-memory create
+fails before Lima starts and reports only the `insufficient_memory` category.
+The first Lima image download can take several minutes; `limactl create` has a
+15-minute timeout.
+The workspace-lifecycle scenario defaults to a 4096 MiB local Lima cap for
+catalog `cax21` (8192 MiB); override it with `--workspace-memory-mib` or
+`VPS_SIM_WORKSPACE_MEMORY_MIB` (2048-8192). The provider catalog remains
+unchanged, and the scenario evidence labels the adjustment `local-e2e resource
+scaling`. Seed `cax11` and the runner are not scaled.
 | checkout | owning checkout found and `.local/artifacts/` ignored |
 | socket paths | every planned Unix socket path is < 104 **bytes** (see below) |
 | disk | free space on the checkout's data volume (`/System/Volumes/Data`, not the sealed system snapshot). Fails below 20 GiB (`--min-disk-gib`). A live scenario needs about 45 GiB per catalog VM |
@@ -117,6 +128,11 @@ The default network name `user-v2` would need 107 bytes at the same home.
   private-key blocks, `Authorization`/Bearer values, `*token*`, `*secret*`,
   `*password*` and `user_data` assignments, and cloud-init bodies. Do not pass
   real credentials.
+- On a failed Lima VM start, raw `ha.stderr.log`, a tail of `serial.log`, and
+  `limactl start` stderr are copied before instance cleanup to
+  `.local/artifacts/vps-sim/<run>/lima-failure/`. The directory is `0700` and
+  files are `0600`; these local diagnostics are intentionally not redacted.
+  They are excluded from reports and must not be attached to issues or PRs.
 
 ### Guest maintenance guard
 

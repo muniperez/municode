@@ -207,6 +207,18 @@ class HttpTestCase(unittest.TestCase):
     def settle(self):
         self.server.simulator.wait_for_creates(5)
 
+    def test_arm_catalog_sizes_map_requested_resources_to_the_lima_driver(self):
+        for server_type, expected in (
+            ("cax11", ("arm", 2, 4096, 40)),
+            ("cax21", ("arm", 4, 8192, 40)),
+        ):
+            with self.subTest(server_type=server_type):
+                result = self.server_create(
+                    "size-" + server_type, server_type=server_type, image=1002)
+                request = self.driver.inspect_request(result["server"]["id"])
+                self.assertEqual(expected, (
+                    request.architecture, request.cpus, request.memory_mib, request.disk_gib))
+
     def create_action(self, name, **changes):
         """Dispatches a create, waits for the driver, and returns the settled create action."""
         status, body = self.request("POST", "/v1/servers", create_payload(name, **changes))
@@ -526,7 +538,10 @@ class HetznerHttpTests(HttpTestCase):
             def create(self, request):
                 if self.fail:
                     self.fail = False
-                    raise DriverError(request.user_data + request.ssh_public_keys[0] + TOKEN)
+                    raise DriverError(
+                        request.user_data + request.ssh_public_keys[0] + TOKEN,
+                        failure_type="lima_process_failed", failure_stage="limactl_create",
+                        failure_exit_code=1, failure_category="host_permission_denied")
                 return super().create(request)
 
         driver = FailOnce()
@@ -538,6 +553,9 @@ class HetznerHttpTests(HttpTestCase):
             self.assert_error("GET", "/v1/servers", 401, "unauthorized", token="other-credential")
             server_id, result = self.create_action("retry-safe", ssh_keys=[key["id"]], user_data=data)
         self.assertEqual(("error", "action_failed"), (result["status"], result["error"]["code"]))
+        self.assertEqual(("lima_process_failed", "limactl_create", 1, "host_permission_denied"),
+                         (result["error"]["failure_type"], result["error"]["failure_stage"],
+                          result["error"]["failure_exit_code"], result["error"]["failure_category"]))
         self.assert_error("GET", "/v1/servers/{}".format(server_id), 404, "not_found")
         for sensitive in (data, public_key(12), TOKEN, "other-credential"):
             self.assertFalse(sensitive in json.dumps(result) + output.getvalue() + errors.getvalue(),
@@ -557,6 +575,7 @@ class HetznerHttpTests(HttpTestCase):
         payload = create_payload("uncertain", labels={"municode-seed": "op"})
         _, action = self.create_action("uncertain", labels={"municode-seed": "op"})
         self.assertEqual(("error", "action_failed"), (action["status"], action["error"]["code"]))
+        self.assertEqual("driver_error", action["error"]["failure_type"])
         status, found = self.request("GET", "/v1/servers?name=uncertain")
         self.assertEqual(200, status)
         self.assertEqual((1, {"municode-seed": "op"}),

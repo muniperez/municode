@@ -76,30 +76,86 @@ def digest(path):
     return result.hexdigest()
 
 
-def ed25519_key(text):
+def host_key(text):
     if not isinstance(text, str):
         raise SeedError("Invalid host public key")
     fields = text.strip().split()
-    if len(fields) < 2 or fields[0] != "ssh-ed25519":
-        raise SeedError("An Ed25519 host public key is required")
+    if len(fields) < 2 or fields[0] not in ("ssh-ed25519", "ssh-rsa"):
+        raise SeedError("Unsupported host public key")
     try:
         blob = base64.b64decode(fields[1], validate=True)
-    except (ValueError, TypeError) as exc:
+        position = 0
+
+        def read_field():
+            nonlocal position
+            if position + 4 > len(blob):
+                raise ValueError()
+            length = int.from_bytes(blob[position:position + 4], "big")
+            position += 4
+            if length > len(blob) - position:
+                raise ValueError()
+            value = blob[position:position + length]
+            position += length
+            return value
+
+        if read_field().decode("ascii") != fields[0]:
+            raise ValueError()
+        if fields[0] == "ssh-ed25519":
+            if len(read_field()) != 32:
+                raise ValueError()
+        elif not read_field() or not read_field():
+            raise ValueError()
+        if position != len(blob):
+            raise ValueError()
+    except (ValueError, TypeError, UnicodeDecodeError) as exc:
         raise SeedError("Invalid host public key") from exc
-    if len(blob) != 4 + 11 + 4 + 32 or blob[:15] != b"\0\0\0\x0bssh-ed25519" or blob[15:19] != b"\0\0\0 ":
-        raise SeedError("Invalid host public key")
-    return "ssh-ed25519 " + base64.b64encode(blob).decode("ascii")
+    return fields[0] + " " + base64.b64encode(blob).decode("ascii")
 
 
 def proof(secret, run_id, instance, public_key):
-    message = "\n".join((PROTOCOL, run_id, instance, ed25519_key(public_key))).encode("ascii")
+    message = "\n".join((PROTOCOL, run_id, instance, host_key(public_key))).encode("ascii")
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
 
 
 def final_proof(secret, run_id, instance, port, public_key):
     """Binds the post-cloud-final key report to this start's enrollment port."""
-    message = "\n".join((PROTOCOL + "-final", run_id, instance, str(port), ed25519_key(public_key))).encode("ascii")
+    message = "\n".join((PROTOCOL + "-final", run_id, instance, str(port), host_key(public_key))).encode("ascii")
     return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def driver_user(user_data):
+    """Use root only when supplied cloud-config explicitly allows root SSH and denies other users."""
+    header = b"#cloud-config\n"
+    if not isinstance(user_data, bytes) or not user_data.startswith(header):
+        return USER
+    try:
+        config = json.loads(user_data[len(header):])
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return USER
+    if not isinstance(config, dict):
+        return USER
+    users = config.get("users")
+    if not isinstance(users, list):
+        return USER
+    root = next((entry for entry in users
+                 if isinstance(entry, dict) and entry.get("name") == "root"), None)
+    if (not isinstance(root, dict) or not isinstance(root.get("ssh_authorized_keys"), list)
+            or not root["ssh_authorized_keys"]):
+        return USER
+    policy_path = "/etc/ssh/sshd_config.d/90-municode-workspace.conf"
+    write_files = config.get("write_files")
+    if not isinstance(write_files, list):
+        return USER
+    for item in write_files:
+        if not isinstance(item, dict) or item.get("path") != policy_path:
+            continue
+        content = item.get("content")
+        if not isinstance(content, str):
+            continue
+        directives = set(content.splitlines())
+        if {"AllowUsers root", "PermitRootLogin prohibit-password", "PasswordAuthentication no"} <= directives:
+            return "root"
+    return USER
 
 
 def known_key(path):
@@ -113,7 +169,7 @@ def known_key(path):
         if fields and not fields[0].startswith("#"):
             if len(fields) < 3:
                 raise SeedError("Invalid Lima host-key pin")
-            keys.append(ed25519_key(" ".join(fields[1:3])))
+            keys.append(host_key(" ".join(fields[1:3])))
     if len(keys) > 1:
         raise SeedError("Ambiguous Lima host-key pin")
     return keys[0] if keys else None
@@ -130,7 +186,7 @@ def accept_proof(state, instance_dir, message, port=None):
         return _accept_final(state, instance_dir, metadata, secret, port, message)
     if set(message) != {"key", "proof"}:
         raise SeedError("Invalid enrollment proof")
-    candidate = ed25519_key(message["key"])
+    candidate = host_key(message["key"])
     supplied = message["proof"]
     expected = proof(secret, metadata["run_id"], metadata["instance"], candidate)
     if not isinstance(supplied, str) or not hmac.compare_digest(supplied, expected):
@@ -138,10 +194,14 @@ def accept_proof(state, instance_dir, message, port=None):
 
     lima_hosts = instance_dir / "ssh.known_hosts"
     existing = known_key(lima_hosts)
-    if existing is not None and existing != candidate:
+    try:
+        root_login = driver_user((state / "user-data").read_bytes()) == "root"
+    except OSError:
+        root_login = False
+    if existing is not None and existing != candidate and not root_login:
         raise SeedError("Lima's tentative host key does not match authenticated enrollment")
     line = ("lima-" + metadata["instance"] + " " + candidate + "\n").encode("ascii")
-    if existing is None:
+    if existing != candidate:
         atomic_write(lima_hosts, line)
     atomic_write(state / "known_hosts", line)
     atomic_write(state / "verified", b"verified\n")
@@ -152,7 +212,7 @@ def _accept_final(state, instance_dir, metadata, secret, port, message):
 
     Only an HMAC proof bound to this start's port can move the pin, and only after
     this create's authenticated enrollment; the key is never learned from the network."""
-    candidate = ed25519_key(message["key"])
+    candidate = host_key(message["key"])
     supplied = message["proof"]
     expected = final_proof(secret, metadata["run_id"], metadata["instance"], port, candidate)
     if not isinstance(supplied, str) or not hmac.compare_digest(supplied, expected):
@@ -185,10 +245,15 @@ def create_tag(secret):
     return hashlib.sha256(b"municode-vps-sim-create\n" + secret).hexdigest()[:16]
 
 
-def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None, test_ca=None):
+def vendor_data(run_id, instance, port, secret, lima_public_key, resolver=None, test_ca=None,
+                login_user=USER):
     if len(secret) != 32 or not 1 <= port <= 65535:
         raise SeedError("Invalid private enrollment setup")
+    if login_user not in (USER, "root"):
+        raise SeedError("Invalid Lima login user")
     public_key = base64.b64encode(lima_public_key.encode("ascii")).decode("ascii")
+    host_key_path = ("/etc/ssh/ssh_host_rsa_key.pub" if login_user == "root"
+                     else "/etc/ssh/ssh_host_ed25519_key.pub")
     enrollment = """\
 import hashlib, hmac, json, pathlib, socket, sys, time
 
@@ -196,7 +261,7 @@ final = sys.argv[1:] == ["final"]
 # Scoped to this create so a disk restored from a snapshot enrolls its new host key.
 done = pathlib.Path("/var/lib/municode-vps-sim/enrolled-" + {tag!r})
 if final or not done.exists():
-    key = " ".join(pathlib.Path("/etc/ssh/ssh_host_ed25519_key.pub").read_text().split()[:2])
+    key = " ".join(pathlib.Path({host_key_path!r}).read_text().split()[:2])
     if final:
         # Sent every boot after cloud-final: user-data (a product wake) may rotate the key.
         message = "\\n".join(({protocol!r} + "-final", {run_id!r}, {instance!r}, str({port}), key))
@@ -207,6 +272,14 @@ if final or not done.exists():
     if final:
         body["phase"] = "final"
     payload = (json.dumps(body) + "\\n").encode("ascii")
+    if final and {root_access_enabled!r}:
+        ready = pathlib.Path("/var/lib/municode-vps-sim/root-ssh-key-ready")
+        for attempt in range(600):
+            if ready.is_file():
+                break
+            time.sleep(1)
+        else:
+            raise SystemExit(1)
     for attempt in range(600 if final else 90):
         try:
             with socket.create_connection(("host.lima.internal", {port}), timeout=2) as connection:
@@ -220,11 +293,20 @@ if final or not done.exists():
     else:
         raise SystemExit(1)
 """.format(protocol=PROTOCOL, run_id=run_id, instance=instance, secret=secret.hex(), port=port,
-           tag=create_tag(secret))
+           tag=create_tag(secret), root_access_enabled=login_user == "root",
+           host_key_path=host_key_path)
+    root_access = ""
+    if login_user == "root":
+        root_access = """\
+systemd-run --quiet --no-block --collect --unit=municode-lima-root-ssh-access \\
+    --property=After=cloud-final.service --property=Requires=cloud-final.service \\
+    /bin/sh -c 'key="$(printf %s "{root_key}" | base64 -d)"; install -d -m 700 -o root -g root /root/.ssh; touch /root/.ssh/authorized_keys; grep -Fqx -- "$key" /root/.ssh/authorized_keys || printf "%s\\n" "$key" >> /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys; printf ready > /var/lib/municode-vps-sim/root-ssh-key-ready; chmod 600 /var/lib/municode-vps-sim/root-ssh-key-ready'
+""".format(root_key=public_key)
     boot_script = """\
 #!/bin/sh
 set -eu
 /usr/bin/python3 /var/lib/municode-vps-sim/enroll.py
+{root_access}
 # Queued behind cloud-final, which runs user-data after this per-boot script.
 systemd-run --quiet --no-block --collect --unit=municode-vps-sim-final-enroll \\
     --property=After=cloud-final.service /usr/bin/python3 /var/lib/municode-vps-sim/enroll.py final
@@ -232,7 +314,7 @@ mkdir -p -m 700 /mnt/lima-cidata
 mount -o ro,mode=0700,dmode=0700,overriderockperm,exec,uid=0 /dev/disk/by-label/cidata /mnt/lima-cidata
 export LIMA_CIDATA_MNT=/mnt/lima-cidata
 exec /mnt/lima-cidata/boot.sh
-"""
+""".format(root_access=root_access)
     hook = """\
 #cloud-boothook
 #!/bin/sh
@@ -344,6 +426,7 @@ def prepare_iso(home, instance, state, port, env):
     if metadata["instance"] != instance or metadata["run_id"] != json.loads((home / ".owner.json").read_text())["run_id"]:
         raise SeedError("Unowned Lima seed")
     user_data = (state / "user-data").read_bytes()
+    login_user = driver_user(user_data)
     public_keys = json.loads((state / "ssh-keys.json").read_text(encoding="utf-8"))
     lima_key = (home / "_config" / "user.pub").read_text(encoding="ascii").strip()
     secret = (state / "enrollment").read_bytes()
@@ -373,7 +456,7 @@ def prepare_iso(home, instance, state, port, env):
         }
         (extracted / "meta-data").write_bytes(json.dumps(nocloud).encode("ascii"))
         (extracted / "vendor-data").write_bytes(
-            vendor_data(metadata["run_id"], instance, port, secret, lima_key, resolver, test_ca)
+            vendor_data(metadata["run_id"], instance, port, secret, lima_key, resolver, test_ca, login_user)
         )
         _run([
             "/usr/bin/hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",

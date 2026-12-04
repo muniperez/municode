@@ -34,10 +34,46 @@ class VmInfo:
 
 
 class DriverError(Exception):
-    def __init__(self, code: str, *, outcome_unknown: bool = False):
+    FAILURE_TYPES = frozenset({
+        "driver_error", "lima_address_unavailable", "lima_cleanup_required", "lima_driver_error",
+        "lima_inspect_failed", "lima_ownership", "lima_process_failed", "lima_process_start_failed",
+        "lima_process_timeout", "lima_snapshot_unavailable", "lima_unsupported", "os_error", "unexpected"
+    })
+    FAILURE_STAGES = frozenset({
+        "limactl_create", "limactl_start", "limactl_stop", "limactl_delete", "limactl_list",
+        "limactl_info", "limactl_shell", "limactl_copy", "lima_other",
+    })
+    FAILURE_CATEGORIES = frozenset({
+        "disk_full", "memory_pressure", "insufficient_memory", "insufficient_cpu",
+        "host_permission_denied", "port_conflict", "network_failure", "virtualization_unavailable",
+        "vz_error", "image_download_failed", "image_verification_failed", "image_unavailable",
+        "dependency_missing", "socket_path_too_long", "instance_name_collision",
+        "unsupported_architecture", "unsupported_vm_type", "invalid_configuration", "startup_timeout",
+    })
+
+    def __init__(
+        self, code: str, *, outcome_unknown: bool = False, failure_type: Optional[str] = None,
+        failure_stage: Optional[str] = None, failure_exit_code: Optional[int] = None,
+        failure_category: Optional[str] = None,
+    ):
         super().__init__(code)
         self.code = code
         self.outcome_unknown = outcome_unknown
+        self.failure_type = failure_type if failure_type in self.FAILURE_TYPES else None
+        self.failure_stage = failure_stage if failure_stage in self.FAILURE_STAGES else None
+        self.failure_exit_code = (
+            failure_exit_code if type(failure_exit_code) is int and -255 <= failure_exit_code <= 255 else None
+        )
+        self.failure_category = (
+            failure_category if isinstance(failure_category, str)
+            and failure_category in self.FAILURE_CATEGORIES else None
+        )
+
+
+def safe_failure_type(error: BaseException) -> str:
+    if isinstance(error, DriverError):
+        return error.failure_type or "driver_error"
+    return "os_error" if isinstance(error, OSError) else "unexpected"
 
 
 PowerOperation = Literal["shutdown", "poweroff", "poweron", "reboot"]

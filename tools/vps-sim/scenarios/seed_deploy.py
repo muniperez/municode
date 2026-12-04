@@ -517,14 +517,15 @@ def step_host_key_pin(state: SeedDeployState) -> Dict[str, Any]:
 def step_dns_records(state: SeedDeployState) -> Dict[str, Any]:
     """Publish the seed's A records in the test zone and check them from `r` (the seed CLI's resolver)."""
     ip = state.target["ipv4"]
-    names = [DASHBOARD, API, GATEWAY_PROBE]
-    state.dns.set_records({name: ip for name in names})
-    for name in names:
+    records = {DASHBOARD: ip, API: ip, "*." + GATEWAY: ip}
+    probes = [DASHBOARD, API, GATEWAY_PROBE]
+    state.dns.set_records(records)
+    for name in probes:
         answer = state.runner.check("getent ahostsv4 {} | awk 'NR==1{{print $1}}'".format(name),
                                     what="resolve " + name)
         if answer.strip() != ip:
             raise StepFailed("{} does not resolve to the target through the test DNS".format(name))
-    return {"records": names, "ipv4": ip, "wildcard": "*.{} probed as {}".format(GATEWAY, GATEWAY_PROBE)}
+    return {"records": list(records), "ipv4": ip, "wildcard": "*.{} probed as {}".format(GATEWAY, GATEWAY_PROBE)}
 
 
 def step_seed_resume(state: SeedDeployState) -> Dict[str, Any]:
@@ -584,6 +585,10 @@ def step_owner_bootstrap(state: SeedDeployState) -> Dict[str, Any]:
         summary = None
     if summary is None:
         raise StepFailed("owner bootstrap failed (exit {}): {}".format(result.returncode, lines[-1:]))
+    organization_id = summary.get("organizationId")
+    if not organization_id:
+        raise StepFailed("owner bootstrap returned no organization identifier")
+    state.facts["organization_id"] = organization_id
     exit_code = None
     for _ in range(60):
         exit_code = state.runner.sh("cat {} 2>/dev/null".format(LOGIN_EXIT), timeout=30).output.strip() or None
@@ -596,7 +601,7 @@ def step_owner_bootstrap(state: SeedDeployState) -> Dict[str, Any]:
     listed = state.runner.sh("{} {} workspaces list </dev/null".format(env, shlex.quote(CLI)), timeout=120)
     if listed.returncode != 0:
         raise StepFailed("authenticated `municode workspaces list` failed (exit {})".format(listed.returncode))
-    return {"organization_id": summary.get("organizationId"), "setup_before": summary.get("setupBefore"),
+    return {"organization_id": organization_id, "setup_before": summary.get("setupBefore"),
             "setup_after": summary.get("setupAfter"), "approval": summary.get("approval"),
             "scopes": summary.get("scopes"), "sign_in_methods": summary.get("signInMethods"),
             "cli_login_exit": 0, "workspaces_list_exit": 0}
