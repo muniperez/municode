@@ -269,18 +269,6 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         }
         self.assertEqual("delete_identity_mismatch", lifecycle._workspace_state_category(workspace))
 
-    def test_uncertain_server_identity_waits_for_complete_provider_readback(self):
-        incomplete = {
-            "status": "initializing",
-            "public_net": {"ipv4": {"id": 7, "ip": None}, "firewalls": [{"status": "pending"}]},
-        }
-        complete = {
-            "status": "running",
-            "public_net": {"ipv4": {"id": 7, "ip": "198.18.0.7"}, "firewalls": [{"status": "applied"}]},
-        }
-        self.assertFalse(lifecycle._server_identity_is_stable(incomplete))
-        self.assertTrue(lifecycle._server_identity_is_stable(complete))
-
     def test_uncertain_delete_records_expected_fail_closed_identity_fence(self):
         state = make_state(self.root)
         expected = lifecycle.StepFailed("workspace deletion blocked (delete_server_identity_mismatch)")

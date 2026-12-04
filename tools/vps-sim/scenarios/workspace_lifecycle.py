@@ -666,31 +666,6 @@ def _emulator_resources(state: WorkspaceLifecycleState, resource: str) -> list:
     return payload[resource]
 
 
-def _server_identity_is_stable(server: Dict[str, Any]) -> bool:
-    public_net = server.get("public_net")
-    if not isinstance(public_net, dict):
-        return False
-    ipv4 = public_net.get("ipv4")
-    firewalls = public_net.get("firewalls")
-    if not isinstance(ipv4, dict) or not isinstance(firewalls, list) or not firewalls:
-        return False
-    return (server.get("status") == "running" and ipv4.get("id") is not None
-            and isinstance(ipv4.get("ip"), str) and bool(ipv4["ip"])
-            and all(isinstance(item, dict) and item.get("status") == "applied" for item in firewalls))
-
-
-def _wait_uncertain_server_ready(state: WorkspaceLifecycleState, server_id: str, *, timeout: int = 300) -> None:
-    deadline = time.monotonic() + timeout
-    while True:
-        status, payload = _emulator(state, "GET", "servers/" + urllib.parse.quote(server_id, safe=""))
-        server = payload.get("server") if isinstance(payload, dict) else None
-        if status == 200 and isinstance(server, dict) and _server_identity_is_stable(server):
-            return
-        if time.monotonic() >= deadline:
-            raise StepFailed("uncertain server did not settle with a stable provider identity")
-        state.sleep(5)
-
-
 def _owned(resources, organization_id: str, workspace_id: str):
     return [item for item in resources
             if (item.get("labels") or {}).get("managed-by") == "municode"
@@ -984,7 +959,6 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     fired = _fault_state(state)
     if len(matches) != 1 or len((fired or {}).get("fired", [])) != 1:
         raise StepFailed("uncertain server create did not leave exactly one owned provider server")
-    _wait_uncertain_server_ready(state, str(matches[0]["id"]))
     _stop_unenrolled_uncertain_create(state, workspace_id, workspace)
     deletion = _assert_uncertain_delete_fails_closed(state, workspace_id)
     removed = _cleanup_uncertain_server(state, matches[0])
