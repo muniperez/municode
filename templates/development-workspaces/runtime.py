@@ -2360,7 +2360,7 @@ class Runtime:
             return self.filesystem_resume(record, output, cancelled=action == "fs-job-cancel")
         if action == "fs-job-cancel" and self.adapter.filesystem_running(record["unit"]):
             self.adapter.filesystem_stop(record["unit"])
-        return self.filesystem_state(record, output)
+        return self.filesystem_state(record, output, final=action == "fs-job-cancel")
 
     def filesystem_resume(self, record, output, cancelled=False):
         if record.get("stage") != "preparing":
@@ -2395,7 +2395,7 @@ class Runtime:
             atomic_json(output.with_suffix(".json"), record)
         return self.filesystem_state(record, output)
 
-    def filesystem_state(self, record, output):
+    def filesystem_state(self, record, output, final=False):
         result = dict(type="FilesystemJob", jobId=record["jobId"], mode=record["mode"])
         if self.adapter.filesystem_running(record["unit"]):
             return dict(result, state="running")
@@ -2417,19 +2417,27 @@ class Runtime:
                         value.update(mode="delete", path=record["path"],
                                      outcome="cancelled" if code == "cancelled" else "failed",
                                      removedEntries=0, removedBytes=0, errors={code: 1})
-                if value.get("outcome") == "succeeded" and record["path"][0] == "repos" and \
-                        not (self.local or self.local_only):
-                    # Launch can succeed before its acknowledgement/preparation is persisted.
-                    finish = getattr(self.adapter, "filesystem_finish", None)
-                    if finish is not None:
-                        value["remountSuppressed"] = not finish(record).get("released", False)
-                    if value.get("remountSuppressed"):
-                        value["outcome"] = "partially_deleted"
-                        value.setdefault("errors", {})["target_changed" if finish is not None
-                                                       else "io_error"] = 1
-            return dict(result, state="completed", result=value)
         except (OSError, ValueError, Blocked):
             return dict(result, state="lost")
+        if record["mode"] == "delete" and value.get("outcome") == "succeeded" and \
+                record["path"][0] == "repos" and not (self.local or self.local_only):
+            # Launch can succeed before its acknowledgement/preparation is persisted.
+            finish = getattr(self.adapter, "filesystem_finish", None)
+            if finish is not None:
+                try:
+                    value["remountSuppressed"] = not finish(record).get("released", False)
+                except (OSError, ValueError, Blocked) as error:
+                    # The deletion output is durable: retry the release on a later poll, and on the
+                    # final (cancel) poll report the measured removal with inhibition retained.
+                    if not final:
+                        raise Blocked("Checkout mount release unavailable; poll the folder job again") from error
+                    value["remountSuppressed"] = True
+                    value.setdefault("errors", {})["inhibition_unknown"] = 1
+            if value.get("remountSuppressed"):
+                value["outcome"] = "partially_deleted"
+                if "inhibition_unknown" not in value.setdefault("errors", {}):
+                    value["errors"]["target_changed" if finish is not None else "io_error"] = 1
+        return dict(result, state="completed", result=value)
 
     def prune_filesystem_jobs(self, directory):
         for record in self.filesystem_records():

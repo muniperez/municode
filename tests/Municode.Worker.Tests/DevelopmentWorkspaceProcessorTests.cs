@@ -3482,6 +3482,42 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task UnconfirmedCheckoutReleaseKeepsMeasuredRemovalWithoutReportingSuccess()
+    {
+        var (workspace, vm) = await SeedFilesystemReady();
+        var root = await lifecycle.StartDiskUsageScanAsync(workspace.Id, "org", vm.Id, new(1, "scan-root-0001"), "actor", default);
+        runtime.FilesystemResult = ScanResult([], 11, 22, ("repos", 900L, true, false));
+        await Processor().FilesystemNextAsync(default);
+        var repos = lifecycle.ToFilesystemJobResponse(await lifecycle.GetFilesystemJobAsync(workspace.Id, "org", vm.Id, root.Id, default))
+            .DiskUsage!.Entries.Single();
+        var nested = await lifecycle.StartDiskUsageScanAsync(workspace.Id, "org", vm.Id,
+            new(1, "scan-repos-0001", repos.TargetToken), "actor", default);
+        runtime.FilesystemResult = ScanResult(["repos"], 11, 33, ("project", 700L, true, true));
+        await Processor().FilesystemNextAsync(default);
+        var project = lifecycle.ToFilesystemJobResponse(await lifecycle.GetFilesystemJobAsync(workspace.Id, "org", vm.Id, nested.Id, default))
+            .DiskUsage!.Entries.Single();
+        var deletion = await lifecycle.StartDirectoryDeletionAsync(workspace.Id, "org", vm.Id,
+            new(1, project.TargetToken!, project.Path, true, "delete-release-0001"), "actor", default);
+        runtime.FilesystemResult = new
+        {
+            schemaVersion = 1, mode = "delete", path = new[] { "repos", "project" }, outcome = "partially_deleted",
+            removedEntries = 12, removedBytes = 700, remountSuppressed = true,
+            errors = new Dictionary<string, int> { ["inhibition_unknown"] = 1 }
+        };
+        await Processor().FilesystemNextAsync(default);
+        var result = lifecycle.ToFilesystemJobResponse(await lifecycle.GetFilesystemJobAsync(workspace.Id, "org", vm.Id, deletion.Id, default));
+        Assert.Equal("partially_deleted", result.State);
+        Assert.Equal("inhibition_unknown", result.ErrorCode);
+        Assert.Equal("The folder's files were removed, but releasing its build output mounts could not be confirmed. "
+            + "Restart the dev environment before cloning into this path again.", result.ErrorMessage);
+        Assert.Equal((12L, 700L, 1), (result.Deletion!.RemovedEntries, result.Deletion.RemovedBytes, result.Deletion.Errors["inhibition_unknown"]));
+        var audit = JsonDocument.Parse((await db.AuditEvents.AsNoTracking()
+            .SingleAsync(x => x.Action == "development_workspace.folder_deletion_completed")).Details!).RootElement;
+        Assert.Equal(("partially_deleted", "inhibition_unknown", 700L),
+            (audit.GetProperty("outcome").GetString(), audit.GetProperty("errorCode").GetString(), audit.GetProperty("removedBytes").GetInt64()));
+    }
+
+    [Fact]
     public async Task StoppingTheDevEnvironmentEndsRunningFolderJobsWithoutGuessingDeletionOutcomes()
     {
         var (workspace, vm) = await SeedFilesystemReady();
