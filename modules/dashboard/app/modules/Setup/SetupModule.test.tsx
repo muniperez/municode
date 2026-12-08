@@ -57,7 +57,7 @@ async function fill() {
   fireEvent.change(await screen.findByLabelText("Setup token"), { target: { value: "synthetic-token" } });
   for (const [label, value] of [
     ["Email", "operator@example.test"], ["Your name (optional)", "Operator"],
-    ["Workspace name", "Workspace"], ["Operator password", "synthetic-password"]
+    ["Workspace name", "Workspace"], ["Password", "synthetic-password"]
   ]) fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
@@ -68,6 +68,9 @@ describe("first operator screen", () => {
     const email = await screen.findByLabelText("Email");
     const workspace = screen.getByLabelText("Workspace name");
     expect(screen.getByLabelText("Your name (optional)")).not.toBeRequired();
+    expect(Array.from(document.querySelectorAll("form input")).map((input) => input.id)).toEqual([
+      "setup-token", "setup-displayName", "setup-email", "setup-password", "setup-organizationName"
+    ]);
     fireEvent.change(email, { target: { value: "jane.doe@example.test" } });
     expect(workspace).toHaveValue("jane.doe");
     fireEvent.change(workspace, { target: { value: "Acme" } });
@@ -86,7 +89,7 @@ describe("first operator screen", () => {
     const auth = mount();
     fireEvent.change(await screen.findByLabelText("Setup token"), { target: { value: "synthetic-token" } });
     fireEvent.change(screen.getByLabelText("Email"), { target: { value: "operator@example.test" } });
-    fireEvent.change(screen.getByLabelText("Operator password"), { target: { value: "synthetic-password" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "synthetic-password" } });
     fireEvent.click(screen.getByRole("button", { name: "Complete setup" }));
     expect(await screen.findByText("Getting started page")).toBeInTheDocument();
     expect(completeSetup).toHaveBeenCalledWith(expect.objectContaining({ displayName: "", organizationName: "operator" }));
@@ -136,7 +139,7 @@ describe("first operator screen", () => {
     expect(diagnostics).not.toHaveAttribute("open");
     expect(diagnostics).not.toBeVisible();
     expect(screen.getByLabelText("Setup token")).toHaveValue("");
-    expect(screen.getByLabelText("Operator password")).toHaveValue("");
+    expect(screen.getByLabelText("Password")).toHaveValue("");
     expect(screen.getByLabelText("Email")).toHaveValue("operator@example.test");
     expect(document.body.textContent).not.toContain("synthetic-password");
     expect(completeSetup).toHaveBeenCalledOnce();
@@ -158,7 +161,7 @@ describe("first operator screen", () => {
     expect(await screen.findByText(/Setup is in progress/)).toBeInTheDocument();
     expect(screen.getByLabelText("Email")).toHaveValue("operator@example.test");
     expect(screen.getByLabelText("Setup token")).toHaveValue("");
-    expect(screen.getByLabelText("Operator password")).toHaveValue("");
+    expect(screen.getByLabelText("Password")).toHaveValue("");
     expect(completeSetup).toHaveBeenCalledOnce();
   });
 
@@ -182,7 +185,7 @@ describe("first operator screen", () => {
     expect(await screen.findByLabelText("Setup token")).toHaveValue("linked/token");
     for (const [label, value] of [
       ["Email", "operator@example.test"], ["Your name (optional)", "Operator"],
-      ["Workspace name", "Workspace"], ["Operator password", "synthetic-password"]
+      ["Workspace name", "Workspace"], ["Password", "synthetic-password"]
     ]) fireEvent.change(screen.getByLabelText(label), { target: { value } });
     fireEvent.click(screen.getByRole("button", { name: "Complete setup" }));
     await screen.findByText(/Setup is complete/);

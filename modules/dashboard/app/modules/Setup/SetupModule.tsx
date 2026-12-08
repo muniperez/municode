@@ -8,12 +8,6 @@ import { completeSetup, getSetupStatus, setupErrorMessage, type SetupStatus } fr
 import { useAuth } from "../../core/auth/AuthProvider";
 import { ApiError } from "../../models/controlPlane";
 
-const draftFields = [
-  ["email", "Email", "email", 254, true],
-  ["displayName", "Your name (optional)", "text", 200, false],
-  ["organizationName", "Workspace name", "text", 200, true]
-] as const;
-
 type Draft = { email: string; displayName: string; organizationName: string };
 
 function workspaceNameFromEmail(email: string) {
@@ -182,15 +176,28 @@ export function SetupModule() {
             <Input id="setup-token" type="password" autoComplete="off" maxLength={1024} required
               disabled={busy} value={setupToken} onChange={(event) => setSetupToken(event.target.value)} />
           </div>
-          {draftFields.map(([key, label, type, maxLength, required]) => <div key={key}>
-            <Label htmlFor={`setup-${key}`}>{label}</Label>
-            <Input id={`setup-${key}`} type={type} maxLength={maxLength} required={required} disabled={busy}
-              value={draft[key]} onChange={(event) => updateDraft(key, event.target.value)} />
-          </div>)}
           <div>
-            <Label htmlFor="setup-password">Operator password</Label>
-            <Input id="setup-password" type="password" autoComplete="new-password" minLength={8} maxLength={1024} required
-              disabled={busy} value={password} onChange={(event) => setPassword(event.target.value)} />
+            <Label htmlFor="setup-displayName">Your name (optional)</Label>
+            <Input id="setup-displayName" type="text" autoComplete="name" maxLength={200} disabled={busy}
+              value={draft.displayName} onChange={(event) => updateDraft("displayName", event.target.value)} />
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <Label htmlFor="setup-email">Email</Label>
+              <Input id="setup-email" type="email" autoComplete="email" maxLength={254} required disabled={busy}
+                value={draft.email} onChange={(event) => updateDraft("email", event.target.value)} />
+            </div>
+            <div>
+              <Label htmlFor="setup-password">Password</Label>
+              <Input id="setup-password" type="password" autoComplete="new-password" minLength={8} maxLength={1024} required
+                disabled={busy} value={password} onChange={(event) => setPassword(event.target.value)} />
+            </div>
+          </div>
+          <div>
+            <Label htmlFor="setup-organizationName">Workspace name</Label>
+            <Input id="setup-organizationName" type="text" maxLength={200} required disabled={busy}
+              value={draft.organizationName} onChange={(event) => updateDraft("organizationName", event.target.value)} />
+            <p className="mt-1 text-sm text-muted-foreground">Defaults to the start of your email. You can change it.</p>
           </div>
           <Button type="submit" disabled={busy}>{busy ? "Submitting…" : status.state === "in_progress" ? "Retry setup" : "Complete setup"}</Button>
         </form>
