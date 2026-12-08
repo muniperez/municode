@@ -45,6 +45,8 @@ public partial class WorkspaceDbContext : DbContext
             entity.HasIndex(x => x.Email).IsUnique();
             entity.Property(x => x.KratosIdentityId).HasColumnName("kratos_identity_id");
             entity.Property(x => x.DisplayName).HasColumnName("display_name");
+            entity.Property(x => x.RecoveryCodeHash).HasColumnName("recovery_code_hash").HasMaxLength(64);
+            entity.Property(x => x.RecoveryCodeCreatedAt).HasColumnName("recovery_code_created_at");
             entity.Property(x => x.CreatedAt).HasColumnName("created_at");
             entity.Property(x => x.UpdatedAt).HasColumnName("updated_at");
         });

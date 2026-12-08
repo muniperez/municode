@@ -2105,6 +2105,15 @@ namespace Municode.Common.Migrations.Postgres
                         .HasColumnType("text")
                         .HasColumnName("kratos_identity_id");
 
+                    b.Property<DateTimeOffset?>("RecoveryCodeCreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("recovery_code_created_at");
+
+                    b.Property<string>("RecoveryCodeHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("recovery_code_hash");
+
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("updated_at");

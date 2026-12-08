@@ -22,6 +22,7 @@ export type BootstrapResult = {
   userId?: string | null;
   organizationId?: string | null;
   completedAt?: string | null;
+  recoveryCode?: string | null;
 };
 
 export async function getSetupStatus(signal?: AbortSignal) {

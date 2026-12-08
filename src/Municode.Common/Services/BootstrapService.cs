@@ -149,6 +149,13 @@ public sealed class BootstrapService(
             Id = ids.NewId("usr"), KratosIdentityId = identity.Id, Email = identity.Email,
             DisplayName = displayName, CreatedAt = now, UpdatedAt = now
         };
+        // Browser setup shows the first recovery code once; host setup never writes it to protected output.
+        var recoveryCode = browser ? AccountRecoveryService.NewCode() : null;
+        if (recoveryCode is not null)
+        {
+            user.RecoveryCodeHash = AccountRecoveryService.Hash(recoveryCode);
+            user.RecoveryCodeCreatedAt = now;
+        }
         var org = new Organization
         {
             Id = ids.NewId("org"), Name = request.OrganizationName, Slug = organizationSlug,
@@ -164,7 +171,7 @@ public sealed class BootstrapService(
         Finish(record, user.Id, org.Id, identity.Id);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        return Result(record);
+        return Result(record) with { RecoveryCode = recoveryCode };
     }
 
     public async Task<BootstrapResult> BindOperatorAsync(string installationId, string operationId,

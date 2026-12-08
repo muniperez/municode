@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import { startAccountFlow, submitAccountFlow } from "../../api/accountApi";
 import { completeSetup, getSetupStatus, setupErrorMessage, type SetupStatus } from "../../api/setupApi";
 import { useAuth } from "../../core/auth/AuthProvider";
+import { RecoveryCodeNotice } from "../Auth/RecoveryCodeNotice";
 import { ApiError } from "../../models/controlPlane";
 
 type Draft = { email: string; displayName: string; organizationName: string };
@@ -50,6 +51,7 @@ export function SetupModule() {
   const [error, setError] = useState<string | null>(null);
   const [diagnostic, setDiagnostic] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [issued, setIssued] = useState<{ code: string; signedIn: boolean } | null>(null);
   const submitting = useRef(false);
   const linkedToken = useRef<string | null>(null);
   const { refreshSession } = useAuth();
@@ -99,13 +101,14 @@ export function SetupModule() {
     setSetupToken("");
     setPassword("");
     try {
-      await completeSetup(request);
-      if (await signInAfterSetup(request.email, request.password)) {
-        await refreshSession();
-        navigate("/getting-started", { replace: true });
+      const result = await completeSetup(request);
+      const signedIn = await signInAfterSetup(request.email, request.password);
+      // Keep the code on screen until the operator confirms it is saved; refreshing the session would navigate away.
+      if (result.recoveryCode) {
+        setIssued({ code: result.recoveryCode, signedIn });
         return;
       }
-      setStatus({ state: "ready" });
+      await finishSetup(signedIn);
     } catch (failure) {
       if (failure instanceof ApiError && failure.code === "setup_already_completed") {
         setStatus({ state: "ready" });
@@ -120,6 +123,16 @@ export function SetupModule() {
       submitting.current = false;
       setBusy(false);
     }
+  }
+
+  async function finishSetup(signedIn: boolean) {
+    setIssued(null);
+    if (signedIn) {
+      await refreshSession();
+      navigate("/getting-started", { replace: true });
+      return;
+    }
+    setStatus({ state: "ready" });
   }
 
   function updateDraft(key: keyof Draft, value: string) {
@@ -141,6 +154,10 @@ export function SetupModule() {
   return (
     <main className="mx-auto flex min-h-screen max-w-lg flex-col justify-center gap-4 px-6 py-10">
       <h1 className="text-2xl font-semibold">First operator setup</h1>
+      {issued ? (
+        <RecoveryCodeNotice code={issued.code} continueLabel={issued.signedIn ? "Continue" : "Continue to sign in"}
+          onContinue={() => void finishSetup(issued.signedIn)} />
+      ) : null}
       {phase === "initializing" ? <p role="status">Checking setup status…</p> : null}
       {phase === "unavailable" ? <>
         <p role="status">Setup status is unavailable.</p>
@@ -161,11 +178,11 @@ export function SetupModule() {
           <p className="mt-2">The host administrator must reconcile existing installation state. Do not delete installation data or create a replacement operator.</p>
         </details>
       </> : null}
-      {phase === "loaded" && status?.state === "ready" ? <>
+      {!issued && phase === "loaded" && status?.state === "ready" ? <>
         <p role="status">Setup is complete.</p>
         <Button onClick={() => void signIn()}>Continue to sign in</Button>
       </> : null}
-      {phase === "loaded" && (status?.state === "required" || status?.state === "in_progress") ? <>
+      {!issued && phase === "loaded" && (status?.state === "required" || status?.state === "in_progress") ? <>
         <p role="status">
           {status.state === "in_progress" ? "Setup is in progress." : "First operator setup is required."}
           {tokenExpired ? " The setup token has expired. Ask the host administrator for a replacement." : ""}

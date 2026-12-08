@@ -51,7 +51,9 @@ The protected JSON for the command contains the same `installationId` and
 `operationId`, plus `setupToken`, `email`, `password`, an optional
 `displayName`, `organizationName`, and `organizationSlug`. The command creates the first owner
 and binds the owner's Kratos identity to Municode. Remove the protected input
-and setup token after completion.
+and setup token after completion. Browser setup also returns a one-time
+account recovery code for the owner; host completion does not. See
+[account recovery codes](../specs/account-recovery-code.md).
 
 ## Providers, images, and Git
 

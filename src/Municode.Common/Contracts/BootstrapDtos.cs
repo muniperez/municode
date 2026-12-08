@@ -16,4 +16,6 @@ public sealed record BootstrapResult(
     string State,
     string? UserId = null,
     string? OrganizationId = null,
-    DateTimeOffset? CompletedAt = null);
+    DateTimeOffset? CompletedAt = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? RecoveryCode = null);

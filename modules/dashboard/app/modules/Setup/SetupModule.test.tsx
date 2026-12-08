@@ -99,6 +99,42 @@ describe("first operator screen", () => {
     expect(auth.refreshSession).toHaveBeenCalledOnce();
   });
 
+  it("shows the recovery code and waits until it is saved before continuing", async () => {
+    vi.mocked(getSetupStatus).mockResolvedValue({ state: "required" });
+    vi.mocked(completeSetup).mockResolvedValue({
+      installationId: "installation", operationId: "operation", state: "ready", recoveryCode: "ABCDE-FGHJK-MNPQR-STVWX"
+    });
+    vi.mocked(startAccountFlow).mockResolvedValueOnce({ flow: loginFlow, session: null });
+    vi.mocked(submitAccountFlow).mockResolvedValueOnce({ flow: null, session: {} as never });
+    const auth = mount();
+    await fill();
+    fireEvent.click(screen.getByRole("button", { name: "Complete setup" }));
+    expect(await screen.findByTestId("recovery-code")).toHaveTextContent("ABCDE-FGHJK-MNPQR-STVWX");
+    expect(screen.queryByLabelText("Setup token")).not.toBeInTheDocument();
+    expect(submitAccountFlow).toHaveBeenCalledOnce();
+    expect(auth.refreshSession).not.toHaveBeenCalled();
+    const proceed = screen.getByRole("button", { name: "Continue" });
+    expect(proceed).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("I saved my recovery code"));
+    fireEvent.click(proceed);
+    expect(await screen.findByText("Getting started page")).toBeInTheDocument();
+    expect(auth.refreshSession).toHaveBeenCalledOnce();
+  });
+
+  it("sends the owner to sign in after saving the code when automatic sign-in fails", async () => {
+    vi.mocked(getSetupStatus).mockResolvedValue({ state: "required" });
+    vi.mocked(completeSetup).mockResolvedValue({
+      installationId: "installation", operationId: "operation", state: "ready", recoveryCode: "ABCDE-FGHJK-MNPQR-STVWX"
+    });
+    mount();
+    await fill();
+    fireEvent.click(screen.getByRole("button", { name: "Complete setup" }));
+    fireEvent.click(await screen.findByLabelText("I saved my recovery code"));
+    fireEvent.click(screen.getByRole("button", { name: "Continue to sign in" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Continue to sign in" }));
+    expect(await screen.findByText("Ordinary sign in, next: /getting-started")).toBeInTheDocument();
+  });
+
   it("falls back to explicit login when automatic sign-in fails", async () => {
     vi.mocked(getSetupStatus).mockResolvedValue({ state: "required" });
     vi.mocked(completeSetup).mockResolvedValue({ installationId: "installation", operationId: "operation", state: "ready" });
