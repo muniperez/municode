@@ -107,7 +107,7 @@ public static class BootstrapCommand
                 return await service.RotateTokenAsync(input.InstallationId, input.OperationId, tokenOutput, ct);
             case "complete":
                 return await service.CompleteHostAsync(input.InstallationId, input.OperationId,
-                    new CompleteSetupRequest(input.SetupToken!, input.Email!, input.Password!, input.DisplayName!,
+                    new CompleteSetupRequest(input.SetupToken!, input.Email!, input.Password!, input.DisplayName,
                         input.OrganizationName!, input.OrganizationSlug!), ct);
             case "bind-operator":
                 return await service.BindOperatorAsync(input.InstallationId, input.OperationId,

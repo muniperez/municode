@@ -48,8 +48,8 @@ printf '%s\n' '{"installationId":"workspace-example","operationId":"first-operat
 Complete first-operator setup over HTTPS using `POST /api/account/setup` with the
 configured origin, or use `bootstrap complete --input-file <protected-file>`.
 The protected JSON for the command contains the same `installationId` and
-`operationId`, plus `setupToken`, `email`, `password`, `displayName`,
-`organizationName`, and `organizationSlug`. The command creates the first owner
+`operationId`, plus `setupToken`, `email`, `password`, an optional
+`displayName`, `organizationName`, and `organizationSlug`. The command creates the first owner
 and binds the owner's Kratos identity to Municode. Remove the protected input
 and setup token after completion.
 

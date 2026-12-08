@@ -135,10 +135,12 @@ Notes:
 ## 4. First login and first workspace
 
 1. Open `/setup` on the console host. Enter the setup token, your email,
-   display name and password. **Workspace name** is the name of your
-   organization. Select **Complete setup**.
-2. Select **Continue to sign in** and sign in with the email and password you
-   just set.
+   optionally your name, and a password. **Workspace name** is the name of
+   your organization. It defaults to the part of your email before `@`, and
+   you can change it. Select **Complete setup**.
+2. Setup signs you in and opens **Getting started**. If automatic sign-in
+   fails, select **Continue to sign in** and sign in with the email and
+   password you just set.
 3. Optionally connect a GitHub App, now or later in **Settings → GitHub**.
 4. Create a workspace from the dashboard. Seed has already registered your
    provider as **Default provider**, with the default plan that `seed plan`

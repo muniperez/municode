@@ -101,6 +101,7 @@ public sealed class BootstrapService(
         ValidateAdmission(record, request?.SetupToken);
         if (request is null) throw InvalidToken();
         ValidateSeed(request);
+        var displayName = string.IsNullOrWhiteSpace(request.DisplayName) ? null : request.DisplayName;
 
         var identity = await identities.FindOperationAsync(installationId, record.OperationId, ct);
         if (record.State == "in_progress" && identity is null) throw InProgress();
@@ -115,7 +116,7 @@ public sealed class BootstrapService(
             try
             {
                 identity = await identities.CreateAsync(installationId, record.OperationId, request.Email,
-                    request.Password, request.DisplayName, ct);
+                    request.Password, displayName, ct);
             }
             catch (BootstrapIdentityCreationRejectedException)
             {
@@ -146,7 +147,7 @@ public sealed class BootstrapService(
         var user = new User
         {
             Id = ids.NewId("usr"), KratosIdentityId = identity.Id, Email = identity.Email,
-            DisplayName = request.DisplayName, CreatedAt = now, UpdatedAt = now
+            DisplayName = displayName, CreatedAt = now, UpdatedAt = now
         };
         var org = new Organization
         {
@@ -211,7 +212,7 @@ public sealed class BootstrapService(
                 try
                 {
                     identity = await identities.CreateAsync(installationId, operationId, user.Email,
-                        password, user.DisplayName ?? "", ct);
+                        password, user.DisplayName, ct);
                 }
                 catch (BootstrapIdentityCreationRejectedException)
                 {
@@ -364,7 +365,7 @@ public sealed class BootstrapService(
         ValidatePassword(request.Password);
         if (string.IsNullOrWhiteSpace(request.Email) || request.Email.Length > 254 ||
             !MailAddress.TryCreate(request.Email, out var address) || address.Address != request.Email ||
-            string.IsNullOrWhiteSpace(request.DisplayName) || request.DisplayName.Length > 200 ||
+            request.DisplayName?.Length > 200 ||
             string.IsNullOrWhiteSpace(request.OrganizationName) || request.OrganizationName.Length > 200 ||
             (!string.IsNullOrWhiteSpace(request.OrganizationSlug) &&
              !Regex.IsMatch(request.OrganizationSlug, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z")))

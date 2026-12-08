@@ -6,7 +6,7 @@ public sealed record CompleteSetupRequest(
     string SetupToken,
     string Email,
     string Password,
-    string DisplayName,
+    string? DisplayName,
     string OrganizationName,
     string? OrganizationSlug);
 

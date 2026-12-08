@@ -3,19 +3,39 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { startAccountFlow, submitAccountFlow } from "../../api/accountApi";
 import { completeSetup, getSetupStatus, setupErrorMessage, type SetupStatus } from "../../api/setupApi";
 import { useAuth } from "../../core/auth/AuthProvider";
 import { ApiError } from "../../models/controlPlane";
 
 const draftFields = [
-  ["email", "Email", "email", 254],
-  ["displayName", "Display name", "text", 200],
-  ["organizationName", "Workspace name", "text", 200]
+  ["email", "Email", "email", 254, true],
+  ["displayName", "Your name (optional)", "text", 200, false],
+  ["organizationName", "Workspace name", "text", 200, true]
 ] as const;
+
+type Draft = { email: string; displayName: string; organizationName: string };
+
+function workspaceNameFromEmail(email: string) {
+  return email.split("@")[0].trim().slice(0, 200);
+}
 
 function linkedSetupToken(hash: string) {
   const value = new URLSearchParams(hash.replace(/^#/, "")).get("token")?.trim();
   return value && value.length <= 1024 ? value : null;
+}
+
+async function signInAfterSetup(email: string, password: string) {
+  try {
+    const started = await startAccountFlow("login", "/getting-started");
+    if (started.session) return true;
+    const flow = started.flow!;
+    const csrf = flow.ui.nodes.find((node) => node.name === "csrf_token")?.value ?? "";
+    const result = await submitAccountFlow(flow, { csrf_token: csrf, identifier: email, password, method: "password" });
+    return result.session !== null;
+  } catch {
+    return false;
+  }
 }
 
 function diagnosticMessage(error: unknown, secrets: readonly string[] = []) {
@@ -29,7 +49,8 @@ function diagnosticMessage(error: unknown, secrets: readonly string[] = []) {
 export function SetupModule() {
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [phase, setPhase] = useState<"initializing" | "loaded" | "unavailable">("initializing");
-  const [draft, setDraft] = useState({ email: "", displayName: "", organizationName: "" });
+  const [draft, setDraft] = useState<Draft>({ email: "", displayName: "", organizationName: "" });
+  const workspaceNameEdited = useRef(false);
   const [setupToken, setSetupToken] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -85,6 +106,11 @@ export function SetupModule() {
     setPassword("");
     try {
       await completeSetup(request);
+      if (await signInAfterSetup(request.email, request.password)) {
+        await refreshSession();
+        navigate("/getting-started", { replace: true });
+        return;
+      }
       setStatus({ state: "ready" });
     } catch (failure) {
       if (failure instanceof ApiError && failure.code === "setup_already_completed") {
@@ -100,6 +126,15 @@ export function SetupModule() {
       submitting.current = false;
       setBusy(false);
     }
+  }
+
+  function updateDraft(key: keyof Draft, value: string) {
+    if (key === "organizationName") workspaceNameEdited.current = value !== "";
+    setDraft((current) => {
+      const next = { ...current, [key]: value };
+      if (key === "email" && !workspaceNameEdited.current) next.organizationName = workspaceNameFromEmail(value);
+      return next;
+    });
   }
 
   async function signIn() {
@@ -147,10 +182,10 @@ export function SetupModule() {
             <Input id="setup-token" type="password" autoComplete="off" maxLength={1024} required
               disabled={busy} value={setupToken} onChange={(event) => setSetupToken(event.target.value)} />
           </div>
-          {draftFields.map(([key, label, type, maxLength]) => <div key={key}>
+          {draftFields.map(([key, label, type, maxLength, required]) => <div key={key}>
             <Label htmlFor={`setup-${key}`}>{label}</Label>
-            <Input id={`setup-${key}`} type={type} maxLength={maxLength} required disabled={busy}
-              value={draft[key]} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value }))} />
+            <Input id={`setup-${key}`} type={type} maxLength={maxLength} required={required} disabled={busy}
+              value={draft[key]} onChange={(event) => updateDraft(key, event.target.value)} />
           </div>)}
           <div>
             <Label htmlFor="setup-password">Operator password</Label>

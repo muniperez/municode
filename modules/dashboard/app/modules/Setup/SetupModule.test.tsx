@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { SetupModule } from "./SetupModule";
 import { completeSetup, getSetupStatus } from "../../api/setupApi";
+import { startAccountFlow, submitAccountFlow, type BrowserFlow } from "../../api/accountApi";
 import { AuthContext } from "../../core/auth/AuthProvider";
 import { AccountStatus } from "../../core/auth/AccountStatus";
 import { GuestArea } from "../../core/auth/GuestArea";
@@ -17,6 +18,17 @@ vi.mock("../../api/setupApi", async (original) => ({
   getSetupStatus: vi.fn(),
   completeSetup: vi.fn()
 }));
+vi.mock("../../api/accountApi", async (original) => ({
+  ...await original<typeof import("../../api/accountApi")>(),
+  startAccountFlow: vi.fn().mockRejectedValue(new Error("unavailable")),
+  submitAccountFlow: vi.fn()
+}));
+const loginFlow = {
+  id: "00000000-0000-4000-8000-000000000001", kind: "login", expiresAt: "2099-01-01T00:00:00Z",
+  ui: { action: "", method: "POST", messages: [], nodes: [
+    { group: "default", type: "hidden", name: "csrf_token", value: "synthetic-csrf", required: true, messages: [] }
+  ] }
+} satisfies BrowserFlow;
 afterEach(() => { cleanup(); vi.clearAllMocks(); vi.restoreAllMocks(); });
 
 function Destination() {
@@ -35,6 +47,7 @@ function mount(entry = "/setup") {
     <Routes>
       <Route path="/setup" element={<><SetupModule /><Address /></>} />
       <Route path="/sign-in" element={<Destination />} />
+      <Route path="/getting-started" element={<p>Getting started page</p>} />
     </Routes>
   </MemoryRouter></AuthContext.Provider>);
   return auth;
@@ -43,13 +56,47 @@ function mount(entry = "/setup") {
 async function fill() {
   fireEvent.change(await screen.findByLabelText("Setup token"), { target: { value: "synthetic-token" } });
   for (const [label, value] of [
-    ["Email", "operator@example.test"], ["Display name", "Operator"],
+    ["Email", "operator@example.test"], ["Your name (optional)", "Operator"],
     ["Workspace name", "Workspace"], ["Operator password", "synthetic-password"]
   ]) fireEvent.change(screen.getByLabelText(label), { target: { value } });
 }
 
 describe("first operator screen", () => {
-  it("checks setup independently of ordinary auth and routes success to explicit login", async () => {
+  it("derives the workspace name from the email until the user edits it", async () => {
+    vi.mocked(getSetupStatus).mockResolvedValue({ state: "required" });
+    mount();
+    const email = await screen.findByLabelText("Email");
+    const workspace = screen.getByLabelText("Workspace name");
+    expect(screen.getByLabelText("Your name (optional)")).not.toBeRequired();
+    fireEvent.change(email, { target: { value: "jane.doe@example.test" } });
+    expect(workspace).toHaveValue("jane.doe");
+    fireEvent.change(workspace, { target: { value: "Acme" } });
+    fireEvent.change(email, { target: { value: "john@example.test" } });
+    expect(workspace).toHaveValue("Acme");
+    fireEvent.change(workspace, { target: { value: "" } });
+    fireEvent.change(email, { target: { value: "ops@example.test" } });
+    expect(workspace).toHaveValue("ops");
+  });
+
+  it("signs the new owner in after setup and submits a blank optional name", async () => {
+    vi.mocked(getSetupStatus).mockResolvedValue({ state: "required" });
+    vi.mocked(completeSetup).mockResolvedValue({ installationId: "installation", operationId: "operation", state: "ready" });
+    vi.mocked(startAccountFlow).mockResolvedValueOnce({ flow: loginFlow, session: null });
+    vi.mocked(submitAccountFlow).mockResolvedValueOnce({ flow: null, session: {} as never });
+    const auth = mount();
+    fireEvent.change(await screen.findByLabelText("Setup token"), { target: { value: "synthetic-token" } });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "operator@example.test" } });
+    fireEvent.change(screen.getByLabelText("Operator password"), { target: { value: "synthetic-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Complete setup" }));
+    expect(await screen.findByText("Getting started page")).toBeInTheDocument();
+    expect(completeSetup).toHaveBeenCalledWith(expect.objectContaining({ displayName: "", organizationName: "operator" }));
+    expect(submitAccountFlow).toHaveBeenCalledWith(loginFlow, {
+      csrf_token: "synthetic-csrf", identifier: "operator@example.test", password: "synthetic-password", method: "password"
+    });
+    expect(auth.refreshSession).toHaveBeenCalledOnce();
+  });
+
+  it("falls back to explicit login when automatic sign-in fails", async () => {
     vi.mocked(getSetupStatus).mockResolvedValue({ state: "required" });
     vi.mocked(completeSetup).mockResolvedValue({ installationId: "installation", operationId: "operation", state: "ready" });
     const storage = vi.spyOn(Storage.prototype, "setItem");
@@ -134,7 +181,7 @@ describe("first operator screen", () => {
     expect(screen.getByTestId("address")).toHaveTextContent(/^\/setup\?next=1$/);
     expect(await screen.findByLabelText("Setup token")).toHaveValue("linked/token");
     for (const [label, value] of [
-      ["Email", "operator@example.test"], ["Display name", "Operator"],
+      ["Email", "operator@example.test"], ["Your name (optional)", "Operator"],
       ["Workspace name", "Workspace"], ["Operator password", "synthetic-password"]
     ]) fireEvent.change(screen.getByLabelText(label), { target: { value } });
     fireEvent.click(screen.getByRole("button", { name: "Complete setup" }));
