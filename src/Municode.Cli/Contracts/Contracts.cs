@@ -19,7 +19,7 @@ public sealed record WorkspaceSelectionOption(
     string ImageId, string ImageName, string Profile, string PlanId, string PlanName,
     string ProviderAccountName, string Region, string Sku, int CpuCount, int MemoryGiB,
     decimal ComputeHourlyRate, bool IsDefault,
-    IReadOnlyList<DevelopmentWorkspaceAgentResponse>? Agents = null);
+    IReadOnlyList<DevelopmentWorkspaceAgentResponse>? Agents = null, int? DiskGiB = null);
 public sealed record DevelopmentWorkspaceAgentResponse(string Id, string Name, string Version);
 public sealed record WorkspaceSelections(
     bool Available, string? UnavailableReason, IReadOnlyList<WorkspaceSelectionOption> Options,

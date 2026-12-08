@@ -84,7 +84,8 @@ internal sealed record SeedWorkspaceDefaults(
     decimal Monthly,
     decimal VolumeMonthlyRatePerGb,
     string Currency,
-    string Source)
+    string Source,
+    int DiskGiB = 0)
 {
     public const string ProviderAccountId = "provider_seed";
     public const string PlanId = "plan_seed";
@@ -108,7 +109,7 @@ internal sealed record SeedWorkspaceDefaults(
         {
             [ProfileKey] = new
             {
-                MemoryGiB, CpuCount, ComputeHourlyRate = Hourly,
+                MemoryGiB, CpuCount, DiskGiB, ComputeHourlyRate = Hourly,
                 AllowedPlanIds = new[] { PlanId }, DefaultPlanIdsForNewWorkspaces = new[] { PlanId },
                 AllowedSkus = new[] { Sku }, AllowedRegions = new[] { region }
             }

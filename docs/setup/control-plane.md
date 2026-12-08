@@ -95,6 +95,7 @@ numeric image ID, merge these entries into the installed
       "standard": {
         "MemoryGiB": 8,
         "CpuCount": 4,
+        "DiskGiB": 160,
         "ComputeHourlyRate": 0.05,
         "AllowedPlanIds": ["plan_seed", "plan_helsinki"],
         "AllowedSkus": ["vc2-4c-8gb", "cpx32"],
@@ -118,8 +119,10 @@ numeric image ID, merge these entries into the installed
 }
 ```
 
-Replace the example IDs, image ID, region, SKU, and rate with the values for
-the registered account and its current catalog. Keep any existing profile
+Replace the example IDs, image ID, region, SKU, disk size, and rate with the
+values for the registered account and its current catalog. `DiskGiB` is the
+plan's local disk, shown with CPU and memory when users create a workspace.
+Omit it to hide the disk size. Keep any existing profile
 entries when merging. Use the same `DevelopmentWorkspaces` policy file the API
 and worker load, then restart both services. The selections endpoint returns
 the options admitted by that policy and explains enabled plans that are still

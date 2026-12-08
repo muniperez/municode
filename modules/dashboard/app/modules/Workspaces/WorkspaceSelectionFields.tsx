@@ -128,6 +128,7 @@ export function WorkspaceSelectionFields({ organizationId, workspaceId, value, o
         <dt className="text-muted-foreground">Compute rate</dt><dd>{selectedRate ? `${selectedRate}/hour` : "Unavailable"}</dd>
         {selected.cpuCount != null && <><dt className="text-muted-foreground">CPU</dt><dd>{selected.cpuCount} vCPU</dd></>}
         {selected.memoryGiB != null && <><dt className="text-muted-foreground">Memory</dt><dd>{selected.memoryGiB} GB RAM</dd></>}
+        {selected.diskGiB != null && <><dt className="text-muted-foreground">Disk</dt><dd>{selected.diskGiB} GB</dd></>}
         {!!selected.agents?.length && <><dt className="text-muted-foreground">Agents</dt>
           <dd className="break-words">{selected.agents.map(agent => `${agent.name} ${agent.version}`).join(", ")}</dd></>}
       </dl>

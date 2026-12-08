@@ -31,7 +31,11 @@ function persistedCreateKey(storageKey: string) {
 }
 
 function specsLabel(option: WorkspaceSelectionOption) {
-  return [option.cpuCount ? `${option.cpuCount} vCPU` : null, option.memoryGiB ? `${option.memoryGiB} GB RAM` : null].filter(Boolean).join(", ");
+  return [
+    option.cpuCount ? `${option.cpuCount} vCPU` : null,
+    option.memoryGiB ? `${option.memoryGiB} GB RAM` : null,
+    option.diskGiB ? `${option.diskGiB} GB disk` : null
+  ].filter(Boolean).join(" · ");
 }
 
 function optionLabel(option: WorkspaceSelectionOption) {
@@ -201,13 +205,14 @@ function AuthorizedCreateWorkspaceDialog({ organizationId, onCreated }: Omit<Pro
           {selected && <>
             <section aria-label="Summary" className="space-y-2 rounded-md border bg-muted/20 p-4 text-sm">
               <p className="break-words font-medium">{selected.profile} · {selected.planName} · {selected.region}</p>
+              {specsLabel(selected) && <p className="font-medium">{specsLabel(selected)}</p>}
               <p>{!externalStorage ? "Local VM disk included in the compute price." : `External storage · ${validVolume ? `${volumeSizeGb} GB` : "size required"} · ${storagePrice ?? "price unavailable"}/month.`}</p>
               <p className="text-muted-foreground">{!externalStorage
                 ? "Compute stays billed while stopped; provider deletion or replacement loses local data."
                 : "Stopping releases compute billing; external storage stays billed and is not a backup."}</p>
               <Disclosure label="Setup details" contentClassName="px-0">
                 <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
-                  <dt className="text-muted-foreground">Size</dt><dd className="break-words">{selected.profile}{specsLabel(selected) ? ` · ${specsLabel(selected)}` : ""}</dd>
+                  <dt className="text-muted-foreground">Size</dt><dd className="break-words">{selected.profile}</dd>
                   <dt className="text-muted-foreground">Image</dt><dd className="break-words">{selected.imageName}</dd>
                   <dt className="text-muted-foreground">Catalog reference</dt><dd className="break-words">{selected.imageId} · {selected.planId}</dd>
                   <dt className="text-muted-foreground">Provider</dt><dd className="break-words">{selected.providerAccountName}</dd>

@@ -68,11 +68,11 @@ runcmd:
         Assert.Equal(provider switch
         {
             "hetzner" => new SeedWorkspaceDefaults("cx32", 4, 8, "101", 0.0109m, 6.80m, 0.044m, "EUR",
-                "https://api.hetzner.cloud/v1/pricing"),
+                "https://api.hetzner.cloud/v1/pricing", 80),
             "digitalocean" => new SeedWorkspaceDefaults("s-4vcpu-8gb", 4, 8, "101", 0.07143m, 48m, 0.10m, "USD",
-                "https://api.digitalocean.com/v2/sizes; volumes https://www.digitalocean.com/pricing/volumes"),
+                "https://api.digitalocean.com/v2/sizes; volumes https://www.digitalocean.com/pricing/volumes", 160),
             _ => new SeedWorkspaceDefaults("vc2-4c-8gb", 4, 8, "2284", 0.055m, 40m, 0.10m, "USD",
-                "https://api.vultr.com/v2/plans; block storage https://www.vultr.com/pricing/#block-storage")
+                "https://api.vultr.com/v2/plans; block storage https://www.vultr.com/pricing/#block-storage", 160)
         }, quote.Workspace);
         Assert.All(quote.Costs, cost => Assert.True(cost.Monthly > 0));
         var state = State(provider, quote);

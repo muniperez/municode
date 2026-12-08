@@ -115,6 +115,7 @@ export type WorkspaceSelectionOption = {
   sku: string;
   cpuCount?: number;
   memoryGiB?: number;
+  diskGiB?: number;
   computeHourlyRate?: number;
   isDefault?: boolean;
   agents?: WorkspaceAgent[] | null;
