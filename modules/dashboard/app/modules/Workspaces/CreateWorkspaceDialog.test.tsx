@@ -20,7 +20,7 @@ const workspace = { id: "created-workspace", name: "API sandbox", desiredState: 
 const props = { organizationId: "org-one", onCreated: vi.fn(), canManage: true };
 const standard: WorkspaceSelectionOption = {
   imageId: "connect-one", imageName: "Muni T3 with Connect", profile: "standard", planId: "plan-one", planName: "Dev small",
-  providerAccountName: "Team Hetzner", region: "fsn1", sku: "cx23", cpuCount: 2, memoryGiB: 8, computeHourlyRate: 0.05,
+  providerAccountName: "Team Hetzner", region: "fsn1", sku: "cx23", cpuCount: 2, memoryGiB: 8, diskGiB: 80, computeHourlyRate: 0.05,
 };
 const large: WorkspaceSelectionOption = { ...standard, profile: "large", planId: "plan-two", planName: "Dev large", cpuCount: 4, memoryGiB: 16, computeHourlyRate: 0.1 };
 const catalog = (options: WorkspaceSelectionOption[]) => ({ available: true, options, currency: "USD", volumeMonthlyRatePerGb: 0.05 });
@@ -60,6 +60,7 @@ describe("CreateWorkspaceDialog", () => {
     expect(screen.queryByRole("button", { name: /Refresh/ })).not.toBeInTheDocument();
     const summary = screen.getByRole("region", { name: "Summary" });
     expect(summary).toHaveTextContent("standard · Dev small · fsn1");
+    expect(within(summary).getByText("2 vCPU · 8 GB RAM · 80 GB disk")).toBeVisible();
     expect(summary).toHaveTextContent("Local VM disk included in the compute price");
     expect(summary).toHaveTextContent("Compute stays billed while stopped; provider deletion or replacement loses local data.");
     expect(screen.getByRole("group", { name: "Projected monthly cost" })).toHaveTextContent("$36.00");
@@ -67,7 +68,6 @@ describe("CreateWorkspaceDialog", () => {
     expect(submitButton()).toBeVisible();
     expect(submitButton()).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Setup details" }));
-    expect(summary).toHaveTextContent("standard · 2 vCPU, 8 GB RAM");
     expect(summary).toHaveTextContent("Muni T3 with Connect");
     const estimate = screen.getByRole("group", { name: "Projected monthly cost" });
     expect(estimate).toHaveTextContent("Estimated monthly total: $36.00 if the VM is allocated for a full month");
@@ -93,8 +93,7 @@ describe("CreateWorkspaceDialog", () => {
     render(<CreateWorkspaceDialog {...props} />);
     await open();
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Setup details" }));
-    expect(screen.getByRole("region", { name: "Summary" })).toHaveTextContent("large · 4 vCPU, 16 GB RAM");
+    expect(screen.getByRole("region", { name: "Summary" })).toHaveTextContent("4 vCPU · 16 GB RAM · 80 GB disk");
   });
 
   it("explains why enabled plans are unavailable while other plans remain selectable", async () => {

@@ -27,6 +27,8 @@ public sealed class DevelopmentWorkspaceProfile
 {
     public int MemoryGiB { get; set; }
     public int CpuCount { get; set; }
+    /// <summary>Local VM disk size shown to users; 0 when unknown.</summary>
+    public int DiskGiB { get; set; }
     public decimal ComputeHourlyRate { get; set; }
     public string[] AllowedPlanIds { get; set; } = [];
     public string[] DefaultPlanIdsForNewWorkspaces { get; set; } = [];

@@ -9,7 +9,9 @@ public sealed record WorkspaceSelectionOption(
     string ProviderAccountName, string Region, string Sku, int CpuCount, int MemoryGiB,
     decimal ComputeHourlyRate, bool IsDefault,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<DevelopmentWorkspaceAgentResponse>? Agents = null);
+    IReadOnlyList<DevelopmentWorkspaceAgentResponse>? Agents = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    int? DiskGiB = null);
 
 /// <summary>A coding agent installed in a dev environment image, available through T3.</summary>
 public sealed record DevelopmentWorkspaceAgentResponse(string Id, string Name, string Version);

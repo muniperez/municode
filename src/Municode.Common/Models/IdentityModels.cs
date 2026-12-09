@@ -11,6 +11,9 @@ public sealed class User
     public string? DisplayName { get; set; }
     /// <summary>Latest explicit "Keep me signed in" choice; the sign-in form's default for this user.</summary>
     public bool KeepSignedIn { get; set; }
+    /// <summary>SHA-256 of the current account recovery code; the code itself is shown once and never stored.</summary>
+    public string? RecoveryCodeHash { get; set; }
+    public DateTimeOffset? RecoveryCodeCreatedAt { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
     public List<OrganizationMember> Memberships { get; set; } = [];

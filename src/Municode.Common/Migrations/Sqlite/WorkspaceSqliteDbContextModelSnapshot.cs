@@ -2100,6 +2100,15 @@ namespace Municode.Common.Migrations.Sqlite
                         .HasColumnType("TEXT")
                         .HasColumnName("kratos_identity_id");
 
+                    b.Property<DateTimeOffset?>("RecoveryCodeCreatedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("recovery_code_created_at");
+
+                    b.Property<string>("RecoveryCodeHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("recovery_code_hash");
+
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("TEXT")
                         .HasColumnName("updated_at");

@@ -8,6 +8,9 @@ internal sealed partial class SeedProvider
 {
     private static readonly string[] VultrFamilies = ["vc2", "vhf", "vhp", "voc"];
 
+    private static int DiskGiB(JsonElement size) =>
+        size.TryGetProperty("disk", out var disk) && disk.ValueKind == JsonValueKind.Number ? disk.GetInt32() : 0;
+
     // The cheapest 8 GiB, 2+ vCPU x64 plan in the seed region, launched from the provider's stock Ubuntu 24.04.
     private async Task<SeedWorkspaceDefaults> WorkspaceDefaultsAsync(
         SeedSelection selection,
@@ -78,7 +81,7 @@ internal sealed partial class SeedProvider
         return new(Text(chosen, "name"), chosen.GetProperty("cores").GetInt32(), 8, image,
             Money(cost.GetProperty("price_hourly"), "net"), Money(cost.GetProperty("price_monthly"), "net"),
             Money(pricing.GetProperty("volume").GetProperty("price_per_gb_month"), "net"),
-            Text(pricing, "currency"), "https://api.hetzner.cloud/v1/pricing");
+            Text(pricing, "currency"), "https://api.hetzner.cloud/v1/pricing", DiskGiB(chosen));
     }
 
     private async Task<SeedWorkspaceDefaults?> DigitalOceanWorkspaceAsync(
@@ -98,7 +101,7 @@ internal sealed partial class SeedProvider
         // DigitalOcean publishes no volume pricing API; this is the documented flat block storage rate.
         return new(Text(size, "slug"), size.GetProperty("vcpus").GetInt32(), 8, quote.Image,
             Money(size, "price_hourly"), Money(size, "price_monthly"), 0.10m, "USD",
-            "https://api.digitalocean.com/v2/sizes; volumes https://www.digitalocean.com/pricing/volumes");
+            "https://api.digitalocean.com/v2/sizes; volumes https://www.digitalocean.com/pricing/volumes", DiskGiB(size));
     }
 
     private async Task<SeedWorkspaceDefaults?> VultrWorkspaceAsync(
@@ -130,6 +133,6 @@ internal sealed partial class SeedProvider
             : quote.Image;
         return new(Text(size, "id"), size.GetProperty("vcpu_count").GetInt32(), 8, image,
             hourly, monthly, 0.10m, "USD",
-            "https://api.vultr.com/v2/plans; block storage https://www.vultr.com/pricing/#block-storage");
+            "https://api.vultr.com/v2/plans; block storage https://www.vultr.com/pricing/#block-storage", DiskGiB(size));
     }
 }

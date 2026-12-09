@@ -46,6 +46,24 @@ public sealed class BootstrapServiceTests
         Assert.Equal("new-team", (await fixture.Db.Organizations.SingleAsync()).Slug);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task BrowserSetupAcceptsAMissingDisplayName(string? displayName)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var output = new TokenOutput();
+        await fixture.Service.PrepareAsync(Installation, Operation, output);
+        var request = new CompleteSetupRequest(output.Token!, "operator@example.test",
+            "Synthetic-password-123!", displayName, "operator", null);
+
+        await fixture.Service.CompleteBrowserAsync(Installation, request);
+
+        Assert.Null((await fixture.Db.Users.SingleAsync()).DisplayName);
+        Assert.Null(fixture.Identities.DisplayName);
+    }
+
     [Fact]
     public async Task TokenIsVerifierOnlyBoundExpiringAndRotatable()
     {
@@ -392,6 +410,7 @@ public sealed class BootstrapServiceTests
         public bool FailPasswordChange { get; set; }
         public bool RejectCreation { get; set; }
         public int Creates { get; private set; }
+        public string? DisplayName { get; private set; }
         public int PasswordChanges { get; private set; }
         public int Revocations { get; private set; }
         public Func<Task>? BeforeCreate { get; set; }
@@ -407,10 +426,11 @@ public sealed class BootstrapServiceTests
             return Task.FromResult(InstallationId == installationId && OperationId == operationId ? Identity : null);
         }
         public async Task<BootstrapIdentity> CreateAsync(string installationId, string operationId,
-            string email, string password, string displayName, CancellationToken cancellationToken)
+            string email, string password, string? displayName, CancellationToken cancellationToken)
         {
             Available();
             Creates++;
+            DisplayName = displayName;
             if (BeforeCreate is not null) await BeforeCreate();
             if (RejectCreation) throw new BootstrapIdentityCreationRejectedException();
             if (FailBeforeCreate) throw BootstrapException.Unavailable();

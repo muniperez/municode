@@ -86,14 +86,15 @@ public sealed class BootstrapKratosIdentityStore(HttpClient client, IOptions<Kra
     }
 
     public async Task<BootstrapIdentity> CreateAsync(string installationId, string operationId,
-        string email, string password, string displayName, CancellationToken cancellationToken)
+        string email, string password, string? displayName, CancellationToken cancellationToken)
     {
+        object traits = displayName is null ? new { email } : new { email, name = new { first = displayName } };
         using var request = new HttpRequestMessage(HttpMethod.Post, Admin("admin/identities"))
         {
             Content = JsonContent.Create(new
             {
                 schema_id = "user",
-                traits = new { email, name = new { first = displayName } },
+                traits,
                 credentials = new { password = new { config = new { password } } },
                 metadata_admin = new { municode_bootstrap = new { installationId, operationId } }
             })

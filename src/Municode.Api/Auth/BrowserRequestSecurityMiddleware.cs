@@ -57,6 +57,11 @@ public sealed class BrowserRequestSecurityMiddleware(RequestDelegate next)
             segments.Length == 3 &&
             segments[0] == "api" &&
             segments[1] == "account" &&
-            segments[2] == "setup";
+            segments[2] == "setup" ||
+            segments.Length == 4 &&
+            segments[0] == "api" &&
+            segments[1] == "account" &&
+            segments[2] == "recovery-code" &&
+            segments[3] == "redeem";
     }
 }

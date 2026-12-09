@@ -104,7 +104,7 @@ export function safeReturnPath(value: unknown): string {
     if (decoded.startsWith("//") || /[\\\u0000-\u001f\u007f]/.test(decoded)) return "/workspaces";
     const url = new URL(value, window.location.origin);
     if (url.origin !== window.location.origin ||
-        ["/sign-in", "/sign-in/continue", "/sign-up", "/recovery"].includes(url.pathname)) return "/workspaces";
+        ["/sign-in", "/sign-in/continue", "/sign-up", "/recovery", "/recover"].includes(url.pathname)) return "/workspaces";
     return `${url.pathname}${url.search}${url.hash}`;
   } catch {
     return "/workspaces";

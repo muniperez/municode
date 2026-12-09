@@ -114,12 +114,12 @@ describe("account browser forms", () => {
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeEnabled();
   });
 
-  it("does not render signup, Google or recovery unless explicitly enabled", async () => {
+  it("does not render signup, Google or email recovery unless explicitly enabled", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ flow: browserFlow(), session: null })));
     mount();
     await screen.findByLabelText("Email");
     expect(screen.queryByText(/Google/)).not.toBeInTheDocument();
-    expect(screen.queryByText("Forgot password?")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Forgot password?" })).toHaveAttribute("href", "/recover");
     expect(routes.flatMap(route => route.children ?? []).some(route => route.path === "/sign-up")).toBe(false);
   });
 

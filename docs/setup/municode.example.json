@@ -30,6 +30,7 @@
       "standard": {
         "MemoryGiB": 8,
         "CpuCount": 4,
+        "DiskGiB": 160,
         "AllowedPlanIds": ["synthetic-plan"],
         "AllowedSkus": ["synthetic-sku"],
         "AllowedRegions": ["synthetic-region"]

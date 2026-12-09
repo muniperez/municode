@@ -448,7 +448,7 @@ export function AccountFlowForm({ kind, returnTo = "/workspaces", flowId, notice
           </Button>
         ) : null}
         {enabled && (kind !== "login" || restartRequired) ? <Button variant="outline" disabled={busy} onClick={restartFlow}>Restart form</Button> : null}
-        {kind === "login" && !reauthenticate && capabilities?.emailRecovery ? <Link className="block underline" to="/recovery" state={{ from: returnTo }}>Forgot password?</Link> : null}
+        {kind === "login" && !reauthenticate ? <Link className="block underline" to={capabilities?.emailRecovery ? "/recovery" : "/recover"} state={{ from: returnTo }}>Forgot password?</Link> : null}
         {kind === "recovery" ? <Link className="block underline" to="/sign-in" state={{ from: returnTo }}>Return to sign in</Link> : null}
       </CardContent>
     </Card>

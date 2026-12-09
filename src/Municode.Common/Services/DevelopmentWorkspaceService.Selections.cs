@@ -53,7 +53,7 @@ public sealed partial class DevelopmentWorkspaceService
                         profileId, plan.Id, plan.Name, plan.ProviderAccountName, plan.Region, plan.Sku,
                         profile.CpuCount, profile.MemoryGiB, profile.ComputeHourlyRate,
                         workspace is null && profile.DefaultPlanIdsForNewWorkspaces.Contains(plan.Id, StringComparer.Ordinal),
-                        ImageAgents(image)));
+                        ImageAgents(image), profile.DiskGiB > 0 ? profile.DiskGiB : null));
                 }
             }
         }

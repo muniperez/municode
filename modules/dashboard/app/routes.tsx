@@ -5,6 +5,8 @@ import { AuthLayout } from "./core/layout/AuthLayout";
 import { ApiKeysModule } from "./modules/ApiKeys/ApiKeysModule";
 import { AccountFlowForm } from "./modules/Auth/AccountFlowForm";
 import { ProviderContinuationModule } from "./modules/Auth/ProviderContinuationModule";
+import { RecoverAccountModule } from "./modules/Auth/RecoverAccountModule";
+import { RecoveryCodeCard } from "./modules/Auth/RecoveryCodeCard";
 import { SessionSettingsCard } from "./modules/Auth/SessionSettingsCard";
 import { SignInModule } from "./modules/Auth/SignInModule";
 import { CliLoginModule } from "./modules/CliLogin/CliLoginModule";
@@ -23,6 +25,7 @@ export const routes: RouteObject[] = [
     children: [
       { path: "/sign-in", element: <SignInModule /> },
       { path: "/recovery", element: <AccountFlowForm kind="recovery" /> },
+      { path: "/recover", element: <RecoverAccountModule /> },
     ],
   },
   { path: "/onboarding", element: <OnboardingModule /> },
@@ -44,6 +47,7 @@ export const routes: RouteObject[] = [
         element: (
           <div className="space-y-6">
             <AccountFlowForm kind="settings" returnTo="/settings/account" />
+            <RecoveryCodeCard />
             <SessionSettingsCard />
           </div>
         ),

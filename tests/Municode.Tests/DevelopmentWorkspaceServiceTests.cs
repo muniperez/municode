@@ -25,7 +25,7 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
             AllowedBaseRefs = ["refs/heads/main"], AllowPush = true }],
         Profiles = new()
         {
-            ["standard"] = new() { CpuCount = 4, MemoryGiB = 8, ComputeHourlyRate = .1m,
+            ["standard"] = new() { CpuCount = 4, MemoryGiB = 8, DiskGiB = 160, ComputeHourlyRate = .1m,
                 AllowedPlanIds = ["plan"], AllowedRegions = ["nbg1"], AllowedSkus = ["cx-test"] },
             ["heavy"] = new() { CpuCount = 8, MemoryGiB = 16, ComputeHourlyRate = .2m,
                 AllowedPlanIds = ["heavy-plan"], AllowedRegions = ["nbg1"], AllowedSkus = ["cx-heavy"] }
@@ -255,7 +255,7 @@ public sealed class DevelopmentWorkspaceServiceTests : IAsyncLifetime
         Assert.Equal(2, choices.Options.Count);
         var standard = Assert.Single(choices.Options, x => x.Profile == "standard");
         Assert.Equal(new WorkspaceSelectionOption("qualified", "qualified", "standard", "plan",
-            "Standard", "Test", "nbg1", "cx-test", 4, 8, .1m, false), standard);
+            "Standard", "Test", "nbg1", "cx-test", 4, 8, .1m, false, DiskGiB: 160), standard);
         Assert.Equal(("USD", .1m), (choices.Currency, choices.VolumeMonthlyRatePerGb));
         Assert.Empty(db.ChangeTracker.Entries());
         Assert.Empty(await db.DevelopmentWorkspaces.ToListAsync());

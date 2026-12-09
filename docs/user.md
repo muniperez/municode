@@ -17,6 +17,16 @@ like changing your password, may first ask you to confirm it's you and then
 signs out your other browser sessions. Passkey sign-in also approves
 `municode login` requests from the CLI.
 
+## Recovery code
+
+Setup shows the first owner a one-time recovery code; save it somewhere safe.
+If you forget your password, choose **Forgot password?** on the sign-in page,
+enter your email, the recovery code and a new password. Municode signs out your
+other browser sessions and shows a replacement code, because each code works
+once. To create or replace a code while signed in, open **Settings → Account →
+Recovery code**; you may first need to confirm it's you. API keys keep working
+after a reset, so revoke any you no longer trust.
+
 ## Dashboard
 
 The packaged dashboard is a static client of the standalone API. It lists

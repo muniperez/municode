@@ -48,10 +48,12 @@ printf '%s\n' '{"installationId":"workspace-example","operationId":"first-operat
 Complete first-operator setup over HTTPS using `POST /api/account/setup` with the
 configured origin, or use `bootstrap complete --input-file <protected-file>`.
 The protected JSON for the command contains the same `installationId` and
-`operationId`, plus `setupToken`, `email`, `password`, `displayName`,
-`organizationName`, and `organizationSlug`. The command creates the first owner
+`operationId`, plus `setupToken`, `email`, `password`, an optional
+`displayName`, `organizationName`, and `organizationSlug`. The command creates the first owner
 and binds the owner's Kratos identity to Municode. Remove the protected input
-and setup token after completion.
+and setup token after completion. Browser setup also returns a one-time
+account recovery code for the owner; host completion does not. See
+[account recovery codes](../specs/account-recovery-code.md).
 
 ## Providers, images, and Git
 
@@ -95,6 +97,7 @@ numeric image ID, merge these entries into the installed
       "standard": {
         "MemoryGiB": 8,
         "CpuCount": 4,
+        "DiskGiB": 160,
         "ComputeHourlyRate": 0.05,
         "AllowedPlanIds": ["plan_seed", "plan_helsinki"],
         "AllowedSkus": ["vc2-4c-8gb", "cpx32"],
@@ -118,8 +121,10 @@ numeric image ID, merge these entries into the installed
 }
 ```
 
-Replace the example IDs, image ID, region, SKU, and rate with the values for
-the registered account and its current catalog. Keep any existing profile
+Replace the example IDs, image ID, region, SKU, disk size, and rate with the
+values for the registered account and its current catalog. `DiskGiB` is the
+plan's local disk, shown with CPU and memory when users create a workspace.
+Omit it to hide the disk size. Keep any existing profile
 entries when merging. Use the same `DevelopmentWorkspaces` policy file the API
 and worker load, then restart both services. The selections endpoint returns
 the options admitted by that policy and explains enabled plans that are still

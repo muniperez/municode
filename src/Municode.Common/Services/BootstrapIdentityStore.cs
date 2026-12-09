@@ -22,7 +22,7 @@ public interface IBootstrapIdentityStore
     Task<bool> HasIdentitiesAsync(CancellationToken cancellationToken);
     Task<BootstrapIdentity?> FindOperationAsync(string installationId, string operationId, CancellationToken cancellationToken);
     Task<BootstrapIdentity> CreateAsync(string installationId, string operationId, string email,
-        string password, string displayName, CancellationToken cancellationToken);
+        string password, string? displayName, CancellationToken cancellationToken);
     Task<BootstrapIdentity> GetAsync(string identityId, CancellationToken cancellationToken);
     Task SetPasswordAsync(string identityId, string password, CancellationToken cancellationToken);
     Task RevokeSessionsAsync(string identityId, CancellationToken cancellationToken);
