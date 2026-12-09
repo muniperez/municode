@@ -172,7 +172,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
                     var deletion = evidence.Actions[0];
                     if (deletion.Id != vm.ProviderServerId)
                         throw DeleteBlocked("workspace_delete_action_mismatch", "The recorded provider action does not match the recorded VPS.");
-                    var status = await PollProviderActionAsync(cloud, evidence, deletion, [(labels, true)], ct);
+                    var status = (await PollProviderActionAsync(cloud, evidence, deletion, [(labels, true)], ct)).Status;
                     if (status is not ("success" or "error"))
                     { await SaveAsync(op, evidence, op.Step, null, ct); return; }
                     evidence.Actions.RemoveAt(0);
@@ -365,10 +365,10 @@ public sealed partial class DevelopmentWorkspaceProcessor
                         "A prior volume-create action points to storage that is not the unique recorded workspace volume. Preserve it and contact an operator to reconcile ownership.");
             }
 
-            var status = await PollProviderActionAsync(cloud, evidence, pending, evidence.ForceTargets
+            var status = (await PollProviderActionAsync(cloud, evidence, pending, evidence.ForceTargets
                 .Where(target => target.AllocationOperationId is not null)
                 .Select(target => ((IReadOnlyDictionary<string, string>)ForceComputeLabels(workspace, target), target.ServerId == pending.Id))
-                .ToArray(), ct);
+                .ToArray(), ct)).Status;
             if (status is not ("success" or "error"))
             {
                 await SaveAsync(op, evidence, "force-discover", null, ct);
@@ -406,7 +406,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
                         && evidence.ForceAction.Id != target.ServerId))
                         throw DeleteBlocked("workspace_force_delete_action_mismatch",
                             "The recorded provider action does not match the recorded VPS. Preserve state and contact an operator.");
-                    var status = await PollProviderActionAsync(cloud, evidence, evidence.ForceAction, [(labels, true)], ct);
+                    var status = (await PollProviderActionAsync(cloud, evidence, evidence.ForceAction, [(labels, true)], ct)).Status;
                     if (status is not ("success" or "error"))
                     {
                         await SaveAsync(op, evidence, "force-vm", null, ct);

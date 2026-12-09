@@ -78,6 +78,7 @@ templates/development-workspaces/test.sh
 python3 -B templates/development-workspaces/image/test-t3-candidate.py
 node --test scripts/workspace-image-release-acceptance.test.mjs # Node.js 22 LTS
 python3 -B -m unittest discover -s scripts/delivery -p 'test_*.py' -v
+python3.13 -B -m unittest discover -s tools/vps-sim/tests -p 'test_*.py'
 ```
 
 Tests use synthetic identities, repositories, secrets, HTTP transports and client
@@ -87,6 +88,10 @@ checked-out source SHA without publishing them. Run the same PostgreSQL gate
 locally with Docker using `scripts/delivery/run-postgres-tests.sh "$(git rev-parse HEAD)"`.
 Run it from a clean checkout; it creates and removes a disposable PostgreSQL
 database and writes test results under ignored `.local/artifacts/`.
+
+The fake Hetzner simulator test above starts no VMs. See the
+[local end-to-end guide](docs/local-e2e.md) for all simulator test selectors,
+the opt-in Mac Lima workflow and its provider-qualification limits.
 
 ## Package
 

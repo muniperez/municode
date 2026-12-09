@@ -38,16 +38,16 @@ public sealed partial class DevelopmentWorkspaceProcessor
     /// transient 404 cannot release reservations. Each label set flags whether any exact-owned match blocks completion
     /// or only a match with the deleted server ID.
     /// </summary>
-    private async Task<string> PollProviderActionAsync(IDevelopmentWorkspaceProvider cloud, Evidence evidence,
+    private async Task<WorkspaceCloudAction> PollProviderActionAsync(IDevelopmentWorkspaceProvider cloud, Evidence evidence,
         WorkspaceCloudAction pending, IReadOnlyList<(IReadOnlyDictionary<string, string> Labels, bool AnyMatch)> inventory,
         CancellationToken ct)
     {
         var current = await cloud.GetWorkspaceActionAsync(pending.Resource, pending.Id, ct);
-        if (!IsAbsenceInferredDelete(pending.Resource)) return current.Status;
+        if (!IsAbsenceInferredDelete(pending.Resource)) return current;
         if (current.Status != "success")
         {
             evidence.DeleteAbsence = null;
-            return current.Status;
+            return current;
         }
         if (inventory.Count == 0)
             throw new InvalidOperationException("Absence-inferred server deletion requires an exact-ownership inventory.");
@@ -56,7 +56,7 @@ public sealed partial class DevelopmentWorkspaceProcessor
             if ((await cloud.FindWorkspaceServersAsync(labels, ct)).Any(server => anyMatch || server.Id == pending.Id))
             {
                 evidence.DeleteAbsence = null;
-                return "running";
+                return current with { Status = "running" };
             }
         }
 
@@ -65,12 +65,12 @@ public sealed partial class DevelopmentWorkspaceProcessor
         if (observed is null || observed.Resource != pending.Resource || observed.Id != pending.Id)
             observed = evidence.DeleteAbsence = new() { Resource = pending.Resource, Id = pending.Id };
         else if (Now - observed.LastObservedAt < TimeSpan.FromSeconds(settings.DeleteAbsenceIntervalSeconds))
-            return "running";
+            return current with { Status = "running" };
         observed.Count++;
         observed.LastObservedAt = Now;
-        if (observed.Count < settings.DeleteAbsenceObservations) return "running";
+        if (observed.Count < settings.DeleteAbsenceObservations) return current with { Status = "running" };
         evidence.DeleteAbsence = null;
-        return "success";
+        return current;
     }
 
     /// <summary>

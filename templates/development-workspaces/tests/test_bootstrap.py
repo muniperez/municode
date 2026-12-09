@@ -282,6 +282,31 @@ class BootstrapTests(unittest.TestCase):
                 with self.assertRaises(runtime.Blocked):
                     runtime.qualified_t3(manifest)
 
+    def test_arm64_t3_is_accepted_only_from_the_provisioned_simulator_recipe(self):
+        lock = json.loads((HERE / "image/manifest.lock.arm64-sim.json").read_text())
+        lock["provenance"].update(recipeSha256="c" * 64, toolArtifactsVerified=True)
+        self.assertEqual(lock["t3"], runtime.workspace_t3(lock, "aarch64"))
+        self.assertEqual(lock["t3"], runtime.simulator_t3(lock, "aarch64"))
+        with self.assertRaisesRegex(runtime.Blocked, "Unqualified"):
+            runtime.qualified_t3(lock)
+        amd64 = json.loads((HERE / "image/manifest.lock.json").read_text())
+        amd64["provenance"]["toolArtifactsVerified"] = True
+        self.assertEqual(amd64["t3"], runtime.workspace_t3(amd64, "x86_64"))
+        with self.assertRaisesRegex(runtime.Blocked, "Unqualified"):
+            runtime.qualified_t3(dict(amd64, simulatorOnly=True))
+        provenance = lock["provenance"]
+        for name, manifest, machine in (
+                ("x86 guest", lock, "x86_64"),
+                ("not simulator-only", {k: v for k, v in lock.items() if k != "simulatorOnly"}, "aarch64"),
+                ("snapshot", dict(lock, provenance={k: v for k, v in provenance.items() if k != "recipeSha256"}),
+                 "aarch64"),
+                ("qualified claim", dict(lock, provenance=dict(provenance, qualification="Qualified")), "aarch64"),
+                ("x64 helper", dict(lock, t3=dict(lock["t3"], resourceMonitor=amd64["t3"]["resourceMonitor"])),
+                 "aarch64"),
+                ("unverified", dict(lock, provenance=dict(provenance, toolArtifactsVerified=False)), "aarch64")):
+            with self.subTest(name), self.assertRaises(runtime.Blocked):
+                runtime.workspace_t3(manifest, machine)
+
     def test_optional_connect_management_failure_preserves_routine_primary_enrollment(self):
         started, process, opener = self.preview_startup()
         self.config["kind"] = "primary"
@@ -454,6 +479,31 @@ class BootstrapTests(unittest.TestCase):
             guard(enrolled=True)
         with self.assertRaisesRegex(runtime.Blocked, "precede the workspace volume"):
             guard(mounted=True)
+
+    def test_stock_provision_selects_the_recipe_by_digest_and_requires_its_guest_architecture(self):
+        recipes = {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in (builder.LOCK, builder.SIMULATOR_LOCK)}
+        original_read = Path.read_text
+        def read(path, *args, **kwargs):
+            if str(path) == "/etc/os-release":
+                return 'VERSION_ID="24.04"\n'
+            return original_read(path, *args, **kwargs)
+        def guard(recipe, machine):
+            with patch.object(builder.os, "geteuid", return_value=0), \
+                 patch.object(builder.os, "uname", return_value=SimpleNamespace(machine=machine)), \
+                 patch.object(builder, "exact_mount", return_value=False), \
+                 patch.object(Path, "exists", return_value=False), \
+                 patch.object(Path, "read_text", read), patch.object(builder, "run", return_value="kvm"):
+                return builder.provision_guard(builder.PROVISION_ACKNOWLEDGEMENT, recipe)
+        self.assertEqual(builder.LOCK, guard(recipes[builder.LOCK], "x86_64"))
+        self.assertEqual(builder.SIMULATOR_LOCK, guard(recipes[builder.SIMULATOR_LOCK], "aarch64"))
+        with self.assertRaisesRegex(runtime.Blocked, "Root linux/amd64 VM required"):
+            guard(recipes[builder.LOCK], "aarch64")
+        with self.assertRaisesRegex(runtime.Blocked, "Root linux/arm64 VM required"):
+            guard(recipes[builder.SIMULATOR_LOCK], "x86_64")
+        # Snapshot builds never use the simulator-only recipe.
+        with self.assertRaisesRegex(runtime.Blocked, "simulator-only recipe"):
+            builder.install("a" * 40, "synthetic-builder", None, builder.SIMULATOR_LOCK)
 
     def test_stock_provision_is_idempotent_and_refuses_partial_state(self):
         ARTIFACTS.mkdir(parents=True, exist_ok=True)

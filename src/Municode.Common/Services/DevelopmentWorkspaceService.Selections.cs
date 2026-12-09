@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Municode.Common.Contracts;
 using Municode.Common.Models;
 using Municode.Common.Providers;
+using Municode.Common.Providers.Hetzner;
 
 namespace Municode.Common.Services;
 
@@ -74,7 +75,7 @@ public sealed partial class DevelopmentWorkspaceService
         SelectionPlan plan, DevelopmentWorkspace? workspace, bool forNewWorkspace)
     {
         if (plan.ProviderType is not (CloudProvider.Hetzner or CloudProvider.DigitalOcean or CloudProvider.Vultr)
-            || plan.BuildPlatform != "linux/amd64")
+            || plan.BuildPlatform != WorkspaceArchitecture.Amd64 && !SimulatorArm64Plan(plan))
             return "Only enabled Hetzner, DigitalOcean, or Vultr linux/amd64 plans are supported.";
         if (workspace is not null && !MatchesPlacement(workspace, plan.ProviderAccountId, plan.Region))
             return "This workspace is pinned to a different provider account or region.";
@@ -82,7 +83,7 @@ public sealed partial class DevelopmentWorkspaceService
         var images = Policy.Images
             .Where(x => ValidText(x.Key, 128) && EligibleImageMetadata(x.Value, forNewWorkspace))
             .Select(x => x.Value)
-            .Where(image => image.ProviderAccountId == plan.ProviderAccountId)
+            .Where(image => image.ProviderAccountId == plan.ProviderAccountId && image.Architecture == plan.BuildPlatform)
             .ToList();
         if (images.Count == 0)
             return forNewWorkspace
@@ -145,7 +146,8 @@ public sealed partial class DevelopmentWorkspaceService
         if (ownImages.Count == 0)
             return $"No qualified image belongs to this organization's provider accounts; ask an operator to set an image's ProviderAccountId under {section}Images.";
         if (!ownImages.Any(image => enabledPlans.Any(plan => plan.ProviderAccountId == image.Value.ProviderAccountId
-                && plan.BuildPlatform == "linux/amd64" && image.Value.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal))))
+                && WorkspaceArchitecture.PlanMatches(image.Value, plan.BuildPlatform, plan.ProviderType, Hetzner)
+                && image.Value.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal))))
             return "No enabled linux/amd64 plan uses the same provider account and an allowed region as a qualified image; update the plan or the image's AllowedRegions.";
         if (Policy.Profiles.Count == 0)
             return $"Ask an operator to define a workspace size under {section}Profiles in the deployment policy.";
@@ -161,7 +163,7 @@ public sealed partial class DevelopmentWorkspaceService
         image.Enabled && image.HasKnownSource() && image.RuntimeQualified && image.QualifiedAt is not null && image.QualifiedAt <= Now
         && (!image.AllowVultrCustomIso159Snapshot || image.Source == WorkspaceRecipe.SnapshotSource)
         && Sha(image.ManifestSha256, 64)
-        && image.Architecture == "linux/amd64" && image.HasSupportedT3Protocol()
+        && WorkspaceArchitecture.Supported(image, Hetzner) && image.HasSupportedT3Protocol()
         && (!forNewWorkspace || image.T3ConnectForNewWorkspaces);
 
     private static DevelopmentWorkspaceAgentResponse[]? ImageAgents(DevelopmentWorkspaceImage? image)
@@ -175,11 +177,19 @@ public sealed partial class DevelopmentWorkspaceService
         profile.MemoryGiB is 8 or 16 && profile.CpuCount > 0 && profile.ComputeHourlyRate > 0
         && profile.AllowedPlanIds.Contains(planId, StringComparer.Ordinal);
 
-    private static bool EligiblePlan(string organizationId, DevelopmentWorkspaceImage image,
+    private HetznerOptions? Hetzner => hetzner?.Value;
+
+    // An arm64 plan is only meaningful for a simulator installation's Hetzner accounts (decision D1).
+    private bool SimulatorArm64Plan(SelectionPlan plan) =>
+        plan.BuildPlatform == WorkspaceArchitecture.SimulatorArm64 && plan.ProviderType == CloudProvider.Hetzner
+        && WorkspaceArchitecture.SimulatorEnabled(Hetzner);
+
+    private bool EligiblePlan(string organizationId, DevelopmentWorkspaceImage image,
         DevelopmentWorkspaceProfile profile, SelectionPlan plan) =>
         plan.OrganizationId == organizationId && plan.Enabled && plan.AccountEnabled
         && plan.ProviderType is CloudProvider.Hetzner or CloudProvider.DigitalOcean or CloudProvider.Vultr && plan.AccountOrganizationId == organizationId
-        && plan.BuildPlatform == "linux/amd64" && image.ProviderAccountId == plan.ProviderAccountId
+        && WorkspaceArchitecture.PlanMatches(image, plan.BuildPlatform, plan.ProviderType, Hetzner)
+        && image.ProviderAccountId == plan.ProviderAccountId
         && (!image.AllowVultrCustomIso159Snapshot || plan.ProviderType == CloudProvider.Vultr)
         && (!image.IsStockUbuntu() || ValidStockUbuntuProviderImageId(image.ProviderImageId, plan.ProviderType))
         && image.AllowedRegions.Contains(plan.Region, StringComparer.Ordinal)

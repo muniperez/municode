@@ -91,6 +91,27 @@ def verify_local_images(root, manifest, template, contract):
             fail(f"Invalid local image environment setting: {key}")
 
 
+def verify_simulator_overlay(root, manifest):
+    """A release may carry a host-rendered simulator overlay only with its record, and only for a local build."""
+    marker, ca = root / "simulator.json", root / "simulator-acme-ca.pem"
+    caddy, compose = (root / "Caddyfile").read_text(), (root / "compose.yml").read_text()
+    if not marker.exists():
+        if ca.exists() or "acme_ca" in caddy or "Providers__" in compose:
+            fail("Simulator configuration without a simulator record.")
+        return
+    record = json.loads(marker.read_text())
+    if (not stat.S_ISREG(marker.stat().st_mode) or "imageArchives" not in manifest
+            or manifest.get("sourceDirty") is not False or not isinstance(record, dict) or not record
+            or record.keys() - {"testHetznerApi", "testAcmeDirectory", "testAcmeCaSha256"}):
+        fail("A simulator overlay is allowed only on a clean local build.")
+    acme = "testAcmeCaSha256" in record
+    if (acme != ca.exists() or acme != ("testAcmeDirectory" in record)
+            or (acme and (not stat.S_ISREG(ca.stat().st_mode) or digest(ca) != record["testAcmeCaSha256"]))
+            or caddy.count("acme_ca") != (2 if acme else 0)
+            or compose.count("Providers__") != (2 if "testHetznerApi" in record else 0)):
+        fail("Simulator overlay does not match its record.")
+
+
 def main(root=None):
     if root is None:
         root = Path(__file__).resolve().parent
@@ -101,6 +122,7 @@ def main(root=None):
     if manifest.get("schemaVersion") != 1 or manifest.get("product") != "municode":
         fail("Unexpected release manifest.")
     verify_deploy_contract(root, manifest)
+    verify_simulator_overlay(root, manifest)
     agent = root / "deploy_host.py"
     if not agent.is_file() or manifest.get("hostAgent") != {"path": agent.name, "sha256": digest(agent)}:
         fail("Host deploy agent inventory mismatch.")

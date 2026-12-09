@@ -14,7 +14,8 @@ public sealed partial class CliApplication
         "--provider", "--region", "--size", "--dashboard-hostname", "--api-hostname",
         "--gateway-domain", "--release", "--credential-file", "--approve",
         "--instance-name", "--workspace-provider",
-        "--bundle-dir", "--trust"
+        "--bundle-dir", "--trust",
+        SeedSimulator.HetznerApiOption, SeedSimulator.AcmeDirectoryOption, SeedSimulator.AcmeCaOption
     ];
 
     private async Task<int> RunSeedAsync(string[] args, CancellationToken cancellationToken)
@@ -29,11 +30,13 @@ public sealed partial class CliApplication
             SeedGuard.Require(operationId is not null && !operationId.StartsWith("--", StringComparison.Ordinal),
                 "Supply the recorded seed operation ID.");
         var options = ParseSeedOptions(args.Skip(optionOffset).ToArray());
+        var simulatorRequest = SeedSimulator.Request(options);
+        SeedSimulator.RequireAvailable(simulatorRequest);
         var allowed = action == "plan"
             ? SeedValues.Except(["--approve"]).ToHashSet()
             : action is "status" or "rotate-setup-token" or "clean-staging" or "prepare-host"
                 ? []
-                : new HashSet<string>(["--credential-file", "--approve"]);
+                : new HashSet<string>(["--credential-file", "--approve", .. SeedSimulator.Options]);
         SeedGuard.Require(options.Keys.All(allowed.Contains),
             "That option is not valid for this seed action. Selection is immutable after plan.");
         if (action == "status")
@@ -55,9 +58,11 @@ public sealed partial class CliApplication
                 || (tag is null && bundleDirectory is not null && trust == DeployReleaseSource.LocalBuild),
                 "Select exactly one release: --release <municode-vX.Y.Z>, or an unsigned local build with "
                 + "--bundle-dir <dir> --trust local-build.");
+            SeedSimulator.RequireScope(simulatorRequest, options.GetValueOrDefault("--provider"), trust);
             // Verify a local build before creating any journal so a rejected bundle leaves no state.
             var localRelease = bundleDirectory is null ? null
                 : await _seed.Release().VerifyLocalAsync(bundleDirectory, cancellationToken);
+            var simulator = SeedSimulator.Prepare(simulatorRequest);
             using var journal = new SeedJournal(_environment.ConfigHome, operationId, true);
             var selection = new SeedSelection(
                 RequiredSeedOption(options, "--provider"),
@@ -75,10 +80,12 @@ public sealed partial class CliApplication
             var release = localRelease ?? await _seed.Release().VerifyAsync(
                 selection.ReleaseTag, Path.Combine(journal.DirectoryPath, "release"), cancellationToken);
             using var provider = _seed.Providers(selection.Provider, credential, null);
+            SeedGuard.Require(simulator is null || provider.IsSimulator, SeedSimulator.ProviderMessage);
             var quote = await provider.QuoteAsync(selection, operationId, register, cancellationToken);
+            if (simulator is not null) SeedSimulator.SaveCa(journal.DirectoryPath, simulator);
             var state = new SeedState
             {
-                Id = operationId, Plan = new(selection, quote, release.Identity, instanceName),
+                Id = operationId, Plan = new(selection, quote, release.Identity, instanceName, simulator?.Binding),
                 RegisterWorkspaceProvider = register,
                 LocalBundleDirectory = localRelease?.Directory
             };
@@ -104,6 +111,9 @@ public sealed partial class CliApplication
                 _console.WriteLine("Unsigned local build (trust local-build, not a signed GitHub release): "
                     + $"local-{release.Identity.SourceRevision[..12]}-{release.Identity.BundleSha256[..12]} from "
                     + release.Directory);
+            if (state.Plan.Simulator is { } binding)
+                _console.WriteLine("VPS SIMULATOR (local e2e only, not provider qualification): "
+                    + SeedSimulator.Describe(binding) + ". Bound into the approval digest.");
             _console.WriteLine("Exact release: " + release.Identity.Tag
                 + " source " + release.Identity.SourceRevision
                 + " manifest " + release.Identity.ManifestSha256
@@ -117,6 +127,7 @@ public sealed partial class CliApplication
         using (var journal = new SeedJournal(_environment.ConfigHome, operationId!))
         {
             var state = journal.Load();
+            SeedSimulator.RequireMatchesPlan(simulatorRequest, state.Plan.Simulator);
             if (action == "prepare-host")
             {
                 SeedGuard.Require(state.IsComplete && state.HostFingerprint is not null && state.Server?.Address is not null,
@@ -270,5 +281,11 @@ public sealed partial class CliApplication
         _console.WriteLine("Plan asks whether to reuse the same provider account for coding VMs (default yes); unattended plan keeps the default.");
         _console.WriteLine("On yes, the control plane registers it as 'Default provider' with a default stock-Ubuntu workspace plan");
         _console.WriteLine("after first-owner setup, so users can launch coding VMs immediately. --workspace-provider no opts out.");
+        if (!SeedSimulator.Enabled) return;
+        _console.WriteLine("VPS SIMULATOR build only (local e2e, not provider qualification; requires --provider hetzner,");
+        _console.WriteLine("--trust local-build, MUNICODE_VPS_SIM_HETZNER_API=http://127.0.0.1:PORT/v1/ and the synthetic credential vps-sim-test-only):");
+        _console.WriteLine("  seed plan|apply|resume [--test-hetzner-api http://RFC1918-IPV4:PORT/v1/]");
+        _console.WriteLine("    [--test-acme-directory <https-url> --test-acme-directory-ca <pem-file>]");
+        _console.WriteLine("  Values and the CA SHA256 are bound into the approval digest; apply and resume accept only the approved values.");
     }
 }

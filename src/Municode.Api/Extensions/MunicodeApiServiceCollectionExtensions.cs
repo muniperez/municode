@@ -96,9 +96,7 @@ public static class MunicodeApiServiceCollectionExtensions
         services.Configure<DevelopmentWorkspaceManagementOptions>(configuration.GetSection(DevelopmentWorkspaceManagementOptions.SectionName));
         services.Configure<SeedProviderRegistrationOptions>(configuration.GetSection(SeedProviderRegistrationOptions.SectionName));
         services.AddScoped<SeedProviderRegistrar>();
-        services.Configure<HetznerOptions>(configuration.GetSection("Providers:Hetzner"));
-        services.Configure<DigitalOceanOptions>(configuration.GetSection("Providers:DigitalOcean"));
-        services.Configure<VultrOptions>(configuration.GetSection("Providers:Vultr"));
+        services.AddProviderEndpointOptions(configuration);
         services.AddHttpClient(ProviderAccountClientFactory.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(30))
             .RemoveAllLoggers()
             .ConfigurePrimaryHttpMessageHandler(CreateServiceHandler)

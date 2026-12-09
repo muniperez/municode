@@ -146,7 +146,10 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
     private WorkspaceDbContext Context() => postgresOptions is not null ? new WorkspaceDbContext(postgresOptions) :
         new WorkspaceSqliteDbContext(new DbContextOptionsBuilder<WorkspaceSqliteDbContext>().UseSqlite(connection,
             sqlite => sqlite.MigrationsHistoryTable(MunicodeDatabase.MigrationsHistoryTable)).Options);
-    private DevelopmentWorkspaceProcessor Processor() => ActivatorUtilities.CreateInstance<DevelopmentWorkspaceProcessor>(services);
+    private HetznerOptions? hetznerOptions;
+    private DevelopmentWorkspaceProcessor Processor() => hetznerOptions is null
+        ? ActivatorUtilities.CreateInstance<DevelopmentWorkspaceProcessor>(services)
+        : ActivatorUtilities.CreateInstance<DevelopmentWorkspaceProcessor>(services, lifecycle, Options.Create(hetznerOptions));
 
     [Fact]
     public async Task BootstrapRefusalPersistsAndLogsOnlySanitizedEvidence()
@@ -541,7 +544,7 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
 
         var entry = Assert.Single(diagnostics.Entries);
         Assert.Null(entry.Exception);
-        Assert.Contains(operation.Id, entry.Message);
+        Assert.DoesNotContain(operation.Id, entry.Message);
         Assert.Contains("allocate", entry.Message);
         Assert.Contains(providerFailure ? nameof(HttpRequestException) : nameof(KeyNotFoundException), entry.Message);
         if (providerFailure) Assert.Contains("503", entry.Message);
@@ -550,6 +553,75 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
         await Hop();
         Assert.Equal(1, cloud.Creates);
+    }
+
+    [Fact]
+    public async Task ServerReadyActionFailureLogsOnlyAllowlistedProviderDiagnostics()
+    {
+        var (_, vm, operation) = await Seed("allocate", ephemeral: true);
+        await Hop("server-ready");
+        cloud.ActionStatuses["created"] = "error";
+        cloud.ActionErrorCodes["created"] = "secret-provider-code";
+        cloud.ActionFailureTypes["created"] = "secret-lima-type";
+        cloud.ActionFailureStages["created"] = "limactl_create";
+        cloud.ActionFailureExitCodes["created"] = 1;
+        cloud.ActionFailureCategories["created"] = "host_permission_denied";
+
+        await Hop();
+
+        var entry = Assert.Single(diagnostics.Entries);
+        Assert.Null(entry.Exception);
+        Assert.Contains("failure site provider_action_failed", entry.Message);
+        Assert.Contains("provider action status error", entry.Message);
+        Assert.Contains("provider action error code other", entry.Message);
+        Assert.Contains("provider failure type other", entry.Message);
+        Assert.Contains("provider failure stage limactl_create", entry.Message);
+        Assert.Contains("provider failure exit code 1", entry.Message);
+        Assert.Contains("provider failure category host_permission_denied", entry.Message);
+        Assert.DoesNotContain(operation.Id, entry.Message);
+        Assert.DoesNotContain(vm.Id, entry.Message);
+        Assert.DoesNotContain("server-owned", entry.Message);
+        Assert.DoesNotContain("secret-provider-code", entry.Message);
+        Assert.DoesNotContain("secret-lima-type", entry.Message);
+        Assert.DoesNotContain("synthetic-enrollment-token", entry.Message);
+        Assert.Equal("blocked", (await CurrentVm(vm.Id)).Phase);
+        Assert.Equal("workspace_reconciliation_required", (await CurrentOperation(operation.Id)).ErrorCode);
+        Assert.True((await CurrentVm(vm.Id)).ComputeReserved);
+    }
+
+    [Theory]
+    [InlineData("absent", "server_absent")]
+    [InlineData("ownership", "server_ownership_mismatch")]
+    [InlineData("placement", "server_placement_mismatch")]
+    public async Task ServerReadyInvariantDiagnosticsDistinguishSafeFailureSites(string change, string expectedSite)
+    {
+        var (_, vm, operation) = await Seed("allocate", ephemeral: true);
+        await Hop("server-ready");
+        var serverId = (await CurrentVm(vm.Id)).ProviderServerId!;
+        switch (change)
+        {
+            case "absent":
+                cloud.Servers.Remove(serverId);
+                break;
+            case "ownership":
+                cloud.Servers[serverId] = cloud.Servers[serverId] with
+                { Labels = new Dictionary<string, string>() };
+                break;
+            case "placement":
+                cloud.Servers[serverId] = cloud.Servers[serverId] with
+                { Sku = "different-placement" };
+                break;
+        }
+
+        await Hop();
+
+        var entry = Assert.Single(diagnostics.Entries);
+        Assert.Contains("failure site " + expectedSite, entry.Message);
+        Assert.DoesNotContain(operation.Id, entry.Message);
+        Assert.DoesNotContain(vm.Id, entry.Message);
+        Assert.DoesNotContain("server-owned", entry.Message);
+        Assert.DoesNotContain("synthetic-enrollment-token", entry.Message);
+        Assert.Equal("workspace_reconciliation_required", (await CurrentOperation(operation.Id)).ErrorCode);
     }
 
     [Fact]
@@ -3935,6 +4007,11 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
         public WorkspaceCloudAction? DeleteActionOverride { get; set; }
         public bool FailDeleteAction { get; set; }
         public Dictionary<string, string> ActionStatuses { get; } = [];
+        public Dictionary<string, string> ActionErrorCodes { get; } = [];
+        public Dictionary<string, string> ActionFailureTypes { get; } = [];
+        public Dictionary<string, string> ActionFailureStages { get; } = [];
+        public Dictionary<string, int> ActionFailureExitCodes { get; } = [];
+        public Dictionary<string, string> ActionFailureCategories { get; } = [];
         public int DeleteServerAttempts { get; private set; }
         public int DeleteActionReads { get; private set; }
         public int InstanceCreateActionReads { get; private set; }
@@ -4035,7 +4112,10 @@ public sealed partial class DevelopmentWorkspaceProcessorTests : IAsyncLifetime
                 return Task.FromResult(new WorkspaceCloudAction(resource, id, Servers.ContainsKey(id) ? "running" : "success"));
             if (id == "deleted") DeleteActionReads++;
             return Task.FromResult(new WorkspaceCloudAction(resource, id,
-                ActionStatuses.GetValueOrDefault(id) ?? (id == "deleted" && FailDeleteAction ? "error" : "success")));
+                ActionStatuses.GetValueOrDefault(id) ?? (id == "deleted" && FailDeleteAction ? "error" : "success"),
+                ActionErrorCodes.GetValueOrDefault(id), ActionFailureTypes.GetValueOrDefault(id),
+                ActionFailureStages.GetValueOrDefault(id), ActionFailureExitCodes.GetValueOrDefault(id),
+                ActionFailureCategories.GetValueOrDefault(id)));
         }
         public Task<IReadOnlyList<WorkspaceCloudVolume>> FindWorkspaceVolumesAsync(IReadOnlyDictionary<string, string> labels, CancellationToken ct)
         {

@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 
 from runtime import (Blocked, DIAGNOSTIC_STAGES, atomic_json, canonical_remote, failure_response,
-                     image_identity, load_config, qualified_t3, read_image_manifest, require, run,
+                     image_identity, load_config, workspace_t3, read_image_manifest, require, run,
                      t3_descriptor_matches)
 
 
@@ -181,7 +181,7 @@ def _bootstrap(config_path, enrollment_path, state_dir, progress):
     progress[0] = "image"
     manifest, manifest_bytes = read_image_manifest()
     image_digest = image_identity(manifest, manifest_bytes)
-    t3 = qualified_t3(manifest)
+    t3 = workspace_t3(manifest)
     request = dict(vmId=c["vmId"], generation=c["generation"],
                    operationId=enrollment["operationId"], action="bootstrap")
     progress[0] = "supervisor-start"

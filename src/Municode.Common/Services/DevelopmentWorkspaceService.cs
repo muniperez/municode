@@ -7,6 +7,7 @@ using Municode.Common.Contracts;
 using Municode.Common.Data;
 using Municode.Common.Models;
 using Municode.Common.Providers;
+using Municode.Common.Providers.Hetzner;
 
 namespace Municode.Common.Services;
 
@@ -18,7 +19,7 @@ public sealed class DevelopmentWorkspaceException(string code, string message, b
 
 public sealed partial class DevelopmentWorkspaceService(
     WorkspaceDbContext db, IIdGenerator ids, TimeProvider clock, IOptions<DevelopmentWorkspaceOptions> options,
-    IOptions<DevelopmentWorkspaceManagementOptions> management)
+    IOptions<DevelopmentWorkspaceManagementOptions> management, IOptions<HetznerOptions>? hetzner = null)
 {
     internal const long AdmissionLockId = 11020261117;
     private static readonly SemaphoreSlim AdmissionGate = new(1, 1);
@@ -571,6 +572,7 @@ public sealed partial class DevelopmentWorkspaceService(
         vm.ImageId = imageId; vm.Profile = profile; vm.PlanId = selection.Plan.Id;
         vm.ProviderAccountId = selection.Plan.ProviderAccountId; vm.Region = selection.Plan.Region; vm.Sku = selection.Plan.Sku;
         vm.ProviderImage = selection.Image.ProviderImageId; vm.ImageManifestSha256 = selection.Image.ManifestSha256;
+        vm.Architecture = selection.Image.Architecture;
         vm.ComputeHourlyRate = selection.Profile.ComputeHourlyRate; vm.CpuCount = selection.Profile.CpuCount; vm.MemoryGiB = selection.Profile.MemoryGiB;
     }
 
