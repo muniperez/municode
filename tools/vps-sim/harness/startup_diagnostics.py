@@ -7,6 +7,7 @@ import json
 import sys
 
 from .checkout import CheckoutError
+from .doctor import FAIL
 from .runs import RunError
 
 PREFIX = "VPS_SIM_STARTUP "
@@ -14,10 +15,18 @@ PHASES = ("preflight", "scenario", "source_checkout", "owning_checkout", "run_al
 CATEGORIES = ("failed_checks", "checkout_error", "run_error", "os_error", "internal_error")
 CHECKS = ("virtualization", "lima", "python", "openssl", "docker", "dotnet", "node",
           "checkout", "socket paths", "disk", "ram")
+KVM_STAGES = ("open", "api", "create_vm")
 
 
 def emit(phase, category, **details):
     print(PREFIX + json.dumps({"phase": phase, "category": category, **details}), file=sys.stderr)
+
+
+def preflight_failure(report):
+    details = {"checks": [check.name for check in report.checks if check.status == FAIL]}
+    if report.kvm_error:
+        details["kvm"] = {"stage": report.kvm_error.stage, "errno": errno.errorcode.get(report.kvm_error.errno)}
+    emit("preflight", "failed_checks", **details)
 
 
 @contextlib.contextmanager
@@ -49,6 +58,11 @@ def decode(line):
     result = {"phase": data["phase"], "category": data["category"]}
     if data["category"] == "failed_checks" and isinstance(data.get("checks"), list):
         result["checks"] = [name for name in CHECKS if name in data["checks"]]
+        kvm = data.get("kvm")
+        if "virtualization" in result["checks"] and isinstance(kvm, dict) and kvm.get("stage") in KVM_STAGES:
+            result["kvm"] = {"stage": kvm["stage"]}
+            if kvm.get("errno") in errno.errorcode.values():
+                result["kvm"]["errno"] = kvm["errno"]
     if data["category"] == "os_error" and data.get("errno") in errno.errorcode.values():
         result["errno"] = data["errno"]
     return result

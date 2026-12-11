@@ -45,6 +45,7 @@ class Report:
     checks: List[Check] = field(default_factory=list)
     # Facts the harness reuses for spawned processes; paths only, no secrets.
     facts: Dict[str, str] = field(default_factory=dict)
+    kvm_error: Optional[host_platform.KvmProbeError] = None
 
     @property
     def failed(self) -> bool:
@@ -157,6 +158,8 @@ def check_virtualization(host: Host, report: Report) -> None:
         try:
             host_platform.require_kvm()
         except host_platform.UnsupportedPlatform as exc:
+            if isinstance(exc, host_platform.KvmProbeError):
+                report.kvm_error = exc
             report.add("virtualization", FAIL, str(exc), "Grant the runner read/write access to /dev/kvm")
             return
         missing = [os.path.basename(path) for path in host_platform.KVM_TOOLS if not host.is_executable(path)]

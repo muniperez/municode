@@ -185,8 +185,7 @@ def _run_scenario(host: Host, args, module) -> int:
     with startup_diagnostics.phase("preflight"):
         report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
     if report.failed:
-        startup_diagnostics.emit("preflight", "failed_checks",
-                                 checks=[check.name for check in report.checks if check.status == doctor.FAIL])
+        startup_diagnostics.preflight_failure(report)
         print(report.render(), file=sys.stderr)
         return EXIT_FAILED
     with startup_diagnostics.phase("scenario"):

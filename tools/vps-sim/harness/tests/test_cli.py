@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 import argparse
 import contextlib
+import errno
 import http.client
 import io
 import os
@@ -15,6 +16,7 @@ from harness.system import Result
 
 from driver import FakeVmDriver  # noqa: E402
 from hetzner import TOKEN  # noqa: E402
+from host_platform import KvmProbeError  # noqa: E402
 
 
 class SanitizeTests(unittest.TestCase):
@@ -96,12 +98,15 @@ class CliTests(unittest.TestCase):
         report = doctor.Report()
         report.add("disk", doctor.FAIL, "private host detail")
         report.add("docker", doctor.OK, "private host detail")
+        report.add("virtualization", doctor.FAIL, "private host detail")
+        report.kvm_error = KvmProbeError("open", errno.EACCES)
         with mock.patch.object(doctor, "run_doctor", return_value=report), mock.patch.object(cli, "_store") as store:
             code, err = self.run_cli("run", "seed-deploy")
         self.assertEqual(cli.EXIT_FAILED, code)
         store.assert_not_called()
         collected = [row for line in err.splitlines() if (row := startup_diagnostics.decode(line))]
-        self.assertEqual([{"phase": "preflight", "category": "failed_checks", "checks": ["disk"]}], collected)
+        self.assertEqual([{"phase": "preflight", "category": "failed_checks", "checks": ["virtualization", "disk"],
+                           "kvm": {"stage": "open", "errno": "EACCES"}}], collected)
 
     def test_unknown_run_is_rejected_before_any_component(self):
         code, err = self.run_cli("shell", "--run-id", "abcdef")

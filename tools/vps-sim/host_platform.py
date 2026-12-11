@@ -17,6 +17,13 @@ class UnsupportedPlatform(RuntimeError):
     pass
 
 
+class KvmProbeError(UnsupportedPlatform):
+    def __init__(self, stage, errno):
+        super().__init__("Hardware KVM VM creation is unavailable; TCG is not permitted")
+        self.stage = stage
+        self.errno = errno
+
+
 @dataclass(frozen=True)
 class GuestPlatform:
     vm_type: str
@@ -72,13 +79,16 @@ def require_kvm(device="/dev/kvm"):
     """Require a native Linux KVM character device on which this user can create a VM."""
     if "microsoft" in platform.release().lower():
         raise UnsupportedPlatform("WSL is outside the simulator's supported KVM hosts")
+    stage = "open"
     try:
         fd = os.open(device, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
         try:
+            stage = "api"
             if not stat.S_ISCHR(os.fstat(fd).st_mode) or fcntl.ioctl(fd, 0xAE00) != 12:
                 raise UnsupportedPlatform("Expected the /dev/kvm character device with API version 12")
+            stage = "create_vm"
             os.close(fcntl.ioctl(fd, 0xAE01, 0))  # KVM_CREATE_VM
         finally:
             os.close(fd)
     except OSError as exc:
-        raise UnsupportedPlatform("Hardware KVM VM creation is unavailable; TCG is not permitted") from exc
+        raise KvmProbeError(stage, exc.errno) from exc

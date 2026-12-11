@@ -59,6 +59,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             acl qemu-system-x86 qemu-utils ovmf xorriso libarchive-tools
+          sudo udevadm settle --timeout=30
           sudo setfacl -m "u:$(id -u):rw" /dev/kvm
           archive="$EVIDENCE/lima.tar.gz"
           curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$archive" \
@@ -91,6 +92,11 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            test -c /dev/kvm
+            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+            echo 'Restored runner access to /dev/kvm.'
+          fi
           status=0
           tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" run seed-deploy \
             --source "$GITHUB_WORKSPACE" --min-disk-gib 55 --min-ram-gib 15 >"$EVIDENCE/scenario.log" 2>&1 || status=$?

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import sys
+import errno
 import unittest
 from unittest import mock
 
@@ -27,9 +28,10 @@ class NativeGuestTests(unittest.TestCase):
         with (mock.patch("host_platform.os.open", return_value=3),
               mock.patch("host_platform.os.close") as close,
               mock.patch("host_platform.os.fstat", return_value=mock.Mock(st_mode=0o20660)),
-              mock.patch("host_platform.fcntl.ioctl", side_effect=[12, OSError()])):
-            with self.assertRaisesRegex(host_platform.UnsupportedPlatform, "TCG is not permitted"):
+              mock.patch("host_platform.fcntl.ioctl", side_effect=[12, OSError(errno.ENODEV, "unavailable")])):
+            with self.assertRaisesRegex(host_platform.KvmProbeError, "TCG is not permitted") as error:
                 host_platform.require_kvm()
+            self.assertEqual(("create_vm", errno.ENODEV), (error.exception.stage, error.exception.errno))
             close.assert_called_once_with(3)
 
     def test_qemu_requires_kvm_and_refuses_software_fallback(self):
