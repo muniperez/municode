@@ -1,9 +1,9 @@
-# Experimental Mac Lima driver
+# Experimental Lima driver
 
 This synthetic-only foundation (ported from Selfrun; see [README](README.md))
 is not a provider qualification or a Municode seed/deploy test. It implements
-the `driver.py` create/inspect/delete contract for fresh Ubuntu 24.04 ARM64
-VMs. The standalone Hetzner CLI still uses the fake driver.
+the `driver.py` create/inspect/delete contract for fresh Ubuntu 24.04 guests.
+The standalone Hetzner CLI still uses the fake driver.
 
 ## Requirements and bounds
 
@@ -14,8 +14,9 @@ VMs. The standalone Hetzner CLI still uses the fake driver.
   the installed executable separately.
 - A pinned `ubuntu-24.04-server-cloudimg-arm64.img` from Ubuntu, SHA-256
   `50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e`.
-  Lima verifies the digest. An isolated run can download it again into its
-  run-private cache.
+  The owner-scoped Mac cache downloads and verifies the image, then each run
+  verifies an independent copy. Lima also verifies the pinned digest. See
+  [cache status and prune](../../docs/local-e2e.md#run-a-scenario).
 - The **main owning checkout**, with an existing git-ignored
   `.local/artifacts/`. A unique one-character `LIMA_HOME` is created directly
   beneath it. The network name is one character and instances are five bytes;
@@ -28,7 +29,7 @@ VMs. The standalone Hetzner CLI still uses the fake driver.
   40 GiB, so it needs at least 45 GiB free even if a smaller smoke VM fits.
   No shared Docker state is pruned.
 
-The driver uses `vz` and a run-owned named `user-v2` network, with no host mounts,
+The Mac driver uses `vz` and a run-owned named `user-v2` network, with no host mounts,
 host-wide configuration, host sudo, host SSH-key loading, or agent forwarding.
 It obtains the actual address from the guest rather than synthesizing one,
 and rejects ambiguous or duplicate active addresses. The Mac cannot assume
@@ -39,6 +40,17 @@ Lima derives the user-v2 NIC MAC from the instance name and ignores
 retained Primary IP is therefore recreated by reusing the original instance
 name, and the driver fails the create (`address_unavailable`) if the guest
 does not come back on the same address. Power cycles keep the address.
+
+### Linux x86-64 with hardware KVM
+
+The Linux `seed-deploy` tier uses Lima `qemu`, native `linux/amd64` guests,
+the `cx23` fixture, and the pinned Ubuntu amd64 cloud image (SHA-256
+`04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94`).
+Lima verifies the remote image in the run-private cache. No shared image
+cache is used. Linux uses `xorriso` for the NoCloud ISO. The driver checks
+KVM VM creation before boot; a run-owned launcher refuses QEMU guests not
+configured for KVM only, and the driver also checks the running QEMU process's
+KVM VM descriptor. See [Linux setup](../../docs/local-e2e.md#prepare-linux-x86-64).
 
 ## Bootstrap and trust
 

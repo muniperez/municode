@@ -261,7 +261,7 @@ def main():
     report = {"revision": revision, "worktree_dirty": dirty, "lima": "2.3.0",
               "lima_sha256": lima_seed.digest(lima_binary) if lima_binary else None,
               "python": platform.python_version(), "macos": platform.mac_ver()[0],
-              "architecture": platform.machine(), "image_sha256": lima_driver.IMAGE_SHA256,
+              "architecture": platform.machine(), "image_sha256": lima_driver.host_platform.MAC.image_sha256,
               "harness": args.harness, "emulator": args.emulator, "scenarios": []}
     run = None
     other = None

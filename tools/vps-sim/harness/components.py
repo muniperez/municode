@@ -11,7 +11,7 @@ Each seam is a small, explicit entry point. A missing component fails with
 | Lima VM driver | #359 | `lima_driver.create_run_driver(context) -> driver.VmDriver` |
 | Runner VM | #359 | `lima_driver.start_runner(context, runner_cli, emulator_url) -> Runner` |
 | DNS/ACME | #359 | `dns-acme/seam.py: start_for_run(context) -> handle with close()` |
-| Runner CLI | #360 | `--runner-cli PATH`: Linux ARM64 Seed CLI built with EnableVpsSimulator=true |
+| Runner CLI | #360 | `--runner-cli PATH`: native Linux Seed CLI built with EnableVpsSimulator=true |
 | API/worker routing | #362 | packaged emulator routing for the control plane |
 """
 
@@ -99,7 +99,7 @@ def missing(seams: Sequence[Seam], tools_dir: Optional[str] = None, runner_cli: 
         except ComponentUnavailable as error:
             gaps.append((error.what, seam.issue))
     if needs_cli and not (runner_cli and os.path.isfile(runner_cli)):
-        gaps.append(("simulator-enabled Linux ARM64 runner CLI (--runner-cli)", RUNNER_CLI))
+        gaps.append(("simulator-enabled native Linux runner CLI (--runner-cli)", RUNNER_CLI))
     if needs_routing:
         # No harness-visible switch exists yet for routing the packaged API and
         # worker to the emulator.

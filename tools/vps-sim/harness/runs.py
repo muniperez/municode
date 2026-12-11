@@ -292,7 +292,7 @@ class RunStore:
         require_ignored(self.host, self.checkout, os.path.join(".local", "artifacts", "x"))
         _, planned = sockets.planned_socket_paths(self.checkout.artifacts)
         if any(not p.ok for p in planned):
-            raise RunError("LIMA_HOME socket paths exceed the macOS limit; run `vps-sim doctor`")
+            raise RunError("LIMA_HOME socket paths exceed the simulator limit; run `vps-sim doctor`")
         candidates = list(SLOT_ALPHABET)
         secrets.SystemRandom().shuffle(candidates)
         for slot in candidates:

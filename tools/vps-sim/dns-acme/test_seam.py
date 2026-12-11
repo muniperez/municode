@@ -73,6 +73,7 @@ class Registry:
 class FakeRun:
     def __init__(self, home):
         self.home = Path(home)
+        self.guest = types.SimpleNamespace(oci_arch="arm64")
         self.network = "n"
         self.subnet = ipaddress.ip_network("192.168.167.0/24")
         self.test_resolver = None
