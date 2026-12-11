@@ -29,6 +29,14 @@ from hetzner import ApiError, HetznerSimulator
 from harness.components import RunContext
 from harness.runs import RunError
 
+
+def fake_base_image(_run):
+    return {"location": driver.IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + driver.IMAGE_SHA256}
+
+
+real_base_image = driver.LimaRun._base_image
+
+
 # Synthetic self-signed public certificate (CN "Municode VPS simulator synthetic test root");
 # its private key was discarded at generation and is not needed.
 TEST_CA_PEM = b"""\
@@ -263,12 +271,35 @@ class LimaDriverTests(unittest.TestCase):
         context.enter_context(mock.patch.object(driver.platform, "machine", return_value="arm64"))
         context.enter_context(mock.patch.object(driver.platform, "mac_ver", return_value=("13.0", ("", "", ""), "")))
         context.enter_context(mock.patch.object(driver, "_host_tools_available", return_value=True))
+        context.enter_context(mock.patch.object(driver.LimaRun, "_base_image", fake_base_image))
         context.enter_context(mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=100 * driver.GIB)))
         context.enter_context(mock.patch.object(driver, "check_socket_paths"))
         self.addCleanup(context.close)
 
     def new(self):
         return driver.LimaRun.new(self.root, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+
+    def test_base_image_is_reused_privately_and_survives_teardown_only_in_cache(self):
+        blob = b"small synthetic image"
+        digest = hashlib.sha256(blob).hexdigest()
+        fetch = mock.Mock(side_effect=lambda _: io.BytesIO(blob))
+        cache = driver.image_cache.ImageCache(self.root / ".local" / "artifacts", fetch=fetch)
+        first = self.new()
+        with (mock.patch.object(driver, "IMAGE_SHA256", digest),
+              mock.patch.object(driver.image_cache, "ImageCache", return_value=cache)):
+            image = real_base_image(first)
+            self.assertEqual(image, real_base_image(first))
+            self.assertEqual(["miss", "run"], [item["source"] for item in first.image_preparations()])
+            first.close()
+            self.assertFalse(Path(image["location"]).exists())
+            second = self.new()
+            warm = real_base_image(second)
+            self.assertEqual("hit", second.image_preparations()[0]["source"])
+            self.assertEqual("sha256:" + digest, warm["digest"])
+            self.assertEqual(blob, Path(warm["location"]).read_bytes())
+            second.close()
+        fetch.assert_called_once()
+        self.assertTrue(cache.status()[0]["verified"])
 
     def harness_context(self, slot="7"):
         artifacts = self.root / ".local" / "artifacts"
@@ -1867,7 +1898,7 @@ import json
 from unittest import mock
 
 import lima_driver as driver
-from test_lima_driver import FakeEnrollment, FakeRunner
+from test_lima_driver import FakeEnrollment, FakeRunner, fake_base_image
 
 runner = FakeRunner()
 with open({leases!r}) as source:
@@ -1877,6 +1908,7 @@ for target, name, value in ((driver.platform, "system", "Darwin"), (driver.platf
                             (driver.platform, "mac_ver", ("13.0", ("", "", ""), ""))):
     mock.patch.object(target, name, return_value=value).start()
 mock.patch.object(driver, "_host_tools_available", return_value=True).start()
+mock.patch.object(driver.LimaRun, "_base_image", fake_base_image).start()
 mock.patch.object(driver, "check_socket_paths").start()
 mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=100 * driver.GIB)).start()
 driver.LimaRun.attach_delegated.__func__.__kwdefaults__["enroller_factory"] = FakeEnrollment

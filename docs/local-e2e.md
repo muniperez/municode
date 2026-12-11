@@ -110,8 +110,22 @@ image SHA-256, unsupported behavior, and the label **local-e2e, not provider
 qualification**. Do not put credentials, setup tokens, private keys or
 bearer URLs in evidence.
 
-Lima gives first-time VM creation up to 15 minutes to fetch and verify its
-image. On Lima create/start failure, owner-only raw `ha.stderr.log`, tails from
+On Mac, the pinned Ubuntu ARM64 base image is shared between runs in the owning
+checkout's ignored `.local/artifacts/vps-sim-cache/`. Cache operations are
+serialized; only SHA-256-verified downloads are published. A digest mismatch
+in a cached image triggers a verified re-download. Each run uses its own
+verified copy, and Lima verifies its pinned digest too. Guest disks and
+credentials are never cached. The scenario report's
+`meta.base_image_preparations` records the duration and source (`miss`, `hit`,
+`repaired` or verified `run` reuse) for each base-image preparation.
+
+Teardown preserves the cache. Use `vps-sim --checkout "$PWD" cache status` to
+check each entry's digest and size, and `vps-sim --checkout "$PWD" cache prune`
+to explicitly clear the cache for that owning checkout. Prune does not touch
+run copies or Docker state.
+
+Lima gives VM creation up to 15 minutes to prepare its disk. On Lima
+create/start failure, owner-only raw `ha.stderr.log`, tails from
 `serial*.log` files and the corresponding `limactl create` or `limactl start`
 stderr are kept separately in the run artifact directory. If post-start guest
 inspection fails, a summary of cloud-init status and a sanitized schema

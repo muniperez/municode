@@ -26,6 +26,7 @@ import time
 from urllib.parse import urlsplit
 
 import driver as vm_contract
+import image_cache
 import lima_seed
 
 
@@ -123,6 +124,8 @@ def _create_failure_type(error):
         return "lima_address_unavailable"
     if any(isinstance(item, SnapshotUnavailable) for item in chain):
         return "lima_snapshot_unavailable"
+    if any(isinstance(item, image_cache.ImageCacheError) for item in chain):
+        return "base_image_unavailable"
     if any(isinstance(item, OwnershipError) for item in chain):
         return "lima_ownership"
     if any(isinstance(item, UnsupportedFeature) for item in chain):
@@ -876,7 +879,8 @@ class LimaRun:
             raise OwnershipError("Run directory identity changed")
         if _read_json(self.home / ".owner.json") != self.owner:
             raise OwnershipError("Run ownership does not match")
-        if any((self.home / name).is_symlink() for name in (".s", "_home", "_tmp", "_cache", "_bin", "_config", "_networks")):
+        if any((self.home / name).is_symlink() for name in (
+                ".s", "_home", "_tmp", "_cache", "_bin", "_config", "_networks", "_images")):
             raise OwnershipError("Run state contains an unsafe symlink")
         _private_directory(self.home / ".s")
 
@@ -1332,10 +1336,51 @@ class LimaRun:
             path.unlink()
         _write_json(path, {"version": 1, "instance": instance})
 
+    def image_preparations(self):
+        """Timings are run-owned and visible to both the harness and delegated emulator."""
+        self._check_owner()
+        path = self.home / "_images" / "preparations.json"
+        try:
+            return _read_json(path)
+        except OwnershipError as error:
+            if isinstance(error.__cause__, FileNotFoundError):
+                return []
+            raise
+
+    def _clone_image(self, source, destination):
+        try:
+            self.runner.run(["/bin/cp", "-c", str(source), str(destination)], env=self._env(),
+                            cwd=str(self.home), timeout=600)
+        except (ProcessFailed, ProcessStartFailed):
+            destination.unlink(missing_ok=True)
+            image_cache.copy_private(source, destination)
+
+    def _base_image(self):
+        started = time.monotonic()
+        directory = self._private_subdirectory("_images")
+        local = directory / ("sha256-" + IMAGE_SHA256 + ".img")
+        cache = image_cache.ImageCache(self.home.parent, clone=self._clone_image)
+        try:
+            if os.path.lexists(local):
+                if image_cache.file_sha256(local) != IMAGE_SHA256:
+                    raise image_cache.ImageCacheError("Run image does not match the pinned SHA-256")
+                source = "run"
+            else:
+                self.runner.run(["git", "-C", str(self.root), "check-ignore", "-q", "--",
+                                 ".local/artifacts/" + image_cache.DIRECTORY + "/x"], env=self._env())
+                source = cache.materialize(IMAGE_URL, IMAGE_SHA256, local)
+        except (image_cache.ImageCacheError, OSError) as exc:
+            raise DriverError("The pinned Mac base image could not be prepared") from exc
+        preparations = self.image_preparations()
+        preparations.append({"source": source, "seconds": round(time.monotonic() - started, 3)})
+        lima_seed.atomic_write(directory / "preparations.json", json.dumps(preparations).encode("utf-8"))
+        return {"location": str(local), "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}
+
     def _lifecycle_inputs(self, states, snapshot_id, ipv4, disk_gib):
         """Resolve the root image and, for a retained IPv4, the instance name that leased it."""
-        image = {"location": IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}
-        if snapshot_id is not None:
+        if snapshot_id is None:
+            image = self._base_image()
+        else:
             disk, record = self._snapshot_paths(snapshot_id)
             if not disk.is_file() or disk.is_symlink() or not record.is_file():
                 raise SnapshotUnavailable("Snapshot is not owned by this run")

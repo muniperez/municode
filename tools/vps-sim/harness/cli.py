@@ -2,14 +2,17 @@
 """`vps-sim` command line."""
 
 import argparse
+import json
 import os
 import signal
 import sys
 import threading
 from typing import List, Optional
 
+import image_cache
+
 from . import components, doctor
-from .checkout import CheckoutError, resolve_checkout
+from .checkout import CheckoutError, require_ignored, resolve_checkout
 from .runs import HOLDABLE, RunError, RunStore, child_env, validate_run_id, LOG
 from .sanitize import RunLog
 from .system import Host
@@ -55,6 +58,20 @@ def cmd_doctor(host: Host, args) -> int:
     report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
     print(report.to_json() if args.json else report.render())
     return EXIT_FAILED if report.failed else EXIT_OK
+
+
+def cmd_cache(host: Host, args) -> int:
+    if (host.system(), host.machine()) != ("Darwin", "arm64"):
+        raise RunError("The shared base-image cache is only used on Apple Silicon Macs")
+    checkout = resolve_checkout(host, args.checkout or _default_checkout(host))
+    require_ignored(host, checkout, ".local/artifacts/" + image_cache.DIRECTORY + "/x")
+    cache = image_cache.ImageCache(checkout.artifacts)
+    try:
+        result = {"entries": cache.status()} if args.cache_action == "status" else {"removed": cache.prune()}
+    except (OSError, image_cache.ImageCacheError) as error:
+        raise RunError("Cannot access the verified base-image cache: {}".format(error)) from error
+    print(json.dumps(result, sort_keys=True))
+    return EXIT_OK
 
 
 def _context(store: RunStore, manifest, log: RunLog) -> components.RunContext:
@@ -224,6 +241,12 @@ def _run_scenario(host: Host, args, module) -> int:
         result = framework.run_scenario(scenario, state, log=log, evidence_path=evidence, meta=meta, until=args.until)
     finally:
         try:
+            run = getattr(getattr(state, "driver", None), "run", None)
+            if hasattr(run, "image_preparations"):
+                meta["base_image_preparations"] = run.image_preparations()
+        except (RuntimeError, OSError, ValueError):
+            log("could not read run image preparation evidence")
+        try:
             with store.cleanup_guard(manifest["run_id"]):
                 failures = state.closers.close_all(log, keep=bool(args.keep))
                 if args.keep:
@@ -242,8 +265,10 @@ def _run_scenario(host: Host, args, module) -> int:
             framework.final_evidence(evidence, result, meta)
     print(framework.render(result))
     print("evidence: {}".format(evidence))
+    if not teardown["ok"]:
+        return EXIT_TEARDOWN
     if result.status == framework.FAILED:
-        return EXIT_TEARDOWN if not teardown["ok"] else EXIT_FAILED
+        return EXIT_FAILED
     return EXIT_NOT_IMPLEMENTED if result.status == framework.BLOCKED else EXIT_OK
 
 
@@ -331,6 +356,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     thresholds(p)
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("cache", help="inspect or prune the Mac owner's verified base-image cache")
+    p.add_argument("cache_action", choices=("status", "prune"))
+    p.set_defaults(func=cmd_cache)
 
     p = sub.add_parser("up", help="create an isolated run and start the simulator")
     p.add_argument("--isolation-only", action="store_true",
