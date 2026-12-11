@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MPL-2.0
 """Isolated, pinned test DNS + Pebble ACME fixture for the local VPS simulator (test-only).
 
-Every Docker resource carries this run's unique label and is created on --internal
-networks without published ports. Pebble's management API listens only on a
-separate management network; its issuing root is fetched over HTTPS verified
+Every Docker container and network carries this run's unique label. Containers
+use --internal networks without published ports. Pebble's management API listens
+only on a separate network; its issuing root is fetched over HTTPS verified
 against this run's directory CA and is bound to the exact Pebble container start.
 """
 
@@ -24,6 +24,10 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "packaging/bundle"))
+from verify_bundle import (SIMULATOR_ACME_EMAIL, SIMULATOR_API_ACME_EMAIL,
+                           render_test_acme_caddyfile)
+
 PEBBLE_IMAGE = "ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef"
 PYTHON_IMAGE = "docker.io/library/python@sha256:1e1f6334529d1fb26a2ef619d7cffb30a7c7d7cc1cc7338ebee283a58d1aeaca"
 LABEL = "com.municode.vps-sim.dns-acme.run"
@@ -273,10 +277,8 @@ def down(state):
 
 
 def test_acme_caddyfile(caddyfile, directory, ca_path):
-    """Add the test ACME issuer to the packaged Caddyfile's global options, as the simulator install overlay does."""
-    require(caddyfile.startswith(b"{\n") and b"acme_ca" not in caddyfile,
-            "Packaged Caddy global options changed; review the test ACME overlay.")
-    return b"{\n\tacme_ca " + directory.encode() + b"\n\tacme_ca_root " + ca_path.encode() + b"\n" + caddyfile[2:]
+    """Use exactly the same test issuer and account isolation as the simulator install."""
+    return render_test_acme_caddyfile(caddyfile.decode(), directory, ca_path).encode()
 
 
 def selftest(state_root):
@@ -307,7 +309,7 @@ def selftest(state_root):
         caddyfile = test_acme_caddyfile((ROOT / "packaging/bundle/Caddyfile").read_bytes(),
                                         options.test_acme_directory, CADDY_TEST_ACME_PATH)
         caddy_dir = run.state / "caddy"
-        for directory in (caddy_dir, caddy_dir / "data", caddy_dir / "config", caddy_dir / "dashboard"):
+        for directory in (caddy_dir, caddy_dir / "dashboard"):
             directory.mkdir(mode=0o700, exist_ok=True)
         (caddy_dir / "Caddyfile").write_bytes(caddyfile)
         (caddy_dir / "dashboard" / "index.html").write_bytes(b"<!doctype html><title>vps-sim fixture</title>\n")
@@ -325,18 +327,23 @@ def selftest(state_root):
                                 "caddy", "adapt", "--config", "/etc/caddy/Caddyfile", detach=False)
         run.meta["containers"].remove(run.name("caddy-adapt"))
         policies = json.loads(adapted.stdout)["apps"]["tls"]["automation"]["policies"]
-        issuers = [issuer for policy in policies for issuer in policy["issuers"]]
-        check("adapted Caddy uses only the test ACME issuer (no public CA fallback)",
-              issuers and all(issuer == {"module": "acme", "ca": options.test_acme_directory,
-                                         "trusted_roots_pem_files": [CADDY_TEST_ACME_PATH]} for issuer in issuers)
-              and sorted(subject for policy in policies for subject in policy.get("subjects", [])) == [api, console],
-              issuers)
+        expected = {(api,): (False, SIMULATOR_API_ACME_EMAIL),
+                    (console,): (False, SIMULATOR_ACME_EMAIL),
+                    (): (True, SIMULATOR_ACME_EMAIL)}
+        by_subjects = {tuple(policy.get("subjects", [])): policy for policy in policies}
+        check("adapted Caddy keeps one test issuer per policy and separates startup accounts",
+              len(policies) == len(expected) and by_subjects.keys() == expected.keys() and all(
+                  by_subjects[subjects].get("on_demand", False) == on_demand
+                  and by_subjects[subjects]["issuers"] == [{
+                      "module": "acme", "ca": options.test_acme_directory,
+                      "trusted_roots_pem_files": [CADDY_TEST_ACME_PATH], "email": email,
+                  }] for subjects, (on_demand, email) in expected.items()))
 
         run.container("backend", "--network", acme_network, "--network-alias", "api", "--network-alias", "dashboard",
                       "-v", f"{HERE / 'probe.py'}:/fixture/probe.py:ro", PYTHON_IMAGE,
                       "python", "-B", "/fixture/probe.py", "backend")
         run.container("caddy", "--network", acme_network, "--ip", caddy_ip, "--dns", run.meta["dnsIp"], *caddy_mounts,
-                      "-v", f"{caddy_dir / 'data'}:/data", "-v", f"{caddy_dir / 'config'}:/config",
+                      "--mount", "type=volume,destination=/data", "--mount", "type=volume,destination=/config",
                       caddy_image, "caddy", "run", "--config", "/etc/caddy/Caddyfile")
         trust = ["-v", f"{run.state / 'issuer-root.pem'}:/trust/issuer-root.pem:ro"]
         for url in (f"https://{api}/api/instance", f"https://{console}/"):
