@@ -58,9 +58,16 @@ jobs:
           fi
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            acl qemu-system-x86 qemu-utils ovmf xorriso libarchive-tools
+            qemu-system-x86 qemu-utils ovmf xorriso libarchive-tools
+          # Keep access across device events without making KVM world writable.
+          sudo install -d /run/udev/rules.d
+          printf '%s\n' 'SUBSYSTEM=="misc", KERNEL=="kvm", GROUP:="kvm", MODE:="0660"' \
+            | sudo tee /run/udev/rules.d/99-municode-vps-sim-kvm.rules >/dev/null
+          sudo usermod -aG kvm "$(id -un)"
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --action=change --subsystem-match=misc --sysname-match=kvm
           sudo udevadm settle --timeout=30
-          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+          test "$(stat -c '%G %a' /dev/kvm)" = 'kvm 660'
           archive="$EVIDENCE/lima.tar.gz"
           curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$archive" \
             "https://github.com/lima-vm/lima/releases/download/v${LIMA_VERSION}/lima-${LIMA_VERSION}-Linux-x86_64.tar.gz"
@@ -79,8 +86,8 @@ jobs:
             echo "::error::A Lima or QEMU process is already running."
             exit 1
           fi
-          if ! tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" doctor \
-            --min-disk-gib 55 --min-ram-gib 15 >"$EVIDENCE/doctor.log" 2>&1; then
+          if ! sg kvm -c 'exec tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" doctor \
+            --min-disk-gib 55 --min-ram-gib 15' >"$EVIDENCE/doctor.log" 2>&1; then
             echo "::error::Simulator preflight failed (KVM, tools, disk, RAM or checkout)."
             exit 1
           fi
@@ -92,14 +99,9 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            test -c /dev/kvm
-            sudo setfacl -m "u:$(id -u):rw" /dev/kvm
-            echo 'Restored runner access to /dev/kvm.'
-          fi
           status=0
-          tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" run seed-deploy \
-            --source "$GITHUB_WORKSPACE" --min-disk-gib 55 --min-ram-gib 15 >"$EVIDENCE/scenario.log" 2>&1 || status=$?
+          sg kvm -c 'exec tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" run seed-deploy \
+            --source "$GITHUB_WORKSPACE" --min-disk-gib 55 --min-ram-gib 15' >"$EVIDENCE/scenario.log" 2>&1 || status=$?
           echo "exit_code=$status" >>"$GITHUB_OUTPUT"
           if [[ "$status" != 0 ]]; then
             echo "::error::Seed scenario or teardown failed. See the allowlisted evidence artifact."
