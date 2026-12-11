@@ -99,6 +99,11 @@ tools/vps-sim/vps-sim --checkout "$PWD" run seed-deploy --source "$PWD" --min-ra
 Only `seed-deploy` is supported on Linux in this tier; APFS registry storage,
 snapshots and workspace scenarios stay Mac-only.
 
+The hosted Linux workflow uploads only the allowlisted `evidence.json`, not
+its private scenario and cleanup logs. If a run fails before creating a
+manifest, the evidence records the exit code and any recognized startup
+phase and failure category. Missing scenario or teardown proof fails the job.
+
 ## Run a scenario
 
 For the seed/deploy flow, from the repository root:

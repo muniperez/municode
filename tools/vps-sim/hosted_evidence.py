@@ -10,6 +10,7 @@ import re
 import sys
 
 from host_platform import LINUX
+from harness import startup_diagnostics
 from scenarios.seed_deploy import STEPS
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -25,6 +26,28 @@ def _digest(value):
 
 def _seconds(value):
     return value if type(value) in (float, int) and 0 <= value <= 86400 else None
+
+
+def startup_failure(revision, exit_code, manifest_count, log_path, cleanup_ok):
+    startup = None
+    try:
+        with log_path.open("rb") as log:
+            log.seek(max(0, log_path.stat().st_size - 65536))
+            for line in log.read(65536).decode("utf-8", "replace").splitlines():
+                startup = startup_diagnostics.decode(line) or startup
+    except OSError:
+        pass
+    return {
+        "scenario": "seed-deploy",
+        "qualification": "local-e2e, not provider qualification",
+        "expected_revision": revision if SHA.fullmatch(revision) else None,
+        "status": "failed",
+        "scenario_exit": exit_code if 0 <= exit_code <= 255 else None,
+        "manifest_count": manifest_count,
+        "manifest_status": "missing" if manifest_count == 0 else "unavailable",
+        "startup": startup,
+        "cleanup_verified": cleanup_ok,
+    }
 
 
 def summarize(report, manifest, artifacts, run_id, revision):
@@ -78,22 +101,32 @@ def summarize(report, manifest, artifacts, run_id, revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, required=True)
-    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--run-id")
     parser.add_argument("--revision", required=True)
+    parser.add_argument("--scenario-exit", type=int, required=True)
+    parser.add_argument("--startup-log", type=Path, required=True)
+    parser.add_argument("--manifest-count", type=int, required=True)
+    parser.add_argument("--cleanup-ok", action="store_true")
     args = parser.parse_args()
-    if not re.fullmatch(r"[0-9a-f]{6}", args.run_id):
-        sys.exit("Invalid hosted run ID")
-    artifacts = args.checkout.resolve() / ".local" / "artifacts"
-    run = artifacts / "vps-sim" / args.run_id
+    output = None
     try:
-        manifest = json.loads((run / "manifest.json").read_text())
-        report_path = run / "scenario-seed-deploy.json"
-        report = json.loads(report_path.read_text()) if report_path.is_file() else {}
-        output = summarize(report, manifest, artifacts, args.run_id, args.revision)
-    except (OSError, KeyError, TypeError, ValueError):
-        sys.exit("Hosted scenario evidence is unavailable or invalid")
+        if args.manifest_count == 1 and args.run_id and re.fullmatch(r"[0-9a-f]{6}", args.run_id):
+            artifacts = args.checkout.resolve() / ".local" / "artifacts"
+            run = artifacts / "vps-sim" / args.run_id
+            manifest = json.loads((run / "manifest.json").read_text())
+            report_path = run / "scenario-seed-deploy.json"
+            report = json.loads(report_path.read_text()) if report_path.is_file() else {}
+            output = summarize(report, manifest, artifacts, args.run_id, args.revision)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError):
+        pass
+    if output is None:
+        print(json.dumps(startup_failure(args.revision, args.scenario_exit, args.manifest_count,
+                                         args.startup_log, args.cleanup_ok), indent=2, sort_keys=True))
+        return 1
+    output["scenario_exit"] = args.scenario_exit if 0 <= args.scenario_exit <= 255 else None
+    output["checks"]["teardown"] &= args.cleanup_ok
     print(json.dumps(output, indent=2, sort_keys=True))
-    return 0 if (output["status"] == "passed" and set(output["steps"]) == STEP_NAMES
+    return 0 if (args.scenario_exit == 0 and output["status"] == "passed" and set(output["steps"]) == STEP_NAMES
                  and all(row["status"] == "passed" for row in output["steps"].values())
                  and all(output["checks"].values())) else 1
 

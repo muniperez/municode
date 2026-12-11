@@ -1,13 +1,40 @@
 # SPDX-License-Identifier: MPL-2.0
+import contextlib
+import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 import hosted_evidence
 from host_platform import LINUX
 
 
 class HostedEvidenceTests(unittest.TestCase):
+    def test_without_manifest_the_collector_fails_and_exports_only_bounded_startup_proof(self):
+        artifacts = Path(__file__).resolve().parents[3] / ".local" / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=artifacts) as directory:
+            log = Path(directory) / "scenario.log"
+            log.write_text('VPS_SIM_STARTUP {"phase":"preflight","category":"failed_checks","checks":["ram"]}\n'
+                           + "x" * 66000 + "\n"
+                           + 'VPS_SIM_STARTUP {"phase":"run_allocation","category":"os_error","errno":"ENOSPC",'
+                           '"path":"do-not-export"}\n'
+                           + 'VPS_SIM_STARTUP {"phase":"do-not-export","category":"run_error"}\n'
+                           + 'raw exception including do-not-export\n')
+            argv = ["hosted_evidence", "--checkout", directory, "--revision", "a" * 40,
+                    "--manifest-count", "0", "--scenario-exit", "1", "--startup-log", str(log)]
+            with mock.patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                status = hosted_evidence.main()
+        self.assertEqual(1, status)
+        output = json.loads(stdout.getvalue())
+        self.assertEqual("missing", output["manifest_status"])
+        self.assertEqual(1, output["scenario_exit"])
+        self.assertFalse(output["cleanup_verified"])
+        self.assertEqual({"phase": "run_allocation", "category": "os_error", "errno": "ENOSPC"}, output["startup"])
+        self.assertNotIn("do-not-export", stdout.getvalue())
+
     def test_only_allowlisted_proof_is_exported_and_missing_kvm_or_cleanup_is_detected(self):
         artifacts = Path(__file__).resolve().parents[3] / ".local" / "artifacts"
         revision = "a" * 40

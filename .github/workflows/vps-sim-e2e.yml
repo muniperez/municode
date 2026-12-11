@@ -86,40 +86,54 @@ jobs:
           df -h .
 
       - name: Run exact-revision seed-deploy
+        id: scenario
         timeout-minutes: 55
         run: |
           set -euo pipefail
           umask 077
-          if ! tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" run seed-deploy \
-            --source "$GITHUB_WORKSPACE" --min-disk-gib 55 --min-ram-gib 15 >"$EVIDENCE/scenario.log" 2>&1; then
+          status=0
+          tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" run seed-deploy \
+            --source "$GITHUB_WORKSPACE" --min-disk-gib 55 --min-ram-gib 15 >"$EVIDENCE/scenario.log" 2>&1 || status=$?
+          echo "exit_code=$status" >>"$GITHUB_OUTPUT"
+          if [[ "$status" != 0 ]]; then
             echo "::error::Seed scenario or teardown failed. See the allowlisted evidence artifact."
-            exit 1
+            exit "$status"
           fi
 
       - name: Verify scoped cleanup and collect evidence
         if: ${{ always() && steps.preflight.outcome == 'success' }}
+        env:
+          SCENARIO_EXIT: ${{ steps.scenario.outputs.exit_code || '-1' }}
         run: |
           set -euo pipefail
           umask 077
           shopt -s nullglob
           manifests=(.local/artifacts/vps-sim/*/manifest.json)
-          if [[ ${#manifests[@]} -ne 1 ]]; then
+          cleanup=1
+          run_args=()
+          if [[ ${#manifests[@]} == 1 ]]; then
+            run_dir=$(dirname "${manifests[0]}")
+            run_id=${run_dir##*/}
+            if [[ "$run_id" =~ ^[0-9a-f]{6}$ ]]; then
+              run_args=(--run-id "$run_id")
+              cleanup=0
+              tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" down --run-id "$run_id" \
+                >"$EVIDENCE/cleanup.log" 2>&1 || cleanup=$?
+            fi
+          else
             echo "::error::Expected exactly one run manifest on the fresh runner."
-            exit 1
           fi
-          run_dir=$(dirname "${manifests[0]}")
-          run_id=${run_dir##*/}
-          [[ "$run_id" =~ ^[0-9a-f]{6}$ ]]
-          cleanup=0
-          tools/vps-sim/vps-sim --checkout "$GITHUB_WORKSPACE" down --run-id "$run_id" \
-            >"$EVIDENCE/cleanup.log" 2>&1 || cleanup=$?
           if pgrep -x 'limactl|qemu-system-x86' >/dev/null; then
             echo "::error::A Lima or QEMU process remains after scoped teardown."
             cleanup=1
           fi
+          if [[ "$cleanup" == 0 ]]; then
+            run_args+=(--cleanup-ok)
+          fi
           proof=0
           python3.13 -B tools/vps-sim/hosted_evidence.py --checkout "$GITHUB_WORKSPACE" \
-            --run-id "$run_id" --revision "$GITHUB_SHA" >"$EVIDENCE/evidence.json" || proof=$?
+            --revision "$GITHUB_SHA" --manifest-count "${#manifests[@]}" --scenario-exit "$SCENARIO_EXIT" \
+            --startup-log "$EVIDENCE/scenario.log" "${run_args[@]}" >"$EVIDENCE/evidence.json" || proof=$?
           if [[ -s "$EVIDENCE/evidence.json" ]]; then
             {
               echo '### Municode seed-deploy on Linux x86_64 (Lima/QEMU + KVM)'
@@ -127,13 +141,15 @@ jobs:
               cat "$EVIDENCE/evidence.json"
               echo '```'
             } >>"$GITHUB_STEP_SUMMARY"
+            cat "$EVIDENCE/evidence.json"
           fi
           [[ "$cleanup" == 0 && "$proof" == 0 ]]
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
+        if: ${{ always() && steps.preflight.outcome == 'success' }}
         with:
           name: municode-vps-sim-linux-kvm
           path: .local/artifacts/vps-sim-ci/evidence.json
-          if-no-files-found: ignore
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 14

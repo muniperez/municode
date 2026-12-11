@@ -2233,7 +2233,7 @@ class LimaSeedTests(unittest.TestCase):
         (home / "_config" / "user.pub").write_text(public_key(1))
         (home / ".owner.json").write_text(json.dumps({"run_id": self.run_id}))
         (home / self.instance_id).mkdir()
-        (home / self.instance_id / "cidata.iso").write_bytes(b"iso")
+        iso = home / self.instance_id / "cidata.iso"
         (self.state / "user-data").write_bytes(b"#cloud-config\n")
         (self.state / "ssh-keys.json").write_text("[]")
         (self.state / "test-ca.pem").write_bytes(TEST_CA_PEM)
@@ -2243,17 +2243,28 @@ class LimaSeedTests(unittest.TestCase):
             if argv[1] == "-xf":
                 for name in ("user-data", "meta-data", "boot.sh", "lima.env"):
                     (Path(argv[-1]) / name).write_bytes(b"")
-            elif argv[1] == "makehybrid":
+            elif argv[0] in ("/usr/bin/hdiutil", "/usr/bin/xorriso"):
                 seen["vendor"] = (Path(argv[-1]) / "vendor-data").read_text()
-                Path(argv[-2]).write_bytes(b"image")
-            else:
+                Path(argv[argv.index("-o") + 1]).write_bytes(b"image")
+            elif argv[1] == "-xOf":
                 return b"#cloud-config\n"
+            else:
+                self.fail("unexpected ISO tool invocation")
             return b""
 
-        with mock.patch.object(lima_seed, "_run", side_effect=fake_run):
-            lima_seed.prepare_iso(home, self.instance_id, self.state, 1234, {})
-        hook = base64.b64decode(seen["vendor"].split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
-        self.assertEqual(TEST_CA_PEM, base64.b64decode(hook.split("printf %s '")[-1].split("'")[0]))
+        for system, tool in (("Darwin", "/usr/bin/hdiutil"), ("Linux", "/usr/bin/xorriso")):
+            with (
+                self.subTest(system=system),
+                mock.patch.object(lima_seed.platform, "system", return_value=system),
+                mock.patch.object(lima_seed, "_run", side_effect=fake_run) as commands,
+            ):
+                iso.write_bytes(b"iso")
+                self.assertTrue(lima_seed.prepare_iso(home, self.instance_id, self.state, 1234, {}))
+                self.assertEqual(tool, commands.call_args_list[1].args[0][0])
+                self.assertEqual(b"image", iso.read_bytes())
+                body = seen["vendor"].split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]
+                hook = base64.b64decode(body).decode()
+                self.assertEqual(TEST_CA_PEM, base64.b64decode(hook.split("printf %s '")[-1].split("'")[0]))
 
     def test_vendor_data_routes_only_the_test_zone_when_a_resolver_is_set(self):
         plain = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1)).decode()

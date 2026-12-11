@@ -12,7 +12,7 @@ from typing import List, Optional
 import host_platform
 import image_cache
 
-from . import components, doctor
+from . import components, doctor, startup_diagnostics
 from .checkout import CheckoutError, require_ignored, resolve_checkout
 from .runs import HOLDABLE, RunError, RunStore, child_env, validate_run_id, LOG
 from .sanitize import RunLog
@@ -182,15 +182,20 @@ def _run_scenario(host: Host, args, module) -> int:
 
     if host.system() == "Linux" and args.scenario != "seed-deploy":
         raise RunError("Only seed-deploy is supported on Linux KVM")
-    report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
+    with startup_diagnostics.phase("preflight"):
+        report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
     if report.failed:
+        startup_diagnostics.emit("preflight", "failed_checks",
+                                 checks=[check.name for check in report.checks if check.status == doctor.FAIL])
         print(report.render(), file=sys.stderr)
         return EXIT_FAILED
-    scenario = module.build()
+    with startup_diagnostics.phase("scenario"):
+        scenario = module.build()
     if args.until and args.until not in [step.name for step in scenario.steps]:
         print("vps-sim: unknown step {} for {}".format(args.until, args.scenario), file=sys.stderr)
         return EXIT_USAGE
-    source = resolve_checkout(host, args.source or components.TOOLS_DIR).root
+    with startup_diagnostics.phase("source_checkout"):
+        source = resolve_checkout(host, args.source or components.TOOLS_DIR).root
     options = {}
     previous = getattr(args, "previous_source", None)
     if isinstance(previous, str) and previous:
@@ -218,8 +223,10 @@ def _run_scenario(host: Host, args, module) -> int:
             print("vps-sim: {} does not take --candidate-bundle".format(args.scenario), file=sys.stderr)
             return EXIT_USAGE
         options["candidate_bundle"] = os.path.abspath(candidate_bundle)
-    store = _store(host, args)
-    manifest = store.create(report.facts)
+    with startup_diagnostics.phase("owning_checkout"):
+        store = _store(host, args)
+    with startup_diagnostics.phase("run_allocation"):
+        manifest = store.create(report.facts)
     run_dir = manifest["run_dir"]["path"]
     log = RunLog(os.path.join(run_dir, LOG))
     store.log = log

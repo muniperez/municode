@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from support import FakeHost, scratch_dir
-from harness import cli, components
+from harness import cli, components, doctor, startup_diagnostics
 from harness.sanitize import RunLog, redact
 from harness.system import Result
 
@@ -91,6 +91,17 @@ class CliTests(unittest.TestCase):
         for value in ("invalid", "1024", "16384"):
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 cli._workspace_memory_mib(value)
+
+    def test_scenario_startup_reports_only_fixed_preflight_categories(self):
+        report = doctor.Report()
+        report.add("disk", doctor.FAIL, "private host detail")
+        report.add("docker", doctor.OK, "private host detail")
+        with mock.patch.object(doctor, "run_doctor", return_value=report), mock.patch.object(cli, "_store") as store:
+            code, err = self.run_cli("run", "seed-deploy")
+        self.assertEqual(cli.EXIT_FAILED, code)
+        store.assert_not_called()
+        collected = [row for line in err.splitlines() if (row := startup_diagnostics.decode(line))]
+        self.assertEqual([{"phase": "preflight", "category": "failed_checks", "checks": ["disk"]}], collected)
 
     def test_unknown_run_is_rejected_before_any_component(self):
         code, err = self.run_cli("shell", "--run-id", "abcdef")
