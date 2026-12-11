@@ -30,8 +30,8 @@ from harness.components import RunContext
 from harness.runs import RunError
 
 
-def fake_base_image(_run):
-    return {"location": driver.IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + driver.IMAGE_SHA256}
+def fake_base_image(run):
+    return run.guest.image
 
 
 real_base_image = driver.LimaRun._base_image
@@ -285,14 +285,15 @@ class LimaDriverTests(unittest.TestCase):
         fetch = mock.Mock(side_effect=lambda _: io.BytesIO(blob))
         cache = driver.image_cache.ImageCache(self.root / ".local" / "artifacts", fetch=fetch)
         first = self.new()
-        with (mock.patch.object(driver, "IMAGE_SHA256", digest),
-              mock.patch.object(driver.image_cache, "ImageCache", return_value=cache)):
+        with mock.patch.object(driver.image_cache, "ImageCache", return_value=cache):
+            first.guest = replace(first.guest, image_sha256=digest)
             image = real_base_image(first)
             self.assertEqual(image, real_base_image(first))
             self.assertEqual(["miss", "run"], [item["source"] for item in first.image_preparations()])
             first.close()
             self.assertFalse(Path(image["location"]).exists())
             second = self.new()
+            second.guest = replace(second.guest, image_sha256=digest)
             warm = real_base_image(second)
             self.assertEqual("hit", second.image_preparations()[0]["source"])
             self.assertEqual("sha256:" + digest, warm["digest"])
@@ -300,6 +301,21 @@ class LimaDriverTests(unittest.TestCase):
             second.close()
         fetch.assert_called_once()
         self.assertTrue(cache.status()[0]["verified"])
+
+    def test_linux_launch_uses_run_private_download_and_guard(self):
+        run = self.new()
+        run.guest = driver.host_platform.LINUX
+        with mock.patch.object(run, "_base_image") as mac_cache:
+            image, preferred = run._lifecycle_inputs([], None, None, 40)
+        mac_cache.assert_not_called()
+        self.assertIsNone(preferred)
+        self.assertEqual("x86_64", image["arch"])
+        self.assertTrue(image["location"].endswith("-amd64.img"))
+        self.assertEqual("sha256:" + run.guest.image_sha256, image["digest"])
+        env = run._env()
+        self.assertEqual(str(run.home / "_cache"), env["XDG_CACHE_HOME"])
+        self.assertEqual(str(run.home / "_bin" / "qemu-kvm"), env["QEMU_SYSTEM_X86_64"])
+        run.close()
 
     def harness_context(self, slot="7"):
         artifacts = self.root / ".local" / "artifacts"

@@ -6,6 +6,7 @@ import platform
 import shutil
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Mapping, Optional, Sequence
 
 
@@ -50,6 +51,9 @@ class Host:
 
     def mac_version(self) -> str:
         return platform.mac_ver()[0]
+
+    def linux_meminfo(self) -> str:
+        return Path("/proc/meminfo").read_text()
 
     def disk_usage(self, path: str):
         """(total, free) bytes of the volume holding path."""

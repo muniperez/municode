@@ -9,6 +9,7 @@ import sys
 import threading
 from typing import List, Optional
 
+import host_platform
 import image_cache
 
 from . import components, doctor
@@ -83,6 +84,8 @@ def _context(store: RunStore, manifest, log: RunLog) -> components.RunContext:
 
 
 def cmd_up(host: Host, args) -> int:
+    if args.registry_disk_gib and host.system() != "Darwin":
+        raise RunError("Run-scoped sparse APFS registry storage is Mac-only")
     report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
     if report.failed:
         print(report.render(), file=sys.stderr)
@@ -177,6 +180,8 @@ def _run_scenario(host: Host, args, module) -> int:
     """Create a fresh isolated run, execute the scenario, then tear down through the manifest."""
     from scenarios import framework
 
+    if host.system() == "Linux" and args.scenario != "seed-deploy":
+        raise RunError("Only seed-deploy is supported on Linux KVM")
     report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
     if report.failed:
         print(report.render(), file=sys.stderr)
@@ -242,7 +247,7 @@ def _run_scenario(host: Host, args, module) -> int:
     finally:
         try:
             run = getattr(getattr(state, "driver", None), "run", None)
-            if hasattr(run, "image_preparations"):
+            if getattr(run, "guest", None) == host_platform.MAC:
                 meta["base_image_preparations"] = run.image_preparations()
         except (RuntimeError, OSError, ValueError):
             log("could not read run image preparation evidence")
@@ -343,7 +348,7 @@ def cmd_list(host: Host, args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vps-sim", description="Local VPS simulator harness (macOS Lima/VZ).")
+    parser = argparse.ArgumentParser(prog="vps-sim", description="Local VPS simulator (macOS Lima/VZ or Linux Lima/KVM).")
     parser.add_argument("--checkout", help="owning git checkout (default: VPS_SIM_CHECKOUT or this checkout)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -364,7 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("up", help="create an isolated run and start the simulator")
     p.add_argument("--isolation-only", action="store_true",
                    help="only create the run directory, LIMA_HOME and manifest (no VMs)")
-    p.add_argument("--runner-cli", help="Linux ARM64 Seed CLI built with EnableVpsSimulator=true (#360)")
+    p.add_argument("--runner-cli", help="native Linux Seed CLI built with EnableVpsSimulator=true (#360)")
     p.add_argument("--registry-disk-gib", type=int, default=0,
                    help="mount a run-scoped sparse APFS image of this size for registry storage")
     p.add_argument("--keep-on-failure", action="store_true")
@@ -374,7 +379,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="run a scenario (registered scenarios create and remove their own run)")
     p.add_argument("scenario", choices=SCENARIOS + tuple(sorted(_scenarios())))
     p.add_argument("--run-id", help="existing run (only for `smoke`)")
-    p.add_argument("--runner-cli", help="prebuilt Linux ARM64 simulator CLI instead of building it")
+    p.add_argument("--runner-cli", help="prebuilt native Linux simulator CLI instead of building it")
     p.add_argument("--source", help="clean git checkout to build and package (default: this tool's checkout)")
     p.add_argument("--workspace-memory-mib", type=_workspace_memory_mib,
                    help="local-e2e Lima memory for cax21 workspace VMs (2048-8192 MiB); "
