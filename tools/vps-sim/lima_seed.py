@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -410,8 +411,17 @@ def _run(argv, env, cwd=None):
     return result.stdout
 
 
+def _iso_command(image, tree):
+    if platform.system() == "Linux":
+        return ["/usr/bin/xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-V", "cidata",
+                "-o", str(image), str(tree)]
+    return ["/usr/bin/hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",
+            "-iso-volume-name", "cidata", "-joliet-volume-name", "cidata",
+            "-o", str(image), str(tree)]
+
+
 def prepare_iso(home, instance, state, port, env):
-    """Replace only this instance's generated seed before its VZ driver starts."""
+    """Replace only this instance's generated seed before its VM starts."""
     home, state = Path(home), Path(state)
     instance_dir = home / instance
     iso = instance_dir / "cidata.iso"
@@ -458,11 +468,7 @@ def prepare_iso(home, instance, state, port, env):
         (extracted / "vendor-data").write_bytes(
             vendor_data(metadata["run_id"], instance, port, secret, lima_key, resolver, test_ca, login_user)
         )
-        _run([
-            "/usr/bin/hdiutil", "makehybrid", "-quiet", "-iso", "-joliet",
-            "-iso-volume-name", "cidata", "-joliet-volume-name", "cidata",
-            "-o", str(image), str(extracted),
-        ], env)
+        _run(_iso_command(image, extracted), env)
         if _run(["/usr/bin/bsdtar", "-xOf", str(image), "user-data"], env) != user_data:
             raise SeedError("NoCloud user-data verification failed")
         os.replace(str(image), str(iso))

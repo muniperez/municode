@@ -26,11 +26,12 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 REGISTRY = "https://ghcr.io"
 REPOSITORY = "letsencrypt/pebble"
-# The same multi-arch index as fixture.PEBBLE_IMAGE; the arm64 manifest and binary
-# are pinned too so a registry cannot substitute another platform.
+# The index, native manifest and binary are pinned to prevent platform substitution.
 PEBBLE_INDEX_DIGEST = "sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef"
 PEBBLE_ARM64_MANIFEST = "sha256:b6bdbaf5575c879bc962572eaa973a8d38f5bcda2629f9bc7f672fd87c45a258"
 PEBBLE_BINARY_SHA256 = "6cc3449cdf56cf4c89f548d011a601beca10d50563afc0be29487d2ccfd7f356"
+PEBBLE_AMD64_MANIFEST = "sha256:b436c398c723ca209129218e907a3c3fdcaeab71bc42e5bdef819645ad94ac37"
+PEBBLE_AMD64_BINARY_SHA256 = "8578a9b335afb8ead81b2b536116010b65f27fee2fb32dbf5288aa7e91e2d203"
 PEBBLE_BINARY_MEMBER = "app"
 INDEX_TYPES = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 MANIFEST_TYPES = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
@@ -61,10 +62,19 @@ def _http_get(url, headers):
     return data
 
 
-def fetch_pebble(directory, fetch=_http_get):
-    """Pinned linux/arm64 Pebble binary, verified at every content-addressed step."""
+def pebble_pins(arch):
+    if arch == "arm64":
+        return PEBBLE_ARM64_MANIFEST, PEBBLE_BINARY_SHA256
+    if arch == "amd64":
+        return PEBBLE_AMD64_MANIFEST, PEBBLE_AMD64_BINARY_SHA256
+    raise SeamError("No pinned Pebble binary for this architecture")
+
+
+def fetch_pebble(directory, fetch=_http_get, *, arch="arm64"):
+    """Pinned native Linux Pebble binary, verified at every content-addressed step."""
+    manifest_digest, binary_sha256 = pebble_pins(arch)
     target = Path(directory) / "pebble"
-    if target.is_file() and _sha256(target.read_bytes()) == PEBBLE_BINARY_SHA256:
+    if target.is_file() and _sha256(target.read_bytes()) == binary_sha256:
         return target
     token = json.loads(fetch("{}/token?scope=repository:{}:pull".format(REGISTRY, REPOSITORY), {}))["token"]
     auth = {"Authorization": "Bearer " + token}
@@ -77,11 +87,11 @@ def fetch_pebble(directory, fetch=_http_get):
         return data
 
     index = json.loads(content("manifests", PEBBLE_INDEX_DIGEST, INDEX_TYPES))
-    arm64 = [item.get("digest") for item in index.get("manifests", [])
-             if item.get("platform") == {"architecture": "arm64", "os": "linux"}]
-    if arm64 != [PEBBLE_ARM64_MANIFEST]:
-        raise SeamError("Pinned Pebble index lacks the pinned native linux/arm64 manifest")
-    manifest = json.loads(content("manifests", PEBBLE_ARM64_MANIFEST, MANIFEST_TYPES))
+    native = [item.get("digest") for item in index.get("manifests", [])
+              if item.get("platform") == {"architecture": arch, "os": "linux"}]
+    if native != [manifest_digest]:
+        raise SeamError("Pinned Pebble index lacks the pinned native linux/{} manifest".format(arch))
+    manifest = json.loads(content("manifests", manifest_digest, MANIFEST_TYPES))
     binary = None
     for layer in manifest.get("layers", []):
         blob = content("blobs", layer["digest"])
@@ -89,7 +99,7 @@ def fetch_pebble(directory, fetch=_http_get):
             for member in archive.getmembers():
                 if member.name.lstrip("./") == PEBBLE_BINARY_MEMBER and member.isfile():
                     binary = archive.extractfile(member).read()
-    if binary is None or _sha256(binary) != PEBBLE_BINARY_SHA256:
+    if binary is None or _sha256(binary) != binary_sha256:
         raise SeamError("Pinned Pebble binary was not found in the pinned image")
     pending = target.with_name("pebble.pending")
     fd = os.open(str(pending), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -186,6 +196,7 @@ class LimaDnsAcme:
     def __init__(self, context, run, runner, state):
         self.context = context
         self.run = run
+        self.arch = run.guest.oci_arch
         self.runner = runner
         self.instance = getattr(runner, "instance", None) or getattr(runner, "name", None) or "r"
         self.address = str(ipaddress.IPv4Address(runner.ipv4))
@@ -242,8 +253,8 @@ class LimaDnsAcme:
                    "directory": self.directory_url, "records": self.records,
                    "directoryCa": self.directory_ca, "issuerRoot": self.issuer_root,
                    "pebbleStart": self.pebble_start,
-                   "pebble": {"index": PEBBLE_INDEX_DIGEST, "manifest": PEBBLE_ARM64_MANIFEST,
-                              "binarySha256": PEBBLE_BINARY_SHA256}}
+                   "pebble": {"index": PEBBLE_INDEX_DIGEST, "platform": "linux/" + self.arch,
+                              "manifest": pebble_pins(self.arch)[0], "binarySha256": pebble_pins(self.arch)[1]}}
         pending = self.state / "dns-acme.json.pending"
         pending.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
         os.replace(str(pending), str(self.state / "dns-acme.json"))
@@ -314,8 +325,8 @@ def start_for_run(context, *, fetch=_http_get):
         raise SeamError("DNS/ACME is already started for this run")
     state.mkdir(mode=0o700, exist_ok=True)
     os.chmod(str(state), 0o700)
-    binary = fetch_pebble(state, fetch)
     service = LimaDnsAcme(context, run, runner, state)
+    binary = fetch_pebble(state, fetch, arch=service.arch)
     context.log("starting test DNS/ACME on the runner ({})".format(service.address))
     service.install(binary)
     run.set_test_resolver(service.address, ZONE)

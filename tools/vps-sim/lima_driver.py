@@ -26,11 +26,12 @@ import time
 from urllib.parse import urlsplit
 
 import driver as vm_contract
+import host_platform
+import image_cache
+import lima_qemu_guard
 import lima_seed
 
 
-IMAGE_URL = "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
-IMAGE_SHA256 = "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
 SOCKET_LIMIT = 104
 GIB = 1024 ** 3
 MIB = 1024 ** 2
@@ -123,6 +124,8 @@ def _create_failure_type(error):
         return "lima_address_unavailable"
     if any(isinstance(item, SnapshotUnavailable) for item in chain):
         return "lima_snapshot_unavailable"
+    if any(isinstance(item, image_cache.ImageCacheError) for item in chain):
+        return "base_image_unavailable"
     if any(isinstance(item, OwnershipError) for item in chain):
         return "lima_ownership"
     if any(isinstance(item, UnsupportedFeature) for item in chain):
@@ -395,6 +398,12 @@ def _initialize_home(home, owner, python):
         shlex.quote(python), shlex.quote(str(wrapper)))
     _write_new(home / "_bin" / "ssh", launcher.encode("utf-8"))
     (home / "_bin" / "ssh").chmod(0o700)
+    if host_platform.current() == host_platform.LINUX:
+        guard = Path(lima_qemu_guard.__file__).resolve()
+        launcher = "#!/bin/sh\nexec {} -B {} \"$@\"\n".format(
+            shlex.quote(python), shlex.quote(str(guard)))
+        _write_new(home / "_bin" / "qemu-kvm", launcher.encode("utf-8"))
+        (home / "_bin" / "qemu-kvm").chmod(0o700)
     _write_new(home / ".lock", b"")
 
 
@@ -507,20 +516,29 @@ def _require_host_memory(memory_mib, available_bytes):
 
 
 def _host_tools_available():
-    return all(Path(path).is_file() for path in (
+    tools = host_platform.KVM_TOOLS if host_platform.current() == host_platform.LINUX else (
         "/usr/bin/ssh", "/usr/bin/bsdtar", "/usr/bin/hdiutil", "/usr/sbin/sysctl",
-    ))
+    )
+    return all(os.access(path, os.X_OK) for path in tools)
 
 
 def _check_platform():
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise UnsupportedFeature("Only Apple Silicon macOS is supported")
-    major = platform.mac_ver()[0].split(".", 1)[0]
-    if not major.isdecimal() or int(major) < 13:
-        raise UnsupportedFeature("Lima vz requires macOS 13 or later")
+    try:
+        if host_platform.current() == host_platform.MAC:
+            major = platform.mac_ver()[0].split(".", 1)[0]
+            if not major.isdecimal() or int(major) < 13:
+                raise UnsupportedFeature("Lima vz requires macOS 13 or later")
+    except host_platform.UnsupportedPlatform as exc:
+        raise UnsupportedFeature(str(exc)) from exc
 
 
 def _check_hypervisor(runner, env):
+    if host_platform.current() == host_platform.LINUX:
+        try:
+            host_platform.require_kvm()
+        except host_platform.UnsupportedPlatform as exc:
+            raise UnsupportedFeature(str(exc)) from exc
+        return
     support = runner.run(["/usr/sbin/sysctl", "-n", "kern.hv_support"], env=env, timeout=10)
     if support.strip() != b"1":
         raise UnsupportedFeature("Lima vz requires macOS Hypervisor support")
@@ -605,6 +623,7 @@ class LimaRun:
         self.network = network or home.name
         self.subnet = ipaddress.ip_network("192.168.{}.0/24".format(160 + SLOTS.index(home.name)))
         self.limactl = limactl
+        self.guest = host_platform.current()
         self.runner = runner
         self.enroller_factory = enroller_factory
         self.owner = owner or {"version": 1, "run_id": run_id, "network": self.network}
@@ -685,7 +704,7 @@ class LimaRun:
         _check_platform()
         limactl = limactl or shutil.which("limactl")
         if not limactl or not _host_tools_available():
-            raise DriverError("Stock Lima and macOS SSH/ISO tools are required")
+            raise DriverError("Stock Lima and native host SSH/ISO/VM tools are required")
         artifacts = root / ".local" / "artifacts"
         if artifacts.resolve() != artifacts or not artifacts.is_dir():
             raise DriverError("The ignored artifacts directory must exist and must not be a symlink")
@@ -787,7 +806,7 @@ class LimaRun:
     def _context_tools(context, root, home, manifest, runner, limactl):
         _check_platform()
         if not _host_tools_available():
-            raise DriverError("macOS SSH/ISO tools are required")
+            raise DriverError("Native host SSH/ISO/VM tools are required")
         path_entries = [part for part in context.env.get("PATH", "").split(os.pathsep) if os.path.isabs(part)]
         path = os.pathsep.join(path_entries + DEFAULT_PATH.split(os.pathsep))
         limactl = limactl or manifest.get("limactl") or shutil.which("limactl", path=path)
@@ -876,7 +895,8 @@ class LimaRun:
             raise OwnershipError("Run directory identity changed")
         if _read_json(self.home / ".owner.json") != self.owner:
             raise OwnershipError("Run ownership does not match")
-        if any((self.home / name).is_symlink() for name in (".s", "_home", "_tmp", "_cache", "_bin", "_config", "_networks")):
+        if any((self.home / name).is_symlink() for name in (
+                ".s", "_home", "_tmp", "_cache", "_bin", "_config", "_networks", "_images")):
             raise OwnershipError("Run state contains an unsafe symlink")
         _private_directory(self.home / ".s")
 
@@ -908,6 +928,9 @@ class LimaRun:
             "XDG_CACHE_HOME": str(self.home / "_cache"),
             "LIMA_HOME": str(self.home),
         }
+        if self.guest == host_platform.LINUX:
+            guard = self.home / "_bin" / "qemu-kvm"
+            env["QEMU_SYSTEM_X86_64"] = shlex.quote(str(guard))
         if wrapper_instance is not None:
             wrapper = self.home / "_bin" / "ssh"
             env["PATH"] = str(wrapper.parent) + os.pathsep + env["PATH"]
@@ -1096,7 +1119,8 @@ class LimaRun:
         if len(matches) != 1:
             raise DriverError("Instance is missing or ambiguous in Lima inventory")
         item = matches[0]
-        if item.get("dir") != str(self.home / instance) or item.get("vmType") != "vz" or item.get("arch") != "aarch64":
+        if (item.get("dir") != str(self.home / instance) or item.get("vmType") != self.guest.vm_type
+                or item.get("arch") != self.guest.lima_arch):
             raise OwnershipError("Lima inventory does not match the owned instance")
         return item
 
@@ -1202,10 +1226,14 @@ class LimaRun:
         data, keys = _user_data(user_data), _public_keys(ssh_public_keys)
         _resources(cpus, memory_mib, disk_gib)
         try:
-            memory = self.runner.run(["/usr/bin/vm_stat"], env=self._env(), timeout=10)
-        except (OSError, ProcessTimeout, ProcessStartFailed) as exc:
+            if self.guest == host_platform.LINUX:
+                memory = host_platform.linux_memory(Path("/proc/meminfo").read_text(), "MemAvailable")
+            else:
+                memory = _available_memory_bytes(
+                    self.runner.run(["/usr/bin/vm_stat"], env=self._env(), timeout=10))
+        except (OSError, ProcessTimeout, ProcessStartFailed, ValueError) as exc:
             raise DriverError("Host memory availability could not be measured") from exc
-        _require_host_memory(memory_mib, _available_memory_bytes(memory))
+        _require_host_memory(memory_mib, memory)
         with self._locked():
             states = self._states()
             if server_id is not None and any(meta.get("server_id") == server_id for _, _, meta in states):
@@ -1232,9 +1260,8 @@ class LimaRun:
                     _write_new(state / "test-ca.pem", self.test_ca)
                 _write_new(state / "enrollment", secrets.token_bytes(32))
                 config = {
-                    "vmType": "vz", "arch": "aarch64", "cpus": cpus,
+                    "vmType": self.guest.vm_type, "arch": self.guest.lima_arch, "cpus": cpus,
                     "memory": "{}MiB".format(memory_mib), "disk": "{}GiB".format(disk_gib),
-                    "vmOpts": {"vz": {"diskImageFormat": "raw"}},
                     "images": [image],
                     "plain": True, "mounts": [], "containerd": {"system": False, "user": False},
                     "ssh": {"localPort": 0, "loadDotSSHPubKeys": False, "forwardAgent": False,
@@ -1245,6 +1272,8 @@ class LimaRun:
                              "shell": "/bin/bash", "passwordlessSudo": False},
                     "networks": [{"lima": self.network}],
                 }
+                if self.guest == host_platform.MAC:
+                    config["vmOpts"] = {"vz": {"diskImageFormat": "raw"}}
                 _write_json(state / "lima.yaml", config)
                 if self.record is not None:
                     self.record({"kind": "lima-instance", "name": instance, "generation": meta["generation"]})
@@ -1305,6 +1334,8 @@ class LimaRun:
         return path
 
     def _snapshot_paths(self, snapshot_id):
+        if self.guest == host_platform.LINUX:
+            raise UnsupportedFeature("Snapshots are not supported by the Linux seed simulator")
         if type(snapshot_id) is not int or snapshot_id < 1:
             raise DriverError("Invalid snapshot ID")
         directory = self._private_subdirectory("_snapshots")
@@ -1332,17 +1363,59 @@ class LimaRun:
             path.unlink()
         _write_json(path, {"version": 1, "instance": instance})
 
+    def image_preparations(self):
+        """Timings are run-owned and visible to both the harness and delegated emulator."""
+        self._check_owner()
+        path = self.home / "_images" / "preparations.json"
+        try:
+            return _read_json(path)
+        except OwnershipError as error:
+            if isinstance(error.__cause__, FileNotFoundError):
+                return []
+            raise
+
+    def _clone_image(self, source, destination):
+        try:
+            self.runner.run(["/bin/cp", "-c", str(source), str(destination)], env=self._env(),
+                            cwd=str(self.home), timeout=600)
+        except (ProcessFailed, ProcessStartFailed):
+            destination.unlink(missing_ok=True)
+            image_cache.copy_private(source, destination)
+
+    def _base_image(self):
+        started = time.monotonic()
+        directory = self._private_subdirectory("_images")
+        digest = self.guest.image_sha256
+        local = directory / ("sha256-" + digest + ".img")
+        cache = image_cache.ImageCache(self.home.parent, clone=self._clone_image)
+        try:
+            if os.path.lexists(local):
+                if image_cache.file_sha256(local) != digest:
+                    raise image_cache.ImageCacheError("Run image does not match the pinned SHA-256")
+                source = "run"
+            else:
+                self.runner.run(["git", "-C", str(self.root), "check-ignore", "-q", "--",
+                                 ".local/artifacts/" + image_cache.DIRECTORY + "/x"], env=self._env())
+                source = cache.materialize(self.guest.image["location"], digest, local)
+        except (image_cache.ImageCacheError, OSError) as exc:
+            raise DriverError("The pinned Mac base image could not be prepared") from exc
+        preparations = self.image_preparations()
+        preparations.append({"source": source, "seconds": round(time.monotonic() - started, 3)})
+        lima_seed.atomic_write(directory / "preparations.json", json.dumps(preparations).encode("utf-8"))
+        return {**self.guest.image, "location": str(local)}
+
     def _lifecycle_inputs(self, states, snapshot_id, ipv4, disk_gib):
         """Resolve the root image and, for a retained IPv4, the instance name that leased it."""
-        image = {"location": IMAGE_URL, "arch": "aarch64", "digest": "sha256:" + IMAGE_SHA256}
-        if snapshot_id is not None:
+        if snapshot_id is None:
+            image = self._base_image() if self.guest == host_platform.MAC else self.guest.image
+        else:
             disk, record = self._snapshot_paths(snapshot_id)
             if not disk.is_file() or disk.is_symlink() or not record.is_file():
                 raise SnapshotUnavailable("Snapshot is not owned by this run")
             size = _read_json(record).get("disk_gib")
             if type(size) is not int or size > disk_gib:
                 raise SnapshotUnavailable("Snapshot disk exceeds the requested disk")
-            image = {"location": str(disk), "arch": "aarch64"}
+            image = {"location": str(disk), "arch": self.guest.lima_arch}
         if ipv4 is None:
             return image, None
         path = self._address_path(ipv4)
@@ -1464,6 +1537,8 @@ class LimaRun:
             path.unlink()
 
     def _start(self, instance, state):
+        if self.guest == host_platform.LINUX:
+            _check_hypervisor(self.runner, self._env())
         final = state / "final"
         if final.exists():
             final.unlink()
@@ -1495,6 +1570,23 @@ class LimaRun:
         if lima_seed.digest(self.home / instance / "cidata.iso") != (state / "iso.sha256").read_text().strip():
             raise DriverError("The running NoCloud seed was not prepared by this driver")
         lima_seed.wait_for_authenticated_pin(self.home, instance, state, timeout=1)
+        if self.guest == host_platform.LINUX:
+            self._verify_kvm(instance)
+
+    def _verify_kvm(self, instance):
+        try:
+            lima_qemu_guard.verify_live(self.home / instance)
+        except (OSError, ValueError) as exc:
+            raise UnsupportedFeature("Owned Lima guest could not be verified using hardware KVM") from exc
+
+    def hardware_kvm_count(self):
+        if self.guest != host_platform.LINUX:
+            return None
+        self._check_owner()
+        running = [instance for instance, _, meta in self._states() if meta["phase"] == "running"]
+        for instance in running:
+            self._verify_kvm(instance)
+        return len(running)
 
     def ssh_argv(self, instance, *, user=None, identity=None, options=()):
         """Build a strict, authenticated SSH command for this owned instance."""
@@ -1749,7 +1841,7 @@ class LimaVmDriver:
                 or not isinstance(request.ssh_public_keys, tuple)
                 or (request.user_data is not None and not isinstance(request.user_data, str))):
             raise vm_contract.DriverError("invalid_request")
-        if request.architecture != "arm" or request.image != "ubuntu-24.04":
+        if request.architecture != self.run.guest.api_arch or request.image != "ubuntu-24.04":
             raise vm_contract.DriverError("unsupported")
         with self._lock:
             try:
@@ -1837,8 +1929,8 @@ class LimaVmDriver:
             if len(items) != 1:
                 raise DriverError("Ambiguous Lima instance")
             item = items[0]
-            if item.get("dir") != str(self.run.home / instance) or item.get("vmType") != "vz" \
-                    or item.get("arch") != "aarch64":
+            if (item.get("dir") != str(self.run.home / instance) or item.get("vmType") != self.run.guest.vm_type
+                    or item.get("arch") != self.run.guest.lima_arch):
                 raise OwnershipError("Lima inventory does not match the owned instance")
             status = item.get("status")
             if mutating and phase in self.SETTLING:
@@ -2162,7 +2254,7 @@ class RunnerVm:
         self._forwards.clear()
 
 
-def _runner_cli_bytes(path):
+def _runner_cli_bytes(path, guest):
     try:
         fd = os.open(os.fspath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as stream:
@@ -2170,13 +2262,11 @@ def _runner_cli_bytes(path):
             if not stat.S_ISREG(info.st_mode) or not 64 <= info.st_size <= 512 * 1024 * 1024:
                 raise ValueError()
             data = stream.read()
-        if (data[:4] != b"\x7fELF" or data[4:6] != b"\x02\x01"
-                or data[6] != 1 or int.from_bytes(data[16:18], "little") not in (2, 3)
-                or int.from_bytes(data[18:20], "little") != 183):
+        if not guest.matches_elf(data):
             raise ValueError()
         return data
     except (OSError, TypeError, ValueError) as exc:
-        raise DriverError("Runner CLI must be a regular Linux ARM64 executable") from exc
+        raise DriverError("Runner CLI must be a regular Linux {} executable".format(guest.lima_arch)) from exc
 
 
 def start_runner(context, runner_cli, emulator_url=None):
@@ -2194,7 +2284,7 @@ def start_runner(context, runner_cli, emulator_url=None):
                     or not endpoint.port or endpoint.path != "/v1/" or endpoint.query or endpoint.fragment
                     or endpoint.username is not None or endpoint.password is not None):
                 raise DriverError("The emulator must use a literal-loopback HTTP /v1/ URL")
-        data = _runner_cli_bytes(runner_cli)
+        data = _runner_cli_bytes(runner_cli, run.guest)
         runner = RunnerVm.create(run)
         context.runner = runner
         runner.emulator_url = emulator_url

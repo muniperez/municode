@@ -22,7 +22,7 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-from verify_bundle import main as verify_bundle
+from verify_bundle import main as verify_bundle, render_test_acme_caddyfile, valid_test_acme_accounts
 
 
 SOURCE = Path(__file__).resolve().parent
@@ -224,7 +224,7 @@ def simulator_record(value):
 
 
 def simulator_overlay(record):
-    """Exact lines added to the release's Caddyfile global block and compose.yml."""
+    """Exact CA snippet and Compose additions; the snippet also identifies legacy overlays."""
     caddy = mount = environment = ""
     if "testAcmeDirectory" in record:
         caddy = f"\tacme_ca {record['testAcmeDirectory']}\n\tacme_ca_root /etc/caddy/{SIMULATOR_CA}\n"
@@ -244,11 +244,11 @@ def render_simulator(release, settings):
             or services.count(SHARED_ENVIRONMENT) != 1 or "Providers__" in services
             or any(present(release / name) for name in (SIMULATOR_RECORD, SIMULATOR_CA))):
         raise ValueError("Packaged Caddy or Compose configuration changed; review the simulator overlay.")
-    caddy_lines, mount, environment = simulator_overlay(record)
-    caddy = CADDY_GLOBAL + caddy_lines + caddy[len(CADDY_GLOBAL):]
+    _, mount, environment = simulator_overlay(record)
     services = services.replace(CADDY_MOUNT, CADDY_MOUNT + mount).replace(
         SHARED_ENVIRONMENT, SHARED_ENVIRONMENT + environment)
     if "testAcmeDirectory" in record:
+        caddy = render_test_acme_caddyfile(caddy, record["testAcmeDirectory"], f"/etc/caddy/{SIMULATOR_CA}")
         atomic_write(release / SIMULATOR_CA, ca, 0o644)
     for path, content in ((caddyfile, caddy), (compose, services)):
         atomic_write(path, content.encode(), stat.S_IMODE(path.stat().st_mode))
@@ -260,7 +260,7 @@ def release_simulator(release):
     path, ca = release / SIMULATOR_RECORD, release / SIMULATOR_CA
     caddy, services = (release / "Caddyfile").read_text(), (release / "compose.yml").read_text()
     if not present(path):
-        if present(ca) or "acme_ca" in caddy or "Providers__" in services:
+        if present(ca) or "acme_ca" in caddy or "Providers__" in services or not valid_test_acme_accounts(caddy, False):
             raise ValueError(f"Release has a simulator overlay without its record: {release}")
         return None
     if not regular(path):
@@ -271,6 +271,7 @@ def release_simulator(release):
     if ((acme and (not regular(ca) or hashlib.sha256(ca.read_bytes()).hexdigest() != record["testAcmeCaSha256"]))
             or (not acme and present(ca))
             or not caddy.startswith(CADDY_GLOBAL + caddy_lines) or caddy.count("acme_ca") != (2 if acme else 0)
+            or not valid_test_acme_accounts(caddy, acme)
             or (mount and services.count(mount) != 1) or services.count(SIMULATOR_CA) != (2 if acme else 0)
             or (environment and services.count(environment) != 1)
             or services.count("Providers__") != (2 if environment else 0)):

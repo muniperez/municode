@@ -166,7 +166,8 @@ class SeedDeployTests(unittest.TestCase):
             seed_deploy.step_source(make_state(self.root, host=host))
         cli_path = os.path.join(self.root, "municode")
         header = bytearray(64)
-        header[:5] = b"\x7fELF\x02"
+        header[:7] = b"\x7fELF\x02\x01\x01"
+        header[16:18] = (2).to_bytes(2, "little")
         header[18:20] = (0x3E).to_bytes(2, "little")  # x86-64
         Path(cli_path).write_bytes(bytes(header))
         state = make_state(self.root, runner_cli=cli_path)
@@ -177,6 +178,30 @@ class SeedDeployTests(unittest.TestCase):
         Path(cli_path).write_bytes(bytes(header))
         self.assertEqual(seed_deploy.step_build_cli(state)["elf"], "aarch64")
         self.assertEqual(state.cli_path, cli_path)
+
+    def test_linux_seed_uses_native_bundle_cli_and_size(self):
+        bundle = os.path.join(self.root, "linux")
+        self.write_bundle(bundle, imagePlatform="linux/amd64")
+        cli_path = Path(self.root, "municode")
+        header = bytearray(64)
+        header[:7] = b"\x7fELF\x02\x01\x01"
+        header[16:20] = b"\x02\x00\x3e\x00"
+        cli_path.write_bytes(header)
+        state = make_state(self.root, host=FakeHost(system="Linux", machine="x86_64"), caps=mock.Mock(),
+                           env={seed_deploy.BUNDLE_ENV: bundle}, runner_cli=str(cli_path))
+        state.facts["source_revision"] = "a" * 40
+        self.assertEqual("linux/amd64", seed_deploy.step_build_bundle(state)["image_platform"])
+        self.assertEqual("x86_64", seed_deploy.step_build_cli(state)["elf"])
+        Path(self.root, "dir-ca.pem").write_bytes(b"CA")
+        state.dns = SimpleNamespace(directory_ca={"path": os.path.join(self.root, "dir-ca.pem")},
+                                    directory_url="https://acme.example.test/dir")
+        state.test_hetzner_api = "http://192.168.167.4:22555/v1/"
+        state.runner = FakeRunner({"seed plan": CommandResult(
+            returncode=0, output=("Seed operation: {}\nApproval digest: {}\n"
+                                  "VPS SIMULATOR (local e2e only, not provider qualification): synthetic\n")
+            .format("c" * 32, "e" * 64))})
+        self.assertEqual("cx23", seed_deploy.step_seed_plan(state)["seed_size"])
+        self.assertIn("--size cx23", state.runner.scripts[-1])
 
     def test_prebuilt_bundle_must_match_clean_revision_and_arm64(self):
         good = os.path.join(self.root, "good")

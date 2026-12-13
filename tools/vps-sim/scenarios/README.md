@@ -71,11 +71,13 @@ and firewall.
 
 The emulator is supervised for this scenario. It injects an uncertain server
 create response, verifies the worker fails closed with exactly one owned
-server, then verifies that the never-enrolled workspace remains blocked when
-deletion cannot verify the retained VPS identity. It records the expected
-identity-fence category and removes only the labeled server and its attached
-simulator resources directly through the emulator, so the later emulator-loss
-case starts from empty provider state.
+server, then makes reads of that exact server return a bounded synthetic
+provider-unavailable response during workspace deletion. It waits for the
+worker's deletion retries to fail closed, verifies the exact owned server is
+still present, clears the fault, and removes only the labeled server and its
+attached simulator resources directly through the emulator. This exercises an
+unverifiable identity rather than relying on normal exact-ownership deletion
+to fail, so the later emulator-loss case starts from empty provider state.
 In a separate final case, the scenario kills the run-owned emulator while a
 delayed server-create request is in flight. The supervisor must report `EmulatorLost`,
 the durable emulator snapshot must show no server was created at that boundary,
@@ -91,10 +93,14 @@ connection-refused, or generic transport failure. Exception text is excluded.
 
 If workspace reconciliation fails, the scenario emits only fixed worker failure
 sites, allowlisted provider action codes, and categorized Lima failure types.
-Operation/resource identifiers, exception messages, user-data, and raw container
-logs are never included in the report. Raw Lima host-agent logs, the serial-log
-tail and `limactl start` stderr are retained separately in the owner-only run
-artifact directory for local diagnosis; do not attach them to issues or PRs.
+Stale start-reconciliation conflicts include only a fixed predicate category;
+on timeout, the scenario also reports the allowlisted startup-operation status
+or `unavailable`. Unrecognized API messages are reported as `unclassified`.
+Operation/resource identifiers, exception messages, user-data, and raw
+container logs are never included in the report. Raw Lima host-agent logs, the
+serial-log tail and `limactl start` stderr are retained separately in the
+owner-only run artifact directory for local diagnosis; do not attach them to
+issues or PRs.
 
 ## backup-restore (#368)
 

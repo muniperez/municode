@@ -4,10 +4,10 @@
 Local end-to-end evidence only, not provider qualification. Steps (requirements in brackets):
 
 1. `source` - exact source revision; the tree must be clean. Records the seam capabilities.
-2. `build-bundle` [source] - `scripts/delivery/build_release.py --ref SHA --platform linux/arm64`
+2. `build-bundle` [source] - exact `build_release.py --ref SHA` for the native guest platform
    (or a prebuilt bundle from `VPS_SIM_BUNDLE_DIR` for the same clean revision and platform).
-3. `build-cli` [source] - Linux ARM64 single-file CLI with `-p:EnableVpsSimulator=true` and the
-   bundle's version convention (or a supplied `--runner-cli`), checked to be an aarch64 ELF.
+3. `build-cli` [source] - native Linux single-file CLI with `-p:EnableVpsSimulator=true` and the
+   bundle's version convention (or a supplied `--runner-cli`), checked for the matching ELF machine.
 4. `lima-driver` - the run's Lima driver (creates the run network).
 5. `runner` [lima-driver, build-cli] - runner VM `r` with the CLI uploaded and `--version` checked.
 6. `emulator` [runner, lima-driver] - supervised Hetzner emulator on host loopback, owning the Lima driver.
@@ -44,6 +44,7 @@ import time
 import urllib.request
 from typing import Any, Dict, List, Optional
 
+import host_platform
 from harness import components
 
 from . import capabilities
@@ -53,15 +54,13 @@ from .runner_vm import WORKDIR, host_key_fingerprint, sha256_file, upload_file
 NAME = "seed-deploy"
 OPTIONS = ()
 LOCAL_VERSION = "0.0.0-local"
-PLATFORM = "linux/arm64"
 DASHBOARD = "cloud.vps-sim.example.com"
 API = "api." + DASHBOARD
 GATEWAY = "apps.vps-sim.example.com"
 GATEWAY_PROBE = "municode-seed-probe." + GATEWAY
-REGION, SIZE = "fsn1", "cax11"
+REGION = "fsn1"
 SIM_TOKEN = "vps-sim-test-only"
 OWNER_EMAIL = "owner@vps-sim.example.com"
-ELF_AARCH64 = 0xB7
 BUNDLE_ENV = "VPS_SIM_BUNDLE_DIR"
 CONFIG_HOME = WORKDIR + "/config"
 CLI = WORKDIR + "/bin/municode"
@@ -78,6 +77,7 @@ class SeedDeployState:
                  dotnet: str = "dotnet", comp=components, caps=capabilities, port_picker=None,
                  file_upload=upload_file, sleep=time.sleep):
         self.host = host
+        self.guest = host_platform.select(host.system(), host.machine())
         self.context = context
         self.source_root = source_root
         self.runner_cli = runner_cli
@@ -148,8 +148,8 @@ def step_source(state: SeedDeployState) -> Dict[str, Any]:
             "capabilities": state.facts["capabilities"]}
 
 
-def verify_bundle(directory: str, revision: str) -> Dict[str, Any]:
-    """Check a build_release.py output for this exact clean revision and ARM64 images."""
+def verify_bundle(directory: str, revision: str, platform: str = host_platform.MAC.container_platform) -> Dict[str, Any]:
+    """Check a build_release.py output for this exact clean revision and image platform."""
     try:
         with open(os.path.join(directory, "release-manifest.json"), encoding="utf-8") as handle:
             manifest = json.load(handle)
@@ -157,8 +157,8 @@ def verify_bundle(directory: str, revision: str) -> Dict[str, Any]:
         raise StepFailed("bundle has no readable release-manifest.json")
     if manifest.get("sourceRevision") != revision or manifest.get("sourceDirty") is not False:
         raise StepFailed("bundle is not a clean build of the selected source revision")
-    if manifest.get("imagePlatform") != PLATFORM:
-        raise StepFailed("bundle images are not {}".format(PLATFORM))
+    if manifest.get("imagePlatform") != platform:
+        raise StepFailed("bundle images are not {}".format(platform))
     bundle = manifest.get("bundle")
     if not isinstance(bundle, str) or "/" in bundle or not os.path.isfile(os.path.join(directory, bundle)):
         raise StepFailed("bundle archive named by the manifest is missing")
@@ -181,7 +181,7 @@ def step_build_bundle(state: SeedDeployState) -> Dict[str, Any]:
         if not python:
             raise StepFailed("no Python >= 3.11 for build_release.py; run `vps-sim doctor`")
         result = state.host.run([python, "-B", os.path.join(state.source_root, "scripts/delivery/build_release.py"),
-                                 "--ref", revision, "--platform", PLATFORM],
+                                 "--ref", revision, "--platform", state.guest.container_platform],
                                 env=_host_env(state), timeout=3600, cwd=state.source_root)
         lines = result.stdout.strip().splitlines()
         if not result.ok or not lines or not os.path.isdir(lines[-1].strip()):
@@ -192,15 +192,10 @@ def step_build_bundle(state: SeedDeployState) -> Dict[str, Any]:
                                  os.path.basename(built_dir))
         shutil.move(built_dir, directory)
         built = True
-    report = verify_bundle(directory, revision)
+    report = verify_bundle(directory, revision, state.guest.container_platform)
     state.bundle_dir = directory
     state.facts["bundle_sha256"] = report["bundle_sha256"]
     return dict(report, built=built, directory_name=os.path.basename(directory))
-
-
-def _check_elf_aarch64(data: bytes) -> None:
-    if len(data) < 20 or data[:4] != b"\x7fELF" or data[4] != 2 or int.from_bytes(data[18:20], "little") != ELF_AARCH64:
-        raise StepFailed("runner CLI is not a 64-bit Linux aarch64 ELF executable")
 
 
 def step_build_cli(state: SeedDeployState) -> Dict[str, Any]:
@@ -212,7 +207,7 @@ def step_build_cli(state: SeedDeployState) -> Dict[str, Any]:
         # Same version convention as scripts/delivery/build_release.py, so the CLI matches the bundle revision.
         result = state.host.run([state.dotnet, "publish", os.path.join(state.source_root,
                                                                        "src/Municode.Cli/Municode.Cli.csproj"),
-                                 "-c", "Release", "--runtime", "linux-arm64", "--self-contained", "true",
+                                 "-c", "Release", "--runtime", state.guest.dotnet_rid, "--self-contained", "true",
                                  "-p:PublishSingleFile=true", "-p:IncludeNativeLibrariesForSelfExtract=true",
                                  "-p:PublishTrimmed=false", "-p:DebugType=None", "-p:DebugSymbols=false",
                                  "-p:EnableVpsSimulator=true", "-p:Version=" + LOCAL_VERSION,
@@ -225,12 +220,13 @@ def step_build_cli(state: SeedDeployState) -> Dict[str, Any]:
             raise StepFailed("dotnet publish failed (exit {}): {}".format(result.returncode, _tail(result)))
         path, built = os.path.join(out, "municode"), True
     with open(path, "rb") as handle:
-        _check_elf_aarch64(handle.read(64))
+        if not state.guest.matches_elf(handle.read(64)):
+            raise StepFailed("runner CLI is not a 64-bit Linux {} ELF executable".format(state.guest.lima_arch))
     state.cli_path = path
     sha = sha256_file(path)
     state.facts["cli_sha256"] = sha
     dotnet = state.host.run([state.dotnet, "--version"], timeout=30)
-    return {"built": built, "sha256": sha, "bytes": os.path.getsize(path), "elf": "aarch64",
+    return {"built": built, "sha256": sha, "bytes": os.path.getsize(path), "elf": state.guest.lima_arch,
             "simulator_build": built or "supplied", "dotnet_sdk": dotnet.stdout.strip() if dotnet.ok else None}
 
 
@@ -240,7 +236,10 @@ def step_lima_driver(state: SeedDeployState) -> Dict[str, Any]:
     state.driver = state.components.create_driver(state.context)
     limactl = state.host.run([state.context.env.get("VPS_SIM_LIMACTL") or "limactl", "--version"],
                              env=state.context.env, timeout=30)
-    return {"network": state.context.network, "limactl": limactl.stdout.strip() if limactl.ok else None}
+    return {"network": state.context.network, "limactl": limactl.stdout.strip() if limactl.ok else None,
+            "vm_type": state.guest.vm_type, "guest_arch": state.guest.lima_arch,
+            "base_image_sha256": state.guest.image_sha256,
+            "image_scope": "owner-cache" if state.guest == host_platform.MAC else "run-private"}
 
 
 def step_emulator(state: SeedDeployState) -> Dict[str, Any]:
@@ -255,8 +254,8 @@ def step_runner(state: SeedDeployState) -> Dict[str, Any]:
     state.runner = state.components.start_runner(state.context, state.cli_path, None)
     state.closers.add("runner-forwards", state.runner.close)
     facts = state.runner.facts()
-    if facts.get("machine") != "aarch64":
-        raise StepFailed("runner is not aarch64")
+    if facts.get("machine") != state.guest.lima_arch:
+        raise StepFailed("runner is not " + state.guest.lima_arch)
     if getattr(state.runner, "cli_sha256", None) != state.facts["cli_sha256"]:
         raise StepFailed("runner CLI differs from the reviewed build")
     version = state.runner.check(shlex.quote(CLI) + " --version", what="runner CLI --version", timeout=120)
@@ -404,7 +403,7 @@ def step_seed_plan(state: SeedDeployState) -> Dict[str, Any]:
     with open(state.dns.directory_ca["path"], "rb") as handle:
         state.runner.upload(handle.read(), WORKDIR + "/seed/acme-directory-ca.pem", mode="0644")
     state.runner.upload(SIM_TOKEN.encode("ascii"), CREDENTIAL)
-    result = _cli(state, ["seed", "plan", "--provider", "hetzner", "--region", REGION, "--size", SIZE,
+    result = _cli(state, ["seed", "plan", "--provider", "hetzner", "--region", REGION, "--size", state.guest.seed_size,
                           "--dashboard-hostname", DASHBOARD, "--api-hostname", API, "--gateway-domain", GATEWAY,
                           "--bundle-dir", BUNDLE_DIR, "--trust", "local-build", "--credential-file", CREDENTIAL,
                           "--workspace-provider", "no"] + _sim_flags(state), timeout=300)
@@ -418,7 +417,7 @@ def step_seed_plan(state: SeedDeployState) -> Dict[str, Any]:
     simulator = re.search(r"^VPS SIMULATOR \(local e2e only, not provider qualification\): (.+)$", result.output, re.M)
     if not simulator:
         raise StepFailed("seed plan did not bind the simulator flags")
-    return {"operation_id": state.operation_id, "approval": state.facts["approval"],
+    return {"operation_id": state.operation_id, "approval": state.facts["approval"], "seed_size": state.guest.seed_size,
             "simulator": simulator.group(1), "output_tail": _output_tail(result.output, 6)}
 
 
@@ -471,6 +470,11 @@ def step_seed_create(state: SeedDeployState) -> Dict[str, Any]:
     if server.get("address") and server["address"] != running["ipv4"]:
         raise StepFailed("seed journal address differs from the emulator server")
     evidence["boot_wait_seconds"] = round(time.monotonic() - started, 1)
+    if state.guest == host_platform.LINUX:
+        count = state.driver.run.hardware_kvm_count()
+        if count != 2:
+            raise StepFailed("Expected runner and seed VM with verified hardware KVM")
+        evidence["hardware_kvm_guests"] = count
     state.target = {"serverId": running["id"], "ipv4": running["ipv4"]}
     evidence["journal"] = _journal_summary(journal)
     return evidence

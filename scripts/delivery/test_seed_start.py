@@ -201,7 +201,7 @@ class SeedStartTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.release = self.root / "release"
         shutil.copytree(SEED_START.parent, self.release)
-        (self.release / "verify_bundle.py").write_text("def main(root=None): pass\n")
+        self.stub_bundle_verifier()
         contract = json.loads((self.release / "env-contract.json").read_text())
         (self.release / "release-manifest.json").write_text(json.dumps({
             "version": "1.2.3", "sourceRevision": "a" * 40, "envContract": contract,
@@ -239,6 +239,14 @@ class SeedStartTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def stub_bundle_verifier(self, *, local=False):
+        source = (SEED_START.parent / "verify_bundle.py").read_text()
+        guard = '\nif __name__ == "__main__":'
+        overrides = "\ndef main(root=None): pass\n"
+        if local:
+            overrides += "def digest(path): return '0' * 64\n"
+        (self.release / "verify_bundle.py").write_text(source.replace(guard, overrides + guard, 1))
 
     def command(self):
         return [
@@ -347,9 +355,7 @@ class SeedStartTests(unittest.TestCase):
         self.assertIn("--workspace-defaults must hold", rejected.stderr)
 
     def make_local_build(self, dirty=False):
-        # deploy_host imports digest from the (stubbed) bundle verifier.
-        (self.release / "verify_bundle.py").write_text(
-            "def main(root=None): pass\ndef digest(path): return '0' * 64\n")
+        self.stub_bundle_verifier(local=True)
         manifest = json.loads((self.release / "release-manifest.json").read_text())
         template = self.release / ".env.example"
         dependencies = {key: value for key, value in (

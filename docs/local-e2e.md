@@ -8,24 +8,23 @@ for real provider validation.
 
 ## What is available
 
-At integration base `2e07f26` (after #378 and #379), the registry contains:
+The registry contains:
 
-| Scenario | Status | Coverage |
+| Scenario | Host | Coverage |
 | --- | --- | --- |
-| `seed-deploy` | Available (#366) | Builds a local bundle and simulator CLI, seeds a control plane, checks pinned SSH, test DNS/ACME, HTTPS health, first-owner setup and CLI login. |
-| `upgrade-rollback` | Available (#367) | Applies a candidate local build, resumes an interrupted deploy, checks the matched off-host backup and restores the previous release and database. |
-| `backup-restore` | Planned (#368) | Native deploy-coupled backup/restore and interrupted-restore reconciliation; not registered at this base. |
-| `workspace-lifecycle` | Planned (#369) | Simulator-only arm64 workspace lifecycle and emulator-loss handling; not registered at this base. |
+| `seed-deploy` | Mac VZ, Linux KVM | Builds a local bundle and simulator CLI, seeds a control plane, checks pinned SSH, test DNS/ACME, HTTPS health, first-owner setup and CLI login. |
+| `upgrade-rollback` | Mac VZ | Applies a candidate local build, resumes an interrupted deploy, checks the matched off-host backup and restores the previous release and database. |
+| `backup-restore` | Mac VZ | Native deploy-coupled backup/restore and interrupted-restore reconciliation. |
+| `workspace-lifecycle` | Mac VZ | Simulator-only ARM64 workspace lifecycle and emulator-loss handling. |
 
-Use the scenario names reported by the checked-out branch. A scenario that is
-not registered cannot be run yet; the issue status table is not a claim that a
-live scenario has passed.
+Registration is not a claim that a live scenario has passed.
 
 ## Platform and safety limits
 
-- The live Lima path targets an Apple Silicon Mac (macOS 13 or later) and
-  Lima 2.3.0 using Apple Virtualization (`vz`). Intel Macs, Windows, and
-  Ryzen/Linux hosts are deferred and unsupported by this workflow.
+- The live path uses stock Lima 2.3.0: Apple Virtualization (`vz`) on Apple
+  Silicon (macOS 13 or later), or hardware KVM (`qemu`) on native x86-64 Linux.
+  Intel Macs, Windows/WSL and Linux ARM are unsupported. Ryzen/WSL2 is not
+  qualified.
 - The only emulated provider is Hetzner. The emulator and its catalog are
   synthetic, and do not send requests to Hetzner.
 - `linux/arm64` coding workspaces are permitted only on simulator-only Hetzner
@@ -79,6 +78,32 @@ Run from a short, clean owning checkout. Do not use a checkout nested under
 checkout if the source tree is elsewhere. The scenario source must be clean,
 and the local bundle and simulator CLI are built from the same source revision.
 
+## Prepare Linux x86-64
+
+Use Ubuntu 24.04 x86-64 with stock Lima 2.3.0, `qemu-system-x86`, `qemu-utils`,
+`ovmf`, `xorriso`, `libarchive-tools`, and OpenSSH. Install the same build tools
+as on the Mac, with a native `linux/amd64` Docker builder. The running user
+must have read/write access to the `/dev/kvm` character device (for example via
+the `kvm` group) and be able to create a VM through the KVM API. The driver
+refuses TCG and verifies that both live QEMU guests hold a KVM VM descriptor.
+The pinned Ubuntu amd64 image is fetched and verified by Lima using its
+run-private cache; the Mac owner's image cache is not used.
+
+With sufficient disk space (45 GiB free before seed guest creation), run:
+
+```sh
+tools/vps-sim/vps-sim --checkout "$PWD" doctor --min-ram-gib 15
+tools/vps-sim/vps-sim --checkout "$PWD" run seed-deploy --source "$PWD" --min-ram-gib 15
+```
+
+Only `seed-deploy` is supported on Linux in this tier; APFS registry storage,
+snapshots and workspace scenarios stay Mac-only.
+
+The hosted Linux workflow uploads only the allowlisted `evidence.json`, not
+its private scenario and cleanup logs. If a run fails before creating a
+manifest, the evidence records the exit code and any recognized startup
+phase and failure category. Missing scenario or teardown proof fails the job.
+
 ## Run a scenario
 
 For the seed/deploy flow, from the repository root:
@@ -110,8 +135,22 @@ image SHA-256, unsupported behavior, and the label **local-e2e, not provider
 qualification**. Do not put credentials, setup tokens, private keys or
 bearer URLs in evidence.
 
-Lima gives first-time VM creation up to 15 minutes to fetch and verify its
-image. On Lima create/start failure, owner-only raw `ha.stderr.log`, tails from
+On Mac, the pinned Ubuntu ARM64 base image is shared between runs in the owning
+checkout's ignored `.local/artifacts/vps-sim-cache/`. Cache operations are
+serialized; only SHA-256-verified downloads are published. A digest mismatch
+in a cached image triggers a verified re-download. Each run uses its own
+verified copy, and Lima verifies its pinned digest too. Guest disks and
+credentials are never cached. The scenario report's
+`meta.base_image_preparations` records the duration and source (`miss`, `hit`,
+`repaired` or verified `run` reuse) for each base-image preparation.
+
+Teardown preserves the cache. Use `vps-sim --checkout "$PWD" cache status` to
+check each entry's digest and size, and `vps-sim --checkout "$PWD" cache prune`
+to explicitly clear the cache for that owning checkout. Prune does not touch
+run copies or Docker state.
+
+Lima gives VM creation up to 15 minutes to prepare its disk. On Lima
+create/start failure, owner-only raw `ha.stderr.log`, tails from
 `serial*.log` files and the corresponding `limactl create` or `limactl start`
 stderr are kept separately in the run artifact directory. If post-start guest
 inspection fails, a summary of cloud-init status and a sanitized schema
@@ -170,8 +209,12 @@ The tiers have different claims:
 1. **Unit/contract (CI):** fake-driver, harness, DNS/ACME and scenario tests,
    plus .NET provider/seed contracts against the Python emulator. No VMs or
    provider accounts.
-2. **Local e2e (opt-in):** the registered scenarios on Apple Silicon Lima with
-   test DNS and Pebble. Synthetic resources only.
+2. **Local e2e (opt-in):** the scenarios above on Lima with test DNS and
+   Pebble. Synthetic resources only. The optional
+   [VPS simulator KVM workflow](../.github/workflows/vps-sim-e2e.yml) also runs
+   `seed-deploy` on GitHub-hosted Ubuntu x86-64 for relevant PR paths and on
+   manual dispatch. It fails without KVM or clean scoped teardown and uploads
+   only an allowlisted JSON summary, never raw logs, guest state, or keys.
 3. **Live provider (manual):** real API, cloud-init, provider networking and
    storage, public DNS/certificates, and production architecture/release
    qualification. Follow the [live checklist](setup/live-seed-validation.md).

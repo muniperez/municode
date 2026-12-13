@@ -91,12 +91,43 @@ def verify_local_images(root, manifest, template, contract):
             fail(f"Invalid local image environment setting: {key}")
 
 
+SIMULATOR_ACME_EMAIL = "simulator-console@vps-sim.example.com"
+SIMULATOR_API_ACME_EMAIL = "simulator-api@vps-sim.example.com"
+SIMULATOR_API_SITE = "{$API_HOSTNAME} {\n"
+SIMULATOR_API_ACME = (
+    "\ttls {\n\t\tissuer acme {\n"
+    f"\t\t\temail {SIMULATOR_API_ACME_EMAIL}\n"
+    "\t\t}\n\t}\n"
+)
+
+
+def render_test_acme_caddyfile(caddy, directory, ca_path):
+    if not caddy.startswith("{\n") or "acme_ca" in caddy or caddy.count(SIMULATOR_API_SITE) != 1:
+        raise ValueError("Packaged Caddy configuration changed; review the simulator overlay.")
+    # CertMagic 0.17 registers the two startup sites concurrently without an account lock.
+    # Give them separate storage keys; after console readiness the gateway reuses its account.
+    global_options = (f"\tacme_ca {directory}\n\tacme_ca_root {ca_path}\n"
+                      f"\temail {SIMULATOR_ACME_EMAIL}\n")
+    return ("{\n" + global_options + caddy[2:]).replace(
+        SIMULATOR_API_SITE, SIMULATOR_API_SITE + SIMULATOR_API_ACME)
+
+
+def valid_test_acme_accounts(caddy, acme):
+    counts = (caddy.count(SIMULATOR_ACME_EMAIL), caddy.count(SIMULATOR_API_ACME_EMAIL))
+    # Releases rendered before account isolation remain usable for resume and rollback.
+    return counts == (0, 0) or (
+        acme and counts == (1, 1)
+        and f"\temail {SIMULATOR_ACME_EMAIL}\n" in caddy.split("\n}\n", 1)[0]
+        and SIMULATOR_API_SITE + SIMULATOR_API_ACME in caddy
+    )
+
+
 def verify_simulator_overlay(root, manifest):
     """A release may carry a host-rendered simulator overlay only with its record, and only for a local build."""
     marker, ca = root / "simulator.json", root / "simulator-acme-ca.pem"
     caddy, compose = (root / "Caddyfile").read_text(), (root / "compose.yml").read_text()
     if not marker.exists():
-        if ca.exists() or "acme_ca" in caddy or "Providers__" in compose:
+        if ca.exists() or "acme_ca" in caddy or "Providers__" in compose or not valid_test_acme_accounts(caddy, False):
             fail("Simulator configuration without a simulator record.")
         return
     record = json.loads(marker.read_text())
@@ -108,6 +139,7 @@ def verify_simulator_overlay(root, manifest):
     if (acme != ca.exists() or acme != ("testAcmeDirectory" in record)
             or (acme and (not stat.S_ISREG(ca.stat().st_mode) or digest(ca) != record["testAcmeCaSha256"]))
             or caddy.count("acme_ca") != (2 if acme else 0)
+            or not valid_test_acme_accounts(caddy, acme)
             or compose.count("Providers__") != (2 if "testHetznerApi" in record else 0)):
         fail("Simulator overlay does not match its record.")
 

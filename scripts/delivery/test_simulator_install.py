@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -139,9 +140,28 @@ class SimulatorInstallTests(unittest.TestCase):
         self.assertEqual(record.stat().st_mode & 0o777, 0o600)
         self.assertEqual(install_host.release_simulator(release), expected)
         self.assertEqual((release / "simulator-acme-ca.pem").read_bytes(), ca.read_bytes())
-        self.assertEqual((release / "Caddyfile").read_text(),
-                         "{\n\tacme_ca " + ACME + "\n\tacme_ca_root /etc/caddy/simulator-acme-ca.pem\n"
-                         + (source / "Caddyfile").read_text()[2:])
+        legacy_caddy = ("{\n\tacme_ca " + ACME + "\n\tacme_ca_root /etc/caddy/simulator-acme-ca.pem\n"
+                        + (source / "Caddyfile").read_text()[2:])
+        caddyfile = release / "Caddyfile"
+        rendered_caddy = caddyfile.read_text()
+        self.assertEqual(
+            rendered_caddy, legacy_caddy.replace(
+                "\tacme_ca_root /etc/caddy/simulator-acme-ca.pem\n",
+                "\tacme_ca_root /etc/caddy/simulator-acme-ca.pem\n\temail simulator-console@vps-sim.example.com\n")
+            .replace(
+                "{$API_HOSTNAME} {\n", "{$API_HOSTNAME} {\n\ttls {\n\t\tissuer acme {\n"
+                "\t\t\temail simulator-api@vps-sim.example.com\n\t\t}\n\t}\n"))
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            diagnostic = Path(scratch)
+            for name in ("simulator.json", "simulator-acme-ca.pem", "compose.yml"):
+                shutil.copyfile(release / name, diagnostic / name)
+            candidate = diagnostic / "Caddyfile"
+            candidate.write_text(legacy_caddy)
+            self.assertEqual(install_host.release_simulator(diagnostic), expected)
+            candidate.write_text(rendered_caddy.replace(
+                "\temail simulator-console@vps-sim.example.com\n", "", 1))
+            with self.assertRaisesRegex(ValueError, "overlay does not match"):
+                install_host.release_simulator(diagnostic)
         compose = (release / "compose.yml").read_text()
         self.assertIn("x-shared-environment: &shared-environment\n"
                       f"  Providers__Hetzner__BaseUrl: {HETZNER}\n"

@@ -29,6 +29,14 @@ from hetzner import ApiError, HetznerSimulator
 from harness.components import RunContext
 from harness.runs import RunError
 
+
+def fake_base_image(run):
+    return run.guest.image
+
+
+real_base_image = driver.LimaRun._base_image
+
+
 # Synthetic self-signed public certificate (CN "Municode VPS simulator synthetic test root");
 # its private key was discarded at generation and is not needed.
 TEST_CA_PEM = b"""\
@@ -263,12 +271,51 @@ class LimaDriverTests(unittest.TestCase):
         context.enter_context(mock.patch.object(driver.platform, "machine", return_value="arm64"))
         context.enter_context(mock.patch.object(driver.platform, "mac_ver", return_value=("13.0", ("", "", ""), "")))
         context.enter_context(mock.patch.object(driver, "_host_tools_available", return_value=True))
+        context.enter_context(mock.patch.object(driver.LimaRun, "_base_image", fake_base_image))
         context.enter_context(mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=100 * driver.GIB)))
         context.enter_context(mock.patch.object(driver, "check_socket_paths"))
         self.addCleanup(context.close)
 
     def new(self):
         return driver.LimaRun.new(self.root, runner=self.runner, limactl="/fake/limactl", enroller_factory=FakeEnrollment)
+
+    def test_base_image_is_reused_privately_and_survives_teardown_only_in_cache(self):
+        blob = b"small synthetic image"
+        digest = hashlib.sha256(blob).hexdigest()
+        fetch = mock.Mock(side_effect=lambda _: io.BytesIO(blob))
+        cache = driver.image_cache.ImageCache(self.root / ".local" / "artifacts", fetch=fetch)
+        first = self.new()
+        with mock.patch.object(driver.image_cache, "ImageCache", return_value=cache):
+            first.guest = replace(first.guest, image_sha256=digest)
+            image = real_base_image(first)
+            self.assertEqual(image, real_base_image(first))
+            self.assertEqual(["miss", "run"], [item["source"] for item in first.image_preparations()])
+            first.close()
+            self.assertFalse(Path(image["location"]).exists())
+            second = self.new()
+            second.guest = replace(second.guest, image_sha256=digest)
+            warm = real_base_image(second)
+            self.assertEqual("hit", second.image_preparations()[0]["source"])
+            self.assertEqual("sha256:" + digest, warm["digest"])
+            self.assertEqual(blob, Path(warm["location"]).read_bytes())
+            second.close()
+        fetch.assert_called_once()
+        self.assertTrue(cache.status()[0]["verified"])
+
+    def test_linux_launch_uses_run_private_download_and_guard(self):
+        run = self.new()
+        run.guest = driver.host_platform.LINUX
+        with mock.patch.object(run, "_base_image") as mac_cache:
+            image, preferred = run._lifecycle_inputs([], None, None, 40)
+        mac_cache.assert_not_called()
+        self.assertIsNone(preferred)
+        self.assertEqual("x86_64", image["arch"])
+        self.assertTrue(image["location"].endswith("-amd64.img"))
+        self.assertEqual("sha256:" + run.guest.image_sha256, image["digest"])
+        env = run._env()
+        self.assertEqual(str(run.home / "_cache"), env["XDG_CACHE_HOME"])
+        self.assertEqual(str(run.home / "_bin" / "qemu-kvm"), env["QEMU_SYSTEM_X86_64"])
+        run.close()
 
     def harness_context(self, slot="7"):
         artifacts = self.root / ".local" / "artifacts"
@@ -1867,7 +1914,7 @@ import json
 from unittest import mock
 
 import lima_driver as driver
-from test_lima_driver import FakeEnrollment, FakeRunner
+from test_lima_driver import FakeEnrollment, FakeRunner, fake_base_image
 
 runner = FakeRunner()
 with open({leases!r}) as source:
@@ -1877,6 +1924,7 @@ for target, name, value in ((driver.platform, "system", "Darwin"), (driver.platf
                             (driver.platform, "mac_ver", ("13.0", ("", "", ""), ""))):
     mock.patch.object(target, name, return_value=value).start()
 mock.patch.object(driver, "_host_tools_available", return_value=True).start()
+mock.patch.object(driver.LimaRun, "_base_image", fake_base_image).start()
 mock.patch.object(driver, "check_socket_paths").start()
 mock.patch.object(driver.shutil, "disk_usage", return_value=mock.Mock(free=100 * driver.GIB)).start()
 driver.LimaRun.attach_delegated.__func__.__kwdefaults__["enroller_factory"] = FakeEnrollment
@@ -2185,7 +2233,7 @@ class LimaSeedTests(unittest.TestCase):
         (home / "_config" / "user.pub").write_text(public_key(1))
         (home / ".owner.json").write_text(json.dumps({"run_id": self.run_id}))
         (home / self.instance_id).mkdir()
-        (home / self.instance_id / "cidata.iso").write_bytes(b"iso")
+        iso = home / self.instance_id / "cidata.iso"
         (self.state / "user-data").write_bytes(b"#cloud-config\n")
         (self.state / "ssh-keys.json").write_text("[]")
         (self.state / "test-ca.pem").write_bytes(TEST_CA_PEM)
@@ -2195,17 +2243,28 @@ class LimaSeedTests(unittest.TestCase):
             if argv[1] == "-xf":
                 for name in ("user-data", "meta-data", "boot.sh", "lima.env"):
                     (Path(argv[-1]) / name).write_bytes(b"")
-            elif argv[1] == "makehybrid":
+            elif argv[0] in ("/usr/bin/hdiutil", "/usr/bin/xorriso"):
                 seen["vendor"] = (Path(argv[-1]) / "vendor-data").read_text()
-                Path(argv[-2]).write_bytes(b"image")
-            else:
+                Path(argv[argv.index("-o") + 1]).write_bytes(b"image")
+            elif argv[1] == "-xOf":
                 return b"#cloud-config\n"
+            else:
+                self.fail("unexpected ISO tool invocation")
             return b""
 
-        with mock.patch.object(lima_seed, "_run", side_effect=fake_run):
-            lima_seed.prepare_iso(home, self.instance_id, self.state, 1234, {})
-        hook = base64.b64decode(seen["vendor"].split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]).decode()
-        self.assertEqual(TEST_CA_PEM, base64.b64decode(hook.split("printf %s '")[-1].split("'")[0]))
+        for system, tool in (("Darwin", "/usr/bin/hdiutil"), ("Linux", "/usr/bin/xorriso")):
+            with (
+                self.subTest(system=system),
+                mock.patch.object(lima_seed.platform, "system", return_value=system),
+                mock.patch.object(lima_seed, "_run", side_effect=fake_run) as commands,
+            ):
+                iso.write_bytes(b"iso")
+                self.assertTrue(lima_seed.prepare_iso(home, self.instance_id, self.state, 1234, {}))
+                self.assertEqual(tool, commands.call_args_list[1].args[0][0])
+                self.assertEqual(b"image", iso.read_bytes())
+                body = seen["vendor"].split("cloud-boothook")[1].split("\n\n", 1)[1].split("\n--")[0]
+                hook = base64.b64decode(body).decode()
+                self.assertEqual(TEST_CA_PEM, base64.b64decode(hook.split("printf %s '")[-1].split("'")[0]))
 
     def test_vendor_data_routes_only_the_test_zone_when_a_resolver_is_set(self):
         plain = lima_seed.vendor_data(self.run_id, self.instance_id, 1234, self.secret, public_key(1)).decode()

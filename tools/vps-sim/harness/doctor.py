@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0
-"""`vps-sim doctor`: host preflight for the macOS Lima/VZ simulator and the local Municode build."""
+"""Host preflight for Lima/VZ or Lima/KVM and the local Municode build."""
 
 import json
 import os
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Tuple
+
+import host_platform
 
 from . import sockets
 from .checkout import ARTIFACTS_RELATIVE, Checkout, CheckoutError, is_ignored, resolve_checkout
@@ -43,6 +45,7 @@ class Report:
     checks: List[Check] = field(default_factory=list)
     # Facts the harness reuses for spawned processes; paths only, no secrets.
     facts: Dict[str, str] = field(default_factory=dict)
+    kvm_error: Optional[host_platform.KvmProbeError] = None
 
     @property
     def failed(self) -> bool:
@@ -146,9 +149,25 @@ def check_openssl(host: Host, report: Report) -> None:
 
 def check_virtualization(host: Host, report: Report) -> None:
     system, machine = host.system(), host.machine()
-    if system != "Darwin" or machine != "arm64":
-        report.add("virtualization", FAIL, "{} {} is unsupported; this slice targets macOS arm64 with Lima vz"
-                   .format(system, machine), "Windows/WSL2 and Linux/KVM CI are separate follow-ups")
+    try:
+        guest = host_platform.select(system, machine)
+    except host_platform.UnsupportedPlatform as exc:
+        report.add("virtualization", FAIL, "{} {} is unsupported".format(system, machine), str(exc))
+        return
+    if guest == host_platform.LINUX:
+        try:
+            host_platform.require_kvm()
+        except host_platform.UnsupportedPlatform as exc:
+            if isinstance(exc, host_platform.KvmProbeError):
+                report.kvm_error = exc
+            report.add("virtualization", FAIL, str(exc), "Grant the runner read/write access to /dev/kvm")
+            return
+        missing = [os.path.basename(path) for path in host_platform.KVM_TOOLS if not host.is_executable(path)]
+        if missing:
+            report.add("virtualization", FAIL, "Missing Linux host tools: " + ", ".join(missing),
+                       "Install qemu-system-x86, qemu-utils, ovmf, xorriso and libarchive-tools")
+            return
+        report.add("virtualization", OK, "Linux x86_64, KVM API 12 and VM creation verified (Lima qemu)")
         return
     mac = host.mac_version()
     version = _version_tuple(mac) or (0,)
@@ -164,7 +183,7 @@ def check_virtualization(host: Host, report: Report) -> None:
 def check_lima(host: Host, report: Report) -> None:
     limactl = host.environ().get("VPS_SIM_LIMACTL") or host.which("limactl")
     if not limactl:
-        report.add("lima", FAIL, "limactl not found", "`brew install lima` (stock 2.3.0 verified)")
+        report.add("lima", FAIL, "limactl not found", "Install stock Lima 2.3.0")
         return
     result = host.run([limactl, "--version"], timeout=15)
     version = _version_tuple(result.stdout) if result.ok else None
@@ -192,9 +211,13 @@ def check_docker(host: Host, report: Report) -> None:
         report.add("docker", FAIL, "docker daemon unreachable", "start Docker Desktop or the configured daemon")
         return
     platform_text = result.stdout.strip()
-    if not platform_text.startswith("linux/arm64"):
-        report.add("docker", FAIL, "reachable, server {} (expected linux/arm64)".format(platform_text),
-                   "local releases are built with `--platform linux/arm64` for the ARM64 guests")
+    try:
+        platform = host_platform.select(host.system(), host.machine()).container_platform
+    except host_platform.UnsupportedPlatform:
+        return  # Reported by check_virtualization.
+    if platform_text.split()[0] != platform:
+        report.add("docker", FAIL, "reachable, server {} (expected {})".format(platform_text, platform),
+                   "local releases require a builder matching the Lima guest architecture")
         return
     buildx = host.run([docker, "buildx", "version"], timeout=20)
     if not buildx.ok or not buildx.stdout.strip():
@@ -266,16 +289,21 @@ def check_disk(host: Host, report: Report, path: str, limits: Thresholds) -> Non
 
 
 def check_ram(host: Host, report: Report, limits: Thresholds) -> None:
-    total = host.run(["sysctl", "-n", "hw.memsize"], timeout=10)
     try:
-        total_bytes = int(total.stdout.strip())
-    except ValueError:
-        report.add("ram", FAIL, "could not read hw.memsize")
+        if host.system() == "Linux":
+            meminfo = host.linux_meminfo()
+            total_bytes = host_platform.linux_memory(meminfo, "MemTotal")
+            available = host_platform.linux_memory(meminfo, "MemAvailable")
+        else:
+            total = host.run(["sysctl", "-n", "hw.memsize"], timeout=10)
+            total_bytes = int(total.stdout.strip())
+            available = _available_ram(host)
+    except (OSError, ValueError):
+        report.add("ram", FAIL, "could not measure host RAM")
         return
-    available = _available_ram(host)
     detail = "{:.1f} GiB total".format(total_bytes / GIB)
     if available is not None:
-        detail += ", ~{:.1f} GiB free+inactive".format(available / GIB)
+        detail += ", ~{:.1f} GiB available".format(available / GIB)
     if total_bytes < limits.min_total_ram_gib * GIB:
         report.add("ram", FAIL, detail + " (need {:g} GiB total)".format(limits.min_total_ram_gib))
     elif available is None or available < limits.min_available_ram_gib * GIB:

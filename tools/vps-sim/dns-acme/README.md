@@ -57,14 +57,16 @@ python3 -B tools/vps-sim/dns-acme/fixture.py selftest
 
 ## Control-plane Caddy
 
-The simulator host install (#362) adds Caddy global `acme_ca` and
-`acme_ca_root` options for a test ACME directory and mounts its directory CA
-read-only. `selftest` applies the same global options to the packaged
-`packaging/bundle/Caddyfile` (`fixture.test_acme_caddyfile`). It checks with
-`caddy adapt` that the only issuer, including the gateway's on-demand policy,
-is the test ACME directory. Pinned Caddy then obtains certificates for the API
-and console through real HTTP-01 validation. It does not exercise the
-installer's rendering; that is covered by #362.
+The simulator host install (#362) uses the test ACME directory and mounts its
+directory CA read-only. The API and console use distinct synthetic account
+identities so the pinned CertMagic client cannot overwrite one account record
+when both startup certificates register in parallel (#399). The gateway's
+on-demand policy reuses the console account, which is initialized before
+workspace launch. Signed installs and the packaged Caddyfile are unchanged.
+`selftest` applies the same overlay to `packaging/bundle/Caddyfile`, checks
+with `caddy adapt` that each policy has only the test issuer and the intended
+account, then obtains the API and console certificates with real challenges.
+Caddy's private account data stays in disposable Docker volumes.
 
 ## Harness seam on the Lima network
 

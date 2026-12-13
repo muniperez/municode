@@ -2,14 +2,18 @@
 """`vps-sim` command line."""
 
 import argparse
+import json
 import os
 import signal
 import sys
 import threading
 from typing import List, Optional
 
-from . import components, doctor
-from .checkout import CheckoutError, resolve_checkout
+import host_platform
+import image_cache
+
+from . import components, doctor, startup_diagnostics
+from .checkout import CheckoutError, require_ignored, resolve_checkout
 from .runs import HOLDABLE, RunError, RunStore, child_env, validate_run_id, LOG
 from .sanitize import RunLog
 from .system import Host
@@ -57,6 +61,20 @@ def cmd_doctor(host: Host, args) -> int:
     return EXIT_FAILED if report.failed else EXIT_OK
 
 
+def cmd_cache(host: Host, args) -> int:
+    if (host.system(), host.machine()) != ("Darwin", "arm64"):
+        raise RunError("The shared base-image cache is only used on Apple Silicon Macs")
+    checkout = resolve_checkout(host, args.checkout or _default_checkout(host))
+    require_ignored(host, checkout, ".local/artifacts/" + image_cache.DIRECTORY + "/x")
+    cache = image_cache.ImageCache(checkout.artifacts)
+    try:
+        result = {"entries": cache.status()} if args.cache_action == "status" else {"removed": cache.prune()}
+    except (OSError, image_cache.ImageCacheError) as error:
+        raise RunError("Cannot access the verified base-image cache: {}".format(error)) from error
+    print(json.dumps(result, sort_keys=True))
+    return EXIT_OK
+
+
 def _context(store: RunStore, manifest, log: RunLog) -> components.RunContext:
     return components.RunContext(
         run_id=manifest["run_id"], checkout=manifest["checkout"], run_dir=manifest["run_dir"]["path"],
@@ -66,6 +84,8 @@ def _context(store: RunStore, manifest, log: RunLog) -> components.RunContext:
 
 
 def cmd_up(host: Host, args) -> int:
+    if args.registry_disk_gib and host.system() != "Darwin":
+        raise RunError("Run-scoped sparse APFS registry storage is Mac-only")
     report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
     if report.failed:
         print(report.render(), file=sys.stderr)
@@ -160,15 +180,21 @@ def _run_scenario(host: Host, args, module) -> int:
     """Create a fresh isolated run, execute the scenario, then tear down through the manifest."""
     from scenarios import framework
 
-    report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
+    if host.system() == "Linux" and args.scenario != "seed-deploy":
+        raise RunError("Only seed-deploy is supported on Linux KVM")
+    with startup_diagnostics.phase("preflight"):
+        report = doctor.run_doctor(host, args.checkout or _default_checkout(host), _thresholds(args))
     if report.failed:
+        startup_diagnostics.preflight_failure(report)
         print(report.render(), file=sys.stderr)
         return EXIT_FAILED
-    scenario = module.build()
+    with startup_diagnostics.phase("scenario"):
+        scenario = module.build()
     if args.until and args.until not in [step.name for step in scenario.steps]:
         print("vps-sim: unknown step {} for {}".format(args.until, args.scenario), file=sys.stderr)
         return EXIT_USAGE
-    source = resolve_checkout(host, args.source or components.TOOLS_DIR).root
+    with startup_diagnostics.phase("source_checkout"):
+        source = resolve_checkout(host, args.source or components.TOOLS_DIR).root
     options = {}
     previous = getattr(args, "previous_source", None)
     if isinstance(previous, str) and previous:
@@ -196,8 +222,10 @@ def _run_scenario(host: Host, args, module) -> int:
             print("vps-sim: {} does not take --candidate-bundle".format(args.scenario), file=sys.stderr)
             return EXIT_USAGE
         options["candidate_bundle"] = os.path.abspath(candidate_bundle)
-    store = _store(host, args)
-    manifest = store.create(report.facts)
+    with startup_diagnostics.phase("owning_checkout"):
+        store = _store(host, args)
+    with startup_diagnostics.phase("run_allocation"):
+        manifest = store.create(report.facts)
     run_dir = manifest["run_dir"]["path"]
     log = RunLog(os.path.join(run_dir, LOG))
     store.log = log
@@ -224,6 +252,12 @@ def _run_scenario(host: Host, args, module) -> int:
         result = framework.run_scenario(scenario, state, log=log, evidence_path=evidence, meta=meta, until=args.until)
     finally:
         try:
+            run = getattr(getattr(state, "driver", None), "run", None)
+            if getattr(run, "guest", None) == host_platform.MAC:
+                meta["base_image_preparations"] = run.image_preparations()
+        except (RuntimeError, OSError, ValueError):
+            log("could not read run image preparation evidence")
+        try:
             with store.cleanup_guard(manifest["run_id"]):
                 failures = state.closers.close_all(log, keep=bool(args.keep))
                 if args.keep:
@@ -242,8 +276,10 @@ def _run_scenario(host: Host, args, module) -> int:
             framework.final_evidence(evidence, result, meta)
     print(framework.render(result))
     print("evidence: {}".format(evidence))
+    if not teardown["ok"]:
+        return EXIT_TEARDOWN
     if result.status == framework.FAILED:
-        return EXIT_TEARDOWN if not teardown["ok"] else EXIT_FAILED
+        return EXIT_FAILED
     return EXIT_NOT_IMPLEMENTED if result.status == framework.BLOCKED else EXIT_OK
 
 
@@ -318,7 +354,7 @@ def cmd_list(host: Host, args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vps-sim", description="Local VPS simulator harness (macOS Lima/VZ).")
+    parser = argparse.ArgumentParser(prog="vps-sim", description="Local VPS simulator (macOS Lima/VZ or Linux Lima/KVM).")
     parser.add_argument("--checkout", help="owning git checkout (default: VPS_SIM_CHECKOUT or this checkout)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -332,10 +368,14 @@ def build_parser() -> argparse.ArgumentParser:
     thresholds(p)
     p.set_defaults(func=cmd_doctor)
 
+    p = sub.add_parser("cache", help="inspect or prune the Mac owner's verified base-image cache")
+    p.add_argument("cache_action", choices=("status", "prune"))
+    p.set_defaults(func=cmd_cache)
+
     p = sub.add_parser("up", help="create an isolated run and start the simulator")
     p.add_argument("--isolation-only", action="store_true",
                    help="only create the run directory, LIMA_HOME and manifest (no VMs)")
-    p.add_argument("--runner-cli", help="Linux ARM64 Seed CLI built with EnableVpsSimulator=true (#360)")
+    p.add_argument("--runner-cli", help="native Linux Seed CLI built with EnableVpsSimulator=true (#360)")
     p.add_argument("--registry-disk-gib", type=int, default=0,
                    help="mount a run-scoped sparse APFS image of this size for registry storage")
     p.add_argument("--keep-on-failure", action="store_true")
@@ -345,7 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="run a scenario (registered scenarios create and remove their own run)")
     p.add_argument("scenario", choices=SCENARIOS + tuple(sorted(_scenarios())))
     p.add_argument("--run-id", help="existing run (only for `smoke`)")
-    p.add_argument("--runner-cli", help="prebuilt Linux ARM64 simulator CLI instead of building it")
+    p.add_argument("--runner-cli", help="prebuilt native Linux simulator CLI instead of building it")
     p.add_argument("--source", help="clean git checkout to build and package (default: this tool's checkout)")
     p.add_argument("--workspace-memory-mib", type=_workspace_memory_mib,
                    help="local-e2e Lima memory for cax21 workspace VMs (2048-8192 MiB); "
