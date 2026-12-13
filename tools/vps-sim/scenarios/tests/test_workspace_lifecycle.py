@@ -142,7 +142,10 @@ class WorkspaceLifecycleTests(unittest.TestCase):
     def test_api_failures_do_not_report_resource_identifiers(self):
         state = make_state(self.root)
         state.runner = ApiRunner({
-            "status": 409, "body": {"error": {"code": "workspace_operation_stale"}},
+            "status": 409, "body": {"error": {
+                "code": "workspace_operation_stale",
+                "message": "Wait for the current workspace operation or worker lease before reconciliation.",
+            }},
         })
         with self.assertRaisesRegex(lifecycle.StepFailed, "HTTP 409 \\(workspace_operation_stale\\)") as caught:
             lifecycle._api(
@@ -150,6 +153,42 @@ class WorkspaceLifecycleTests(unittest.TestCase):
                 "/api/development-workspaces/private_workspace/vms/private_vm/reconcile-start")
         self.assertNotIn("private_workspace", str(caught.exception))
         self.assertNotIn("private_vm", str(caught.exception))
+        self.assertIn("stale_predicate=operation_or_lease_active", str(caught.exception))
+
+    def test_stale_reconciliation_diagnostic_is_allowlisted(self):
+        state = make_state(self.root)
+        state.runner = ApiRunner({
+            "status": 409, "body": {"error": {
+                "code": "workspace_operation_stale",
+                "message": "private workspace private_vm lease token value",
+            }},
+        })
+        with self.assertRaises(lifecycle.StepFailed) as caught:
+            lifecycle._api(
+                state, "POST",
+                "/api/development-workspaces/private_workspace/vms/private_vm/reconcile-start")
+        self.assertIn("stale_predicate=unclassified", str(caught.exception))
+        self.assertNotIn("private", str(caught.exception))
+        self.assertNotIn("token", str(caught.exception))
+
+    def test_uncertain_reconcile_timeout_reports_predicate_counts(self):
+        state = make_state(self.root)
+        state.facts["organization_id"] = "org_1"
+        stale = lifecycle.StepFailed(
+            "control-plane API request returned HTTP 409 (workspace_operation_stale) "
+            "[stale_predicate=operation_or_lease_active]")
+        with mock.patch.object(lifecycle, "_vm", side_effect=[
+                    {"id": "vm_1", "generation": 1},
+                    {"startupOperationStatus": "running"},
+                ]), \
+                mock.patch.object(lifecycle, "_get_workspace", return_value={"phase": "blocked"}), \
+                mock.patch.object(lifecycle, "_api", side_effect=stale), \
+                mock.patch.object(lifecycle.time, "monotonic", side_effect=[0, 181]):
+            with self.assertRaisesRegex(
+                    lifecycle.StepFailed,
+                    "stale_predicates=operation_or_lease_active:1; startup_operation_status=running"):
+                lifecycle._stop_unenrolled_uncertain_create(
+                    state, "workspace_1", {"id": "workspace_1", "primaryVmId": "vm_1"})
 
     def test_provider_registration_uses_simulator_account_and_arm64_plan(self):
         state = make_state(self.root)
@@ -269,15 +308,37 @@ class WorkspaceLifecycleTests(unittest.TestCase):
         }
         self.assertEqual("delete_identity_mismatch", lifecycle._workspace_state_category(workspace))
 
-    def test_uncertain_delete_records_expected_fail_closed_identity_fence(self):
+    def test_uncertain_delete_injects_provider_identity_failure_and_retains_server(self):
         state = make_state(self.root)
-        expected = lifecycle.StepFailed("workspace deletion blocked (delete_server_identity_mismatch)")
-        with mock.patch.object(lifecycle, "_delete_workspace") as delete, \
-                mock.patch.object(lifecycle, "_wait_workspace_deleted", side_effect=expected):
-            evidence = lifecycle._assert_uncertain_delete_fails_closed(state, "workspace_1")
+        state.emulator = SimpleNamespace(url="http://127.0.0.1:41000/v1/")
+        state.facts.update(organization_id="org_1", unknown_workspace_id="workspace_1")
+        with mock.patch.object(lifecycle, "_set_faults") as set_faults, \
+                mock.patch.object(lifecycle, "_delete_workspace") as delete, \
+                mock.patch.object(lifecycle, "_get_workspace", side_effect=[
+                    {"phase": "deleting"},
+                    {"phase": "delete_failed", "errorCode": "workspace_delete_reconciliation_required"},
+                ]), \
+                mock.patch.object(lifecycle, "_fault_state", return_value={"fired": [
+                    {"method": "GET", "path": "/v1/servers/42", "kind": "http"},
+                    {"method": "GET", "path": "/v1/servers/42", "kind": "http"},
+                ]}), \
+                mock.patch.object(lifecycle, "_clear_faults") as clear_faults, \
+                mock.patch.object(lifecycle, "_emulator", return_value=(200, {"server": {
+                    "id": 42, "labels": {
+                        "managed-by": "municode", "organization": "org_1",
+                        "workspace": "workspace_1", "kind": "primary",
+                    },
+                }})) as emulator:
+            evidence = lifecycle._assert_uncertain_delete_fails_closed(state, "workspace_1", "42")
+        set_faults.assert_called_once_with(state, [{
+            "method": "GET", "path": "/v1/servers/42", "kind": "http", "status": 503, "times": 100,
+        }])
         delete.assert_called_once_with(state, "workspace_1")
+        clear_faults.assert_called_once_with(state)
+        emulator.assert_called_once_with(state, "GET", "servers/42")
         self.assertEqual(
-            {"phase": "blocked", "delete_blocker": "delete_server_identity_mismatch"}, evidence)
+            {"phase": "delete_failed", "delete_blocker": "delete_reconciliation_required",
+             "identity_read_failures": 2, "provider_server_retained": True}, evidence)
 
     def test_uncertain_server_cleanup_removes_only_labeled_resources(self):
         state = make_state(self.root)

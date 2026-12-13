@@ -28,6 +28,17 @@ WORKSPACE_TIMEOUT = 1800
 UNCERTAIN_CREATE_TIMEOUT = 300
 OUTCOME_UNKNOWN_FAULT = {"method": "POST", "path": "/v1/servers", "kind": "outcome_unknown"}
 IN_FLIGHT_FAULT = {"method": "POST", "path": "/v1/servers", "kind": "delay", "seconds": 30}
+UNCERTAIN_DELETE_IDENTITY_FAULT = {"method": "GET", "kind": "http", "status": 503, "times": 100}
+
+_RECONCILE_STALE_PREDICATES = {
+    "No current start operation can be reconciled.": "no_current_operation",
+    "Operation no longer targets this workspace generation.": "operation_target_mismatch",
+    "Wait for the current workspace operation or worker lease before reconciliation.": (
+        "operation_or_lease_active"),
+    "Only a blocked failed start with a retained compute reservation can be reconciled.": (
+        "workspace_state_not_reconcilable"),
+    "Operation evidence cannot be reconciled safely.": "operation_evidence_unreadable",
+}
 
 
 class WorkspaceLifecycleState(seed_deploy.SeedDeployState):
@@ -126,12 +137,40 @@ def _api(state: WorkspaceLifecycleState, method: str, path: str, body: Optional[
     expected = tuple(expected)
     if status not in expected:
         code = ""
+        message = None
         if isinstance(value, dict):
-            code = ((value.get("error") or {}).get("code") if isinstance(value.get("error"), dict) else None) \
-                or value.get("code") or ""
-        raise StepFailed("control-plane API request returned HTTP {}{}".format(
-            status, " ({})".format(code) if code else ""))
+            error = value.get("error")
+            if isinstance(error, dict):
+                code = error.get("code") or ""
+                message = error.get("message")
+            code = code or value.get("code") or ""
+            message = message or value.get("message")
+        detail = "control-plane API request returned HTTP {}{}".format(
+            status, " ({})".format(code) if code else "")
+        if (status == 409 and code == "workspace_operation_stale"
+                and path.split("?", 1)[0].endswith("/reconcile-start")):
+            predicate = (_RECONCILE_STALE_PREDICATES.get(message, "unclassified")
+                         if isinstance(message, str) else "unclassified")
+            detail += " [stale_predicate={}]".format(predicate)
+        raise StepFailed(detail)
     return value
+
+
+def _stale_reconcile_predicate(error: StepFailed) -> str:
+    marker = "[stale_predicate="
+    text = str(error)
+    if marker not in text:
+        return "unclassified"
+    return text.split(marker, 1)[1].split("]", 1)[0]
+
+
+def _startup_operation_status(state: WorkspaceLifecycleState, workspace_id: str) -> str:
+    try:
+        workspace = _get_workspace(state, workspace_id)
+        status = _vm(state, workspace).get("startupOperationStatus")
+    except StepFailed:
+        return "unavailable"
+    return status if status in ("pending", "running", "failed") else "unavailable"
 
 
 def _emulator(state: WorkspaceLifecycleState, method: str, path: str, body: Optional[Dict[str, Any]] = None):
@@ -166,6 +205,19 @@ def _set_faults(state: WorkspaceLifecycleState, rules) -> None:
         with urllib.request.urlopen(request, timeout=15) as response:
             if response.status != 201:
                 raise StepFailed("Hetzner emulator rejected fault injection")
+    except (OSError, urllib.error.URLError) as error:
+        raise StepFailed("Hetzner emulator is unavailable") from error
+
+
+def _clear_faults(state: WorkspaceLifecycleState) -> None:
+    base = state.emulator.url.split("/v1/", 1)[0]
+    request = urllib.request.Request(
+        base + "/__vps-sim/faults", method="DELETE",
+        headers={"Authorization": "Bearer " + seed_deploy.SIM_TOKEN})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            if response.status != 204:
+                raise StepFailed("Hetzner emulator fault state could not be cleared")
     except (OSError, urllib.error.URLError) as error:
         raise StepFailed("Hetzner emulator is unavailable") from error
 
@@ -787,6 +839,7 @@ def _stop_unenrolled_uncertain_create(state: WorkspaceLifecycleState, workspace_
         urllib.parse.quote(workspace_id, safe=""), urllib.parse.quote(vm["id"], safe=""),
         urllib.parse.urlencode({"organizationId": state.facts["organization_id"]}))
     reconcile_deadline = time.monotonic() + 180
+    stale_predicates = {}
     while True:
         try:
             _api(state, "POST", reconcile_path, {"generation": vm["generation"]})
@@ -794,8 +847,15 @@ def _stop_unenrolled_uncertain_create(state: WorkspaceLifecycleState, workspace_
         except StepFailed as error:
             if "HTTP 409 (workspace_operation_stale)" not in str(error):
                 raise StepFailed("uncertain create reconciliation was refused") from error
+            predicate = _stale_reconcile_predicate(error)
+            stale_predicates[predicate] = stale_predicates.get(predicate, 0) + 1
             if time.monotonic() >= reconcile_deadline:
-                raise StepFailed("uncertain create reconciliation did not release its worker lease") from error
+                summary = ",".join("{}:{}".format(key, stale_predicates[key])
+                                   for key in sorted(stale_predicates))
+                operation_status = _startup_operation_status(state, workspace_id)
+                raise StepFailed("uncertain create reconciliation timed out "
+                                 "(stale_predicates={}; startup_operation_status={})".format(
+                                     summary, operation_status)) from error
             state.sleep(2)
 
     stop_path = "/api/development-workspaces/{}/stop?{}".format(
@@ -810,7 +870,7 @@ def _stop_unenrolled_uncertain_create(state: WorkspaceLifecycleState, workspace_
             if "HTTP 409 (workspace_transition_in_progress)" not in str(error):
                 raise
             if time.monotonic() >= deadline:
-                raise StepFailed("uncertain create reconciliation did not release its worker lease") from error
+                raise StepFailed("uncertain create stop timed out waiting for transition admission") from error
             state.sleep(2)
 
     deadline = time.monotonic() + UNCERTAIN_CREATE_TIMEOUT
@@ -841,16 +901,42 @@ def _assert_provider_resources_removed(state: WorkspaceLifecycleState, workspace
 
 
 def _assert_uncertain_delete_fails_closed(
-        state: WorkspaceLifecycleState, workspace_id: str) -> Dict[str, str]:
-    _delete_workspace(state, workspace_id)
+        state: WorkspaceLifecycleState, workspace_id: str, server_id: str) -> Dict[str, Any]:
+    path = "/v1/servers/{}".format(urllib.parse.quote(server_id, safe=""))
+    fault = dict(UNCERTAIN_DELETE_IDENTITY_FAULT, path=path)
+    _set_faults(state, [fault])
     try:
-        _wait_workspace_deleted(state, workspace_id, timeout=UNCERTAIN_CREATE_TIMEOUT)
-    except StepFailed as error:
-        if str(error) != "workspace deletion blocked (delete_server_identity_mismatch)":
-            raise StepFailed("uncertain workspace deletion did not hit the expected identity fence") from error
-    else:
-        raise StepFailed("uncertain workspace deletion unexpectedly completed")
-    return {"phase": "blocked", "delete_blocker": "delete_server_identity_mismatch"}
+        _delete_workspace(state, workspace_id)
+        deadline = time.monotonic() + UNCERTAIN_CREATE_TIMEOUT
+        while True:
+            workspace = _get_workspace(state, workspace_id)
+            if workspace.get("phase") == "deleted":
+                raise StepFailed("uncertain workspace deletion unexpectedly completed")
+            if workspace.get("phase") == "delete_failed":
+                if workspace.get("errorCode") != "workspace_delete_reconciliation_required":
+                    raise StepFailed("uncertain workspace deletion failed for an unexpected reason")
+                break
+            if workspace.get("errorCode") not in (None, "workspace_delete_reconciliation_required"):
+                raise StepFailed("uncertain workspace deletion failed for an unexpected reason")
+            if time.monotonic() >= deadline:
+                raise StepFailed("uncertain workspace deletion did not stop on provider identity failure")
+            state.sleep(5)
+
+        fired = _fault_state(state).get("fired", [])
+        failed_reads = sum(1 for item in fired if item.get("method") == "GET"
+                           and item.get("path") == path and item.get("kind") == "http")
+        if failed_reads == 0:
+            raise StepFailed("uncertain workspace deletion did not exercise the provider identity fault")
+    finally:
+        _clear_faults(state)
+
+    status, payload = _emulator(state, "GET", "servers/" + urllib.parse.quote(server_id, safe=""))
+    server = payload.get("server") if isinstance(payload, dict) else None
+    if (status != 200 or not isinstance(server, dict) or str(server.get("id")) != server_id
+            or not _is_uncertain_workspace_owner(server.get("labels"), state)):
+        raise StepFailed("uncertain workspace deletion did not retain the exact owned VPS")
+    return {"phase": "delete_failed", "delete_blocker": "delete_reconciliation_required",
+            "identity_read_failures": failed_reads, "provider_server_retained": True}
 
 
 def _is_uncertain_workspace_owner(labels: Any, state: WorkspaceLifecycleState) -> bool:
@@ -955,11 +1041,14 @@ def step_outcome_unknown(state: WorkspaceLifecycleState) -> Dict[str, Any]:
     if len(matches) != 1 or len((fired or {}).get("fired", [])) != 1:
         raise StepFailed("uncertain server create did not leave exactly one owned provider server")
     _stop_unenrolled_uncertain_create(state, workspace_id, workspace)
-    deletion = _assert_uncertain_delete_fails_closed(state, workspace_id)
+    deletion = _assert_uncertain_delete_fails_closed(state, workspace_id, str(matches[0]["id"]))
     removed = _cleanup_uncertain_server(state, matches[0])
     return {"outcome_unknown_injected": True, "fault_fired": True, "server_creates": len(matches),
             "workspace_phase": "blocked", "delete_refused": True,
-            "delete_blocker": deletion["delete_blocker"], "simulator_cleanup": removed}
+            "delete_blocker": deletion["delete_blocker"],
+            "identity_read_failures": deletion["identity_read_failures"],
+            "provider_server_retained": deletion["provider_server_retained"],
+            "simulator_cleanup": removed}
 
 
 def step_emulator_loss_recovery(state: WorkspaceLifecycleState) -> Dict[str, Any]:
