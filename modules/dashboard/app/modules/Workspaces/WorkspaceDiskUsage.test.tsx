@@ -167,6 +167,27 @@ it("shows a checkout deletion refusal without claiming success", async () => {
   expect(getFilesystemJob).not.toHaveBeenCalled();
 });
 
+it("reports measured removal without claiming success when the checkout release is unconfirmed", async () => {
+  const unconfirmed = "The folder's files were removed, but releasing its build output mounts could not be confirmed. "
+    + "Restart the dev environment before cloning into this path again.";
+  vi.mocked(startDirectoryDeletion).mockResolvedValue(scanJob(project.path, [], {
+    id: "delete-unreleased", kind: "directory_deletion", state: "partially_deleted", diskUsage: null,
+    errorCode: "inhibition_unknown", errorMessage: unconfirmed,
+    deletion: { outcome: "partially_deleted", removedEntries: 12, removedBytes: 4096, errors: { inhibition_unknown: 1 } },
+  }));
+  render(panel());
+  await openRepos();
+  fireEvent.click(screen.getByRole("button", { name: "Delete /workspace/repos/project…" }));
+  const dialog = screen.getByRole("dialog", { name: "Delete folder" });
+  fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: project.path } });
+  fireEvent.click(within(dialog).getByRole("checkbox"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Delete folder permanently" }));
+  expect(await screen.findByText(/Folder files removed, but cleanup was not confirmed\. Removed 4\.0 KiB in 12 items/)).toBeTruthy();
+  expect(screen.getByText(unconfirmed)).toBeTruthy();
+  expect(screen.queryByText(/Some files could not be removed/)).toBeNull();
+  expect(screen.queryByText("Folder deleted.")).toBeNull();
+});
+
 it("cancelling the dialog sends nothing", async () => {
   render(panel());
   await openRepos();

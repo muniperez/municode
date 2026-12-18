@@ -21,7 +21,7 @@ public sealed partial class DevelopmentWorkspaceService
     private static readonly string[] DeletableRoots = ["repos", "home", "artifacts"];
     private static readonly string[] ErrorCategories = ["permission_denied", "vanished", "separate_mount", "io_error",
         "limit_reached", "name_not_supported", "changed_during_scan", "target_changed",
-        "checkout_in_use", "scratch_delete_unsupported", "mount_busy"];
+        "checkout_in_use", "scratch_delete_unsupported", "mount_busy", "inhibition_unknown"];
     private static readonly string[] RefusalCodes = ["invalid_path", "protected_path", "target_identity_required",
         "symbolic_link", "not_a_directory", "not_found", "permission_denied", "separate_mount", "target_changed",
         "not_owned_by_coding_user", "invalid_workspace", "unknown_mode", "refuse_root", "invalid_request",
@@ -405,7 +405,7 @@ public sealed partial class DevelopmentWorkspaceService
             var failure = outcome == "failed"
                 ? errors.Keys.FirstOrDefault(x => x is "target_changed" or "checkout_in_use" or "scratch_delete_unsupported" or "mount_busy")
                     ?? "deletion_failed"
-                : null;
+                : errors.ContainsKey("inhibition_unknown") ? "inhibition_unknown" : null;
             FinishJob(job, outcome, JsonSerializer.Serialize(stored, StoredJson), failure);
         }
         catch (Exception error) when (error is InvalidOperationException or KeyNotFoundException or FormatException
@@ -542,6 +542,7 @@ public sealed partial class DevelopmentWorkspaceService
         "checkout_in_use" => "Close processes using this checkout before deleting it.",
         "scratch_delete_unsupported" => "This image cannot safely prepare this checkout for deletion. No checkout files were deleted.",
         "mount_busy" => "A checkout mount is busy. Finish work and fetch folder sizes again before retrying.",
+        "inhibition_unknown" => "The folder's files were removed, but releasing its build output mounts could not be confirmed. Restart the dev environment before cloning into this path again.",
         "protected_path" => "This folder is protected and cannot be deleted.",
         "not_owned_by_coding_user" => "This folder is not owned by the dev environment user, so it was not deleted.",
         "symbolic_link" or "separate_mount" => "Links and separately mounted folders are never opened or deleted.",

@@ -851,6 +851,45 @@ class RuntimeFilesystemJobTests(unittest.TestCase):
         self.assertNotIn("refused", result)
         self.assertTrue(result["remountSuppressed"])
 
+    def test_interrupted_inhibition_release_keeps_the_completed_deletion_result(self):
+        releases = []
+
+        def finish(record):
+            releases.append(record["jobId"])
+            if len(releases) <= 2:
+                raise rt.Blocked("Checkout mount preparation response unavailable")
+            return dict(released=True)
+
+        self.adapter.filesystem_finish = finish
+        start = dict(jobId="job-delete-release", mode="delete", path=["repos", "project"],
+                     expect=identity(self.workspace / "repos/project"))
+        # A lost release reply is retried on the next poll; the completed output is never discarded.
+        with self.assertRaisesRegex(rt.Blocked, "release"):
+            self.request("fs-job-start", **start)
+        self.assertFalse((self.workspace / "repos/project").exists())
+        with self.assertRaisesRegex(rt.Blocked, "release"):
+            self.request("fs-job-status", jobId=start["jobId"])
+        result = self.request("fs-job-status", jobId=start["jobId"])
+        self.assertEqual(("completed", "succeeded", 2),
+                         (result["state"], result["result"]["outcome"], result["result"]["removedEntries"]))
+        self.assertGreaterEqual(result["result"]["removedBytes"], 8192)
+        self.assertEqual(1, len(self.adapter.launches))
+
+        write(self.workspace / "repos/other/file.bin", 4096)
+        self.adapter.filesystem_finish = lambda record: (_ for _ in ()).throw(OSError("helper died"))
+        start = dict(jobId="job-delete-release-final", mode="delete", path=["repos", "other"],
+                     expect=identity(self.workspace / "repos/other"))
+        with self.assertRaises(rt.Blocked):
+            self.request("fs-job-start", **start)
+        # The worker's final cancel/overdue poll reports the measured removal without claiming release.
+        final = self.request("fs-job-cancel", jobId=start["jobId"])
+        self.assertEqual("completed", final["state"])
+        self.assertEqual(("partially_deleted", 2, {"inhibition_unknown": 1}, True),
+                         (final["result"]["outcome"], final["result"]["removedEntries"],
+                          final["result"]["errors"], final["result"]["remountSuppressed"]))
+        self.assertGreaterEqual(final["result"]["removedBytes"], 4096)
+        self.assertEqual(2, len(self.adapter.launches))
+
     def test_scratch_subprocess_timeouts_and_death_are_blocked_not_lost(self):
         linux = rt.Linux(self.config)
         payload = dict(mode="delete", workspace=str(self.workspace), path=["repos", "project"],
