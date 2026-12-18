@@ -1,0 +1,26 @@
+{
+  "vmId": "vm_primary",
+  "generation": 3,
+  "windowStart": "2026-11-28T19:00:00+00:00",
+  "windowEnd": "2026-11-28T20:00:00+00:00",
+  "samples": [
+    {
+      "minute": "2026-11-28T19:01:00+00:00",
+      "observedAt": "2026-11-28T19:01:05.1234567+00:00",
+      "cpuUtilizationPercent": 12.5,
+      "memoryUsedBytes": 3221225472,
+      "memoryTotalBytes": 8589934592,
+      "workspaceDiskUsedBytes": 6442450944,
+      "workspaceDiskTotalBytes": 21474836480
+    },
+    {
+      "minute": "2026-11-28T19:02:00+00:00",
+      "observedAt": "2026-11-28T19:02:04+00:00",
+      "cpuUtilizationPercent": null,
+      "memoryUsedBytes": null,
+      "memoryTotalBytes": null,
+      "workspaceDiskUsedBytes": null,
+      "workspaceDiskTotalBytes": null
+    }
+  ]
+}

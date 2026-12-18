@@ -1,0 +1,23 @@
+{
+  "state": "current",
+  "observedAt": "2026-11-28T19:59:00.0000000+00:00",
+  "receivedAt": "2026-11-28T19:59:01.2500000+00:00",
+  "cpu": { "logicalCount": 4, "utilizationPercent": 23.5, "windowSeconds": 60 },
+  "memory": { "totalBytes": 8589934592, "availableBytes": 5368709120 },
+  "filesystems": [
+    {
+      "paths": ["/workspace", "/home/municode"],
+      "totalBytes": 21474836480,
+      "freeBytes": 16106127360,
+      "availableBytes": 15032385536,
+      "inodesTotal": 1310720,
+      "inodesAvailable": 1200000,
+      "nestedMountsExcluded": 0,
+      "roles": ["workspace"],
+      "scratchBindMounts": 1
+    }
+  ],
+  "unavailable": {},
+  "diskUsageSupported": true,
+  "directoryDeletionSupported": true
+}

@@ -1,0 +1,42 @@
+# XcodeGen spec for the Municode iOS app host. Generate with `xcodegen generate` (see README.md).
+name: Municode
+options:
+  bundleIdPrefix: dev.municode
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  MunicodeKit:
+    path: .
+targets:
+  Municode:
+    type: application
+    platform: iOS
+    sources:
+      - path: MunicodeApp/Host
+        excludes:
+          - Info.plist
+    info:
+      path: MunicodeApp/Host/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.municode.ios
+        INFOPLIST_FILE: MunicodeApp/Host/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - package: MunicodeKit
+        product: MunicodeApp
+schemes:
+  Municode:
+    build:
+      targets:
+        Municode: all
+    run:
+      config: Debug
